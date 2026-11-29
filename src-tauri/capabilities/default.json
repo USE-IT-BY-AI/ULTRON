@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability for ULTRON HUD and Settings windows",
+  "windows": ["hud", "settings"],
+  "permissions": [
+    "core:default"
+  ]
+}

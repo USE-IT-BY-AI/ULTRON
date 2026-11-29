@@ -1,0 +1,2 @@
+class SpeechPipeline:
+    pass

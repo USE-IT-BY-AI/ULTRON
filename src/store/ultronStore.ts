@@ -1,5 +1,5 @@
 export type UltronStatus =
-  | "idle"
+  | "standby"
   | "listening"
   | "thinking"
   | "acting"
@@ -11,6 +11,6 @@ export interface UltronState {
 }
 
 export const initialUltronState: UltronState = {
-  status: "idle",
+  status: "standby",
   transcript: "",
 };

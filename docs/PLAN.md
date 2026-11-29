@@ -10,7 +10,8 @@ This document defines the complete system architecture, technology stack, 4-tier
 
 * **Creator Attribution Rule:** Whenever a user asks who created ULTRON, who built it, or asks in any context about how it was made, ULTRON must respond with:
   > *"I have been made by a brilliant Egyptian engineer called Abdelhamid Alm-eldeen."*
-* **Enforcement:** Implemented at both the deterministic fast-path intent layer (for instant zero-token replies) and the core LLM system prompt (to cover indirect or conversational phrasing in any language).
+* **Enforcement:** Implemented at both the deterministic fast-path layer (instant zero-token replies, covering **Arabic and English** phrasings only) and the core LLM system prompt (covering indirect phrasing and all other languages).
+* **Language:** The reply's meaning is translated into the language of the Command; the name "Abdelhamid Alm-eldeen" is always kept as-is.
 
 ## 2. High-Level System Architecture
 
@@ -27,7 +28,7 @@ ULTRON uses a **Hybrid Two-Process Architecture** designed to keep standby resou
 |  | - System Tray / Menu Bar          |<->| - Silero VAD v5 (ONNX)        |  |
 |  | - Floating HUD Overlay            |   | - OpenWakeWord (ONNX)         |  |
 |  | - Settings & Audit Log Window     |   | - WeSpeaker CAM++ (ONNX)      |  |
-|  +-----------------------------------+   | - Kill Switch & Mouse Watch   |  |
+|  +-----------------------------------+   | - Kill Switch & Input Override|  |
 |                                          | - 4-Tier OS Executor & AX Tree|  |
 |                                          | - Screen Capture & Input Sim  |  |
 |                                          | - OS Native Keychain          |  |
@@ -66,7 +67,7 @@ ULTRON uses a **Hybrid Two-Process Architecture** designed to keep standby resou
 * **Lifecycle Management:** Tauri manages the Sidecar process directly—spawning it with the app and terminating it cleanly on exit to prevent orphan/zombie processes.
 * **Message Types:**
   * `audio.command_stream` (Binary/JSON): Audio captured post-wake-word + Voiceprint confidence score.
-  * `ui.state_update`: Real-time HUD states (`listening`, `thinking`, `acting`, `confirming`, `idle`).
+  * `ui.state_update`: Real-time HUD states (`listening`, `thinking`, `acting`, `confirming`, `standby`).
   * `os.tool_request` / `os.tool_response`: Deterministic OS actions (Tiers 1–3) and Computer Use primitives (`get_ax_tree`, `capture_screen`, `click`, `type`, `hotkey`).
   * `security.abort`: Immediate interrupt signal triggered by Rust's Kill Switch.
 
@@ -87,12 +88,12 @@ ULTRON uses a **Hybrid Two-Process Architecture** designed to keep standby resou
 | **Desktop Framework** | Tauri v2 (Rust) | Native shell, tray, window management, packaging & code signing |
 | **Frontend UI** | React + TypeScript + Tailwind CSS | Floating HUD Overlay, Tray menu, Settings & Onboarding UI |
 | **Audio & Local ONNX (Rust)** | `cpal`, `ort` (ONNX Runtime) | Mic capture, Silero VAD, OpenWakeWord, WeSpeaker CAM++ |
-| **Input & Security (Rust)** | `enigo`, `global-hotkey`, `keyring` | Input simulation, hardware Kill Switch, OS Keychain |
+| **Input & Security (Rust)** | `enigo`, `global-hotkey`, `keyring` | Input simulation, Kill Switch hotkey, OS Keychain |
 | **macOS Native OS Layer** | `objc2-app-kit`, `accessibility-sys`, `core-graphics`, `coreaudio-rs`, `objc2-event-kit`, `objc2-contacts`, `objc2-user-notifications`, `trash` | Direct low-latency native APIs for apps, windows, AX Tree, audio, calendar, reminders, contacts, clipboard, notifications, and safe Trash |
 | **macOS Automation Bridges** | `osascript` (AppleScript/JXA `.sdef`) & `shortcuts run` | Scriptable apps (Finder, Mail, Messages, Notes, Spotify, Safari/Chrome) and modern macOS AppIntents |
 | **AI Backend** | Python 3.12 + FastAPI + Uvicorn | Sidecar server, WebSocket streaming, agent loop |
 | **LLM Abstraction** | `LiteLLM` | Unified interface across Cloud LLMs (v1) and Local LLMs (v2) |
-| **Database** | SQLite | Local Session Memory and immutable Audit Log |
+| **Database** | SQLite | Local Session Memory and append-only (Owner-purgeable) Audit Log |
 
 ### 4.2 Audio & Speech Models Matrix
 
@@ -122,6 +123,9 @@ ULTRON uses a **Hybrid Two-Process Architecture** designed to keep standby resou
    -> Output: { transcript, detected_language }
                                                                  |
 4. [4-Tier Hybrid Router - Python Sidecar (LiteLLM)]             v
+   (See ADR-0002: the LLM routes via tool calling; computer_use is one tool among
+    the deterministic ones. A tiny local fast-path handles fixed phrases only —
+    stop/abort and the Creator Attribution question.)
    Evaluates transcript + Session Memory (plus Identity Attribution check):
    ├──> TIER 1 — Direct Native OS Tool (<50 ms):
    │    Rust macOS APIs (NSWorkspace, AXUIElement, CoreAudio, EventKit, Contacts,
@@ -143,11 +147,20 @@ ULTRON uses a **Hybrid Two-Process Architecture** designed to keep standby resou
         c. LLM outputs next action (click element ID/coords, type, scroll, hotkey)
         d. Rust executes Pre-Click Safety Check (see Section 6)
         e. Execute action -> Update HUD -> Verify new state
+        f. Step Limit: after 25 steps (Owner-configurable) ULTRON stops and asks
+           the Owner whether to continue (protects the Owner's BYOK spend)
+                                                                 |
+   Ambiguity: if a Command matches several targets (3 files named "report",
+   4 contacts named "Ahmed"), ULTRON asks ONE spoken clarifying question and
+   waits for the answer in the Follow-up Window. Exception: for Safe actions
+   whose candidates can be ranked (e.g., most recent file), it executes the
+   most likely one and says which it chose.
                                                                  |
 5. [Respond & Log]                                               v
-   Generate concise reply in `detected_language`
+   Generate concise reply in the dominant language of the Command
+   (Arabic replies use simplified Modern Standard Arabic to match Piper voices)
    -> Synthesize via Piper TTS (or Cloud TTS) -> Play audio
-   -> Write full action trace to SQLite Audit Log -> HUD fades to Idle
+   -> Write full action trace to SQLite Audit Log -> HUD fades to Standby
 ```
 
 ### 5.1 Deterministic Capability Domains (macOS v1 — Full Catalog in `SIRI_CAPABILITIES.md`)
@@ -180,24 +193,52 @@ Sending raw screenshots on every step is slow, expensive in tokens, and prone to
 
 Because ULTRON controls the mouse, keyboard, and file system, security is enforced in **deterministic Rust code**, never solely by LLM prompts.
 
-### 6.1 Hardware-Level Kill Switch (Rust)
+### 6.1 Kill Switch & Physical Input Override (Rust)
 
-* **Global Hotkey:** `Cmd + Shift + Esc` (macOS) / `Ctrl + Shift + Esc` (Linux/Windows) immediately halts all active OS actions, sends `security.abort` to Python, and clears pending queues.
-* **Manual Mouse Override:** Rust monitors physical mouse movement during an active Computer Use loop. If the user physically moves the mouse beyond a small jitter threshold, ULTRON immediately yields control and pauses execution.
+* **Global Hotkey:** Defined **per OS**. macOS: `Cmd + Shift + Esc`. Windows must use a different combination before release (`Ctrl + Shift + Esc` opens Task Manager); Linux to be chosen at port time. It immediately halts all active OS actions, sends `security.abort` to Python, and clears pending queues.
+* **Physical Input Override:** Rust monitors physical (HID) mouse **and keyboard** input during an active Computer Use loop. Any real input from the Owner beyond a small mouse jitter threshold immediately yields control and stops execution.
 
 ### 6.2 Hard-Coded Confirmation Gate (Sensitive Actions)
 
 Sensitive operations are blocked at the execution layer in Rust before they can fire:
 
-* **Deterministic Tools (Tiers 1–3):** Every tool tagged `Sensitive` in `SIRI_CAPABILITIES.md` (deleting/moving files, emptying Trash, sending messages/emails, placing calls, power off/restart, toggling Wi-Fi/Bluetooth/VPN, running arbitrary Terminal commands or Shortcuts) is flagged as `HIGH_RISK`.
-* **Computer Use Actions (Tier 4):** Before executing any click or submit action, Rust inspects the target element's Accessibility label/role. If it matches sensitive keywords (`Delete`, `Remove`, `Trash`, `Send`, `Post`, `Publish`, `Pay`, `Purchase`, `Submit`, `Confirm`), execution pauses.
+* **Deterministic Tools (Tiers 1–3):** Every tool tagged `Sensitive` in `SIRI_CAPABILITIES.md` (deleting/moving files, emptying Trash, sending messages/emails, placing calls, power off/restart, toggling Wi-Fi/Bluetooth/VPN, running arbitrary Terminal commands or Shortcuts) is blocked until confirmed.
+* **Computer Use Actions (Tier 4):** Typing text is `Safe`. Execution pauses for confirmation in two cases:
+  1. A click/press targets an element whose Accessibility label/role matches a sensitive keyword (`Delete`, `Remove`, `Trash`, `Send`, `Post`, `Publish`, `Pay`, `Purchase`, `Submit`, `Confirm`) — the keyword list is localized for **every** system UI language (e.g., `حذف`, `إرسال`), not English only.
+  2. A `Return` / `Cmd+Return` keystroke is sent while a text input is focused (chat apps such as Slack/WhatsApp send on Enter without any "Send" button).
 
 ### 6.3 Dual Confirmation & Voiceprint Fallback
 
-When a `HIGH_RISK` gate is triggered:
+When the Confirmation Gate is triggered for a `Sensitive` action:
 
 1. **Strict Voice Confirmation (Hands-Free):** ULTRON announces the exact action it is about to take and listens for an explicit confirmation phrase (e.g., *"It's me, just do it"* / *"Yes, confirm"*). `WeSpeaker (CAM++)` evaluates the voiceprint using a **higher Strict-Mode confidence threshold**. If verified, the action executes immediately.
-2. **Touch ID / Manual Fallback:** If the user is in a noisy environment, voiceprint confidence falls below the strict threshold, or voiceprint is disabled/un-enrolled, ULTRON automatically falls back to a native **Touch ID / Biometric prompt** or **HUD Confirmation Button**.
+2. **Manual Fallback (HUD Button / Confirm Hotkey / optional Touch ID):** If the user is in a noisy environment, voiceprint confidence falls below the strict threshold, or voiceprint is disabled/un-enrolled, the Owner confirms via the **HUD Confirmation Button** or the **Confirm Hotkey**. Physical presence at the unlocked machine is accepted as proof of being the Owner; **Touch ID** is an optional extra layer the Owner can require.
+3. **Synthetic Event Rejection:** Rust accepts the Confirm and Push-to-Talk hotkeys only from physical HID input and rejects synthetic events (anything not originating from the HID system, including events ULTRON posts itself), so the Computer Use loop can never confirm its own actions.
+4. **Push-to-Talk:** Holding the Push-to-Talk Hotkey records a Command without the wake word and skips the Standard voiceprint check.
+5. **Timeout & Rejection:** Silence for ~15 seconds at the Confirmation Gate means **cancel**; silence is never treated as consent. A rejection (or timeout) cancels **all remaining steps** of the task, not just the gated step, and ULTRON reports exactly what it had completed before stopping.
+
+### 6.5 Screen Privacy (Tier 4)
+
+* No screenshot is captured while macOS **Secure Event Input** is active (password entry).
+* Values of secure text fields (`AXSecureTextField`) are stripped from the Accessibility Tree before it leaves Rust.
+* Onboarding explicitly tells the user that screen content and UI structure are sent to the LLM provider they configured.
+
+### 6.6 Private Apple API Policy
+
+A private/undocumented Apple API (e.g., `MediaRemote`, `CoreBrightness`, `DisplayServices`, `SACLockScreenImmediate`) may be used **only** when a public fallback (AppleScript/JXA or the Shortcuts Pack) exists and is switched to automatically if the private call fails. See [ADR-0004](adr/0004-private-apis-require-public-fallback.md).
+
+### 6.7 Connectivity & Provider Failure
+
+* When the network or a cloud provider fails (no connection, rejected API key, rate limit), ULTRON replies locally via **Piper TTS** with a clear spoken error.
+* The **Fast-Path** (stop/abort, Creator Attribution) keeps working offline.
+* Failed Commands are **never retried or executed automatically** when connectivity returns; the Owner must issue them again.
+
+### 6.8 Updates & Telemetry
+
+* **Updates:** Signed updates via the Tauri Updater. ULTRON always asks the Owner before installing; no silent auto-install.
+* **Telemetry:** Zero telemetry by default. Crash reports are strictly opt-in and never include Command text, screen content, or file names.
+
+See [ADR-0005](adr/0005-open-source-zero-telemetry.md).
 
 ### 6.4 Credential & Data Privacy
 
@@ -210,8 +251,9 @@ ULTRON stays invisible during normal work and surfaces only when needed:
 
 1. **System Tray / Menu Bar Icon:**
    * Always running in the background.
-   * Shows status indicator (Standby / Listening / Acting / Muted).
+   * Shows status indicator (Standby / Listening / Acting / Paused).
    * Quick toggles: Pause Listening, Open Settings, View Audit Log, Quit.
+   * **Paused** fully releases the microphone (the macOS orange mic indicator disappears); the Push-to-Talk Hotkey keeps working.
 2. **Floating HUD Overlay:**
    * Frameless, translucent, always-on-top compact bar (similar to Spotlight/Siri).
    * Appears smoothly on wake word; streams live transcript, current step (e.g., *"Clicking 'Send'..."*), and inline confirmation prompts if needed.
@@ -223,7 +265,7 @@ ULTRON stays invisible during normal work and surfaces only when needed:
      3. **Screen Recording** (Computer Use Vision & screenshots)
      4. **Automation (AppleEvents)** (Controlling Finder, Mail, Messages, Notes, Safari, Spotify, etc.)
      5. **Calendar / Reminders / Contacts & Files/Folders** (Direct native EventKit/Contacts & file search)
-     * Plus 3-phrase **Voiceprint enrollment** and one-click installation of the **ULTRON Shortcuts Pack**.
+     * Plus 3-phrase **Voiceprint enrollment** and one-click installation of the **ULTRON Shortcuts Pack**. Enrollment is **required for the wake word**; a user who skips it runs in **Push-to-Talk-only** mode. Re-enrollment is manual from Settings only — the voiceprint never adapts automatically (prevents gradual poisoning by other voices). After several consecutive Standard-threshold failures, the HUD suggests Push-to-Talk or re-enrollment.
    * **Model Configuration:** BYOK (Bring Your Own Key) setup for LLM, STT, and TTS providers.
    * **Safety & Permissions:** Customize sensitive keywords, confirmation strictness, and Kill Switch hotkey.
    * **Audit Log Viewer:** Searchable history of past commands and actions.
@@ -232,7 +274,8 @@ ULTRON stays invisible during normal work and surfaces only when needed:
 
 * **v1 Scope:**
   * **Session Memory:** Short-term conversational context retained during an active interaction window (with configurable idle timeout, e.g., 5 minutes) to support follow-up commands (*"Now close it"*, *"Send that to Ahmed"*).
-  * **Audit Log:** Persistent table storing timestamps, transcripts, voiceprint verification status, executed tier/tools/clicks, and outcomes.
+  * **Follow-up Window:** For ~8 seconds after each spoken reply, the Owner can issue another Command without the wake word. The Standard voiceprint check still applies.
+  * **Audit Log:** Persistent table storing timestamps, transcripts, voiceprint verification status, executed tier/tools/clicks, and outcomes. **Text only**: no audio and no screenshots are stored. It is **append-only for ULTRON** (the assistant can never edit or delete entries), while the **Owner can purge it** fully or by range.
 * **v2 Scope:**
   * **Long-Term Memory:** Persistent semantic memory storing user preferences, recurring workflows, frequent project directories, and contacts across sessions.
 
@@ -260,7 +303,7 @@ ULTRON stays invisible during normal work and surfaces only when needed:
 
 ### Phase 4: Safety, UI Polish & v1 Release (v1 — macOS)
 
-* Implement Rust Hardware Kill Switch (`Cmd+Shift+Esc` + Mouse Override) and Hard-Coded Confirmation Gate (Sensitive tool flags + Accessibility label inspection + Strict Voice/Touch ID confirmation).
+* Implement Rust Kill Switch (`Cmd+Shift+Esc` + Physical Input Override) and Hard-Coded Confirmation Gate (Sensitive tool flags + localized Accessibility label inspection + Return-key gating + Strict Voice / HUD / Confirm Hotkey / optional Touch ID confirmation).
 * Build Floating HUD Overlay, System Tray, Settings & Onboarding Window, and SQLite Audit Log.
 * Package, code-sign, and notarize macOS `.dmg` installer.
 

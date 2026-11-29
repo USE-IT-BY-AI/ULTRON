@@ -7,6 +7,8 @@
 - [Product Specifications & Security Boundaries](docs/ULTRON.md)
 - [System Architecture, 4-Tier Hybrid Router & Engineering Plan](docs/PLAN.md)
 - [macOS Deterministic Capabilities Inventory](docs/SIRI_CAPABILITIES.md)
+- [Glossary (canonical domain terms)](GLOSSARY.md)
+- [Architecture Decision Records](docs/adr/)
 
 ## Repository Layout
 
@@ -15,3 +17,7 @@
 - `sidecar/` — Python FastAPI/Uvicorn AI orchestration sidecar (router, brain, computer use, speech, tools, memory)
 - `assets/` — Local model weights (`assets/models/`) and macOS Shortcuts pack (`assets/shortcuts/`)
 - `docs/` — Architecture and specification documents
+
+## License
+
+ULTRON is licensed under the [GNU General Public License v3.0](LICENSE). External contributions require signing a Contributor License Agreement (CLA) so that USE IT BY AI can offer commercial dual-licensing in the future (see [ADR-0005](docs/adr/0005-open-source-zero-telemetry.md)).

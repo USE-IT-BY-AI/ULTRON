@@ -1,0 +1,5 @@
+# Free, open source, and zero telemetry by default
+
+The product listens continuously, sees the screen, and controls input, so user trust is the main adoption barrier, especially for a developer audience. v1 has no revenue to protect (users bring their own API keys), so we publish the source openly and give v1 away for free. Telemetry is off by default, and crash reports are opt-in and exclude Command text, screen content, and file names. The alternative, a closed-source build with analytics, was rejected because it would undercut the privacy claims the product depends on. Going open source is effectively irreversible for any code already published.
+
+The license is **GPL-3.0**. The bundled local TTS engine (Piper, now `OHF-Voice/piper1-gpl`) is itself GPL-3.0, so a permissive license (Apache-2.0/MIT) would have forced us to legally isolate or replace it. GPL also prevents closed-source forks of a product whose value rests on transparency. To keep a future commercial dual-licensing option open, USE IT BY AI must hold the rights to all code, so external contributions require a Contributor License Agreement (CLA).

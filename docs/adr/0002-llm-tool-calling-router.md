@@ -1,0 +1,3 @@
+# The LLM is the Router; Computer Use is just another Tool
+
+Despite the "4-Tier" naming, routing is not a deterministic intent classifier walking Tiers 1→4. A single LLM tool-calling step picks the Tool, and `computer_use` sits in the same tool list as the deterministic Tools. Multilingual and code-switched speech makes a hand-written intent matcher too brittle for a public product. The cost is extra routing latency on every Command, so the published Tier latencies describe execution only. A tiny local Fast-Path handles a fixed set of phrases (stop/abort, the creator question) without the LLM.

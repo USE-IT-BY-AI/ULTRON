@@ -1,0 +1,3 @@
+# Private Apple APIs are allowed only with an automatic public fallback
+
+Several of the fastest deterministic Tools rely on private or undocumented Apple frameworks (`MediaRemote`, `CoreBrightness`, `DisplayServices`, `SACLockScreenImmediate`). Distribution is outside the Mac App Store anyway, since Accessibility control is incompatible with the App Sandbox, so private APIs are not forbidden by review. But Apple changes or restricts them without notice. A private API may therefore be used only when a public path (AppleScript/JXA or the Shortcuts Pack) exists and is switched to automatically if the private call fails. A Tool with no public fallback must use the public path or Computer Use instead.

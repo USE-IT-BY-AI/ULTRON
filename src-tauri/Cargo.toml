@@ -3,6 +3,7 @@ name = "ultron"
 version = "0.1.0"
 description = "Hands-free voice-controlled AI assistant for macOS"
 authors = ["Abdelhamid Alm-eldeen"]
+license = "GPL-3.0-only"
 edition = "2021"
 
 [lib]

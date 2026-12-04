@@ -1,0 +1,9 @@
+# macOS HID safety layers, Physical Input Override tuning, and Touch ID fallback
+
+On macOS 15 Sequoia, no single input API satisfies all safety requirements simultaneously, so Rust separates them into three layers:
+
+1. **Confirm Hotkey & Push-to-Talk Hotkey (`IOHIDManager`):** Monitored via hardware-only `IOHIDManager` callbacks (requiring macOS **Input Monitoring** permission during Onboarding). Synthetic `CGEventPost` / `enigo` events bypass IOKit HID completely, deterministically preventing **Computer Use** from confirming its own **Sensitive** actions or triggering **Push-to-Talk Hotkey**.
+2. **Kill Switch (`global-hotkey` / `RegisterEventHotKey`):** Uses Carbon `RegisterEventHotKey` (`Cmd+Shift+Esc`) as the primary listener because it requires zero TCC permissions and continues firing even while `EnableSecureEventInput()` is active (password prompts, Terminal Secure Keyboard Entry), mirrored in `CGEventTap` / `IOHIDManager`.
+3. **Physical Input Override (`CGEventTap` + random nonce):** Uses a listen-only `CGEventTap` via `objc2-core-graphics` so built-in MacBook trackpads and external mice share unified Quartz coordinates. Every `enigo` event ULTRON posts is tagged with a per-launch CSPRNG `event_source_user_data` nonce and checked against `(user_data == session_nonce && source_pid == getpid())` so ULTRON never self-aborts. Any physical click, keystroke, scroll, or pointer displacement exceeding **15 logical points (`> 15 pt`)** immediately halts **Computer Use**.
+
+When the **Owner** enables optional **Touch ID** as an extra layer on the **Confirmation Gate**, Rust invokes `objc2-local-authentication` with `LAPolicy.deviceOwnerAuthentication`, which prompts Touch ID and automatically falls back to macOS account password or Apple Watch authentication when no Touch ID sensor is available (e.g., Mac Studio or clamshell mode).

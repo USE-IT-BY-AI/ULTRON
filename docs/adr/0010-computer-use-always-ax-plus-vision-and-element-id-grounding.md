@@ -1,0 +1,7 @@
+# Tier 4 Computer Use sends pruned AX Tree plus Screenshot every step
+
+On every step of the **Tier** 4 **Computer Use** loop, Rust captures both a pruned `AXUIElement` tree and a screenshot (`ScreenCaptureKit` / `SCScreenshotManager`) and sends them to the configured Vision/Computer-Use LLM slot (via `litellm-core` across OpenRouter, Gemini, OpenAI, or Claude). Always pairing visual context with structured accessibility metadata maximizes reliability across native AppKit, browser, and Electron surfaces.
+
+To prevent IPC freezes and token blowup, Rust bounds AX traversal (e.g., max depth `12`, cap `~250` visible interactive elements, `AXUIElementSetMessagingTimeout` at `0.5–1.0 s`, batched `AXUIElementCopyMultipleAttributeValues`, and per-session `AXManualAccessibility` / `AXEnhancedUserInterface` activation without per-action toggling). The model targets actions by **AX Element ID first**—which Rust resolves directly to `AXPosition + AXSize / 2` in Quartz logical points (1:1 with `enigo`)—with raw `(x, y)` screenshot coordinates (scaled by the target display's `backingScaleFactor` plus display origin) as a fallback for elements absent from the AX tree.
+
+Action outcomes are verified on the next step by comparing the updated AX tree and screenshot. When a **Command** reaches the 25-step **Step Limit**, ULTRON pauses and asks the **Owner** via voice and the **HUD** whether to continue for another 25 steps.

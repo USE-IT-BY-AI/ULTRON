@@ -215,7 +215,7 @@ impl UltronHost {
             match msg {
                 IpcInbound::UiStateUpdate(update) => {
                     if update.state.is_active() {
-                        if !self.is_aborted() && !self.is_paused() {
+                        if !self.is_aborted() {
                             self.apply_hud_state_update(update)?;
                         }
                     } else {
@@ -245,11 +245,7 @@ impl UltronHost {
             HostError::Protocol(format!("sidecar closed before completing {cmd_id}"))
         })?;
 
-        if !result.aborted
-            && self.standby_linger > Duration::ZERO
-            && !self.is_aborted()
-            && !self.is_paused()
-        {
+        if !result.aborted && self.standby_linger > Duration::ZERO && !self.is_aborted() {
             self.wait_interruptible_linger(self.standby_linger);
         }
 
@@ -726,10 +722,36 @@ mod tests {
 
         let _ = host.issue_command("Who created you?").expect("respawns");
         assert_eq!(launcher.spawn_count(), 2);
+        assert_eq!(hud.created_count.load(Ordering::SeqCst), 2);
+        assert_eq!(hud.destroyed_count.load(Ordering::SeqCst), 2);
+        assert_eq!(host.current_state().state, UltronState::Paused);
+        assert!(!hud.is_hud_active());
 
         host.shutdown().expect("shutdown succeeds");
         assert!(!host.is_sidecar_running());
         assert!(!hud.is_hud_active());
+    }
+
+    #[test]
+    fn command_issued_while_paused_shows_hud_and_returns_to_paused() {
+        let launcher = Arc::new(FakeLauncher::new());
+        let clock = Arc::new(FakeClock::new());
+        let sidecar = SidecarManager::new(launcher, clock);
+        let hud = Arc::new(FakeHudHost::new());
+        let host = UltronHost::new(sidecar, Arc::new(FakeTransport::auto()), hud.clone());
+
+        host.toggle_pause().expect("enter paused");
+        assert_eq!(host.current_state().state, UltronState::Paused);
+        assert_eq!(hud.created_count.load(Ordering::SeqCst), 0);
+
+        let result = host
+            .issue_command("Who created you?")
+            .expect("command succeeds while paused");
+        assert!(result.reply.contains("Abdelhamid Alm-eldeen"));
+        assert_eq!(hud.created_count.load(Ordering::SeqCst), 1);
+        assert_eq!(hud.destroyed_count.load(Ordering::SeqCst), 1);
+        assert!(!hud.is_hud_active());
+        assert_eq!(host.current_state().state, UltronState::Paused);
     }
 
     #[test]

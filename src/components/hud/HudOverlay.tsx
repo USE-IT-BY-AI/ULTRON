@@ -10,7 +10,11 @@ const STATUS_BADGE: Record<HudStatus, string> = {
 };
 
 export function HudOverlay() {
-  const { status, transcript, detail } = useUltronState();
+  const { status, transcript, detail, visible } = useUltronState();
+
+  if (!visible) {
+    return null;
+  }
 
   return (
     <div className="flex h-screen w-screen items-center justify-center bg-transparent">

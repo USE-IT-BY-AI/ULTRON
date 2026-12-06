@@ -1,3 +1,4 @@
+use crate::settings::RuntimeSlotConfig;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -75,7 +76,7 @@ impl UiStateUpdate {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommandResult {
     pub id: String,
     pub handled_by: String,
@@ -83,19 +84,35 @@ pub struct CommandResult {
     pub language: String,
     pub reply: String,
     pub aborted: bool,
+    #[serde(default)]
+    pub tool_name: Option<String>,
+    #[serde(default)]
+    pub tool_arguments: Option<serde_json::Value>,
+    #[serde(default)]
+    pub tool_tier: Option<u8>,
+    #[serde(default)]
+    pub slot_used: Option<String>,
+    #[serde(default)]
+    pub error_code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type")]
 pub enum IpcOutbound {
+    #[serde(rename = "config.sync")]
+    ConfigSync {
+        fast_router: RuntimeSlotConfig,
+        vision_computer_use: RuntimeSlotConfig,
+    },
     #[serde(rename = "command.execute")]
     CommandExecute { id: String, text: String },
     #[serde(rename = "security.abort")]
     SecurityAbort { id: String, reason: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum IpcInbound {
+    ConfigSynced,
     UiStateUpdate(UiStateUpdate),
     CommandResult(CommandResult),
 }
@@ -103,6 +120,8 @@ pub enum IpcInbound {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
 enum TaggedInbound {
+    #[serde(rename = "config.synced")]
+    ConfigSynced,
     #[serde(rename = "ui.state_update")]
     UiStateUpdate {
         state: UltronState,
@@ -201,6 +220,11 @@ impl IpcTransport for TungsteniteIpcTransport {
                 match frame {
                     Ok(Message::Text(text)) => {
                         match serde_json::from_str::<TaggedInbound>(&text) {
+                            Ok(TaggedInbound::ConfigSynced) => {
+                                if inbound_tx.send(Ok(Some(IpcInbound::ConfigSynced))).is_err() {
+                                    break;
+                                }
+                            }
                             Ok(TaggedInbound::UiStateUpdate {
                                 state,
                                 transcript,
@@ -297,6 +321,7 @@ mod tests {
         let mut en_reply = String::new();
         for _ in 0..5 {
             match receiver.recv().expect("recv message") {
+                Some(IpcInbound::ConfigSynced) => {}
                 Some(IpcInbound::UiStateUpdate(update)) => seen_states.push(update.state),
                 Some(IpcInbound::CommandResult(res)) => en_reply = res.reply,
                 None => panic!("unexpected EOF"),

@@ -2,6 +2,9 @@ from dataclasses import dataclass
 import re
 import unicodedata
 
+from app.brain.llm_client import BrainClient, BrainError, RuntimeLlmConfig
+from app.tools.registry import ToolRegistry
+
 CREATOR_NAME = "Abdelhamid Alm-eldeen"
 CREATOR_REPLY_EN = (
     f"I have been made by a brilliant Egyptian engineer called {CREATOR_NAME}."
@@ -216,9 +219,14 @@ class CommandOutcome:
     language: str
     reply: str
     aborted: bool = False
+    tool_name: str | None = None
+    tool_arguments: dict[str, object] | None = None
+    tool_tier: int | None = None
+    slot_used: str | None = None
+    error_code: str | None = None
 
     def to_ipc_payload(self, cmd_id: str) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "type": "command.result",
             "id": cmd_id,
             "handled_by": self.handled_by,
@@ -227,12 +235,35 @@ class CommandOutcome:
             "reply": self.reply,
             "aborted": self.aborted,
         }
+        if self.tool_name is not None:
+            payload["tool_name"] = self.tool_name
+        if self.tool_arguments is not None:
+            payload["tool_arguments"] = self.tool_arguments
+        if self.tool_tier is not None:
+            payload["tool_tier"] = self.tool_tier
+        if self.slot_used is not None:
+            payload["slot_used"] = self.slot_used
+        if self.error_code is not None:
+            payload["error_code"] = self.error_code
+        return payload
 
 
 class HybridRouter:
-    """Routes commands locally via Fast-Path before any LLM slot is needed."""
+    """Routes Commands via Fast-Path first, then via the single litellm-core Router."""
 
-    def handle_command(self, text: str) -> CommandOutcome:
+    def __init__(
+        self,
+        brain: BrainClient | None = None,
+        tools: ToolRegistry | None = None,
+    ) -> None:
+        self._brain = brain or BrainClient()
+        self._tools = tools or ToolRegistry()
+
+    async def handle_command(
+        self,
+        text: str,
+        config: RuntimeLlmConfig | None = None,
+    ) -> CommandOutcome:
         fast_match = match_fast_path(text)
         if fast_match is not None:
             return CommandOutcome(
@@ -244,16 +275,38 @@ class HybridRouter:
             )
 
         lang = detect_language(text)
+        try:
+            decision = await self._brain.route_command(text, config, self._tools)
+        except BrainError as err:
+            return CommandOutcome(
+                handled_by="error",
+                action="error",
+                language=lang,
+                reply=err.user_message(lang),
+                aborted=False,
+                error_code=err.code,
+            )
+
+        if decision.kind == "tool_call":
+            return CommandOutcome(
+                handled_by="router",
+                action="tool_call",
+                language=lang,
+                reply=decision.reply,
+                aborted=False,
+                tool_name=decision.tool_name,
+                tool_arguments=decision.tool_arguments,
+                tool_tier=decision.tool_tier,
+                slot_used=decision.slot_used,
+            )
+
         return CommandOutcome(
-            handled_by="unrouted",
-            action="none",
+            handled_by="router",
+            action="reply",
             language=lang,
-            reply=(
-                "لم يتم تهيئة موجه النموذج اللغوي بعد."
-                if lang == "ar"
-                else "LLM router is not configured in this walking skeleton."
-            ),
+            reply=decision.reply,
             aborted=False,
+            slot_used=decision.slot_used,
         )
 
     def abort_outcome(self, language: str = "en") -> CommandOutcome:

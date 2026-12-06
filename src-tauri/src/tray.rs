@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tauri::image::Image;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager, WebviewWindowBuilder};
 
 pub fn update_tray_tooltip(app: &AppHandle, state: UltronState) {
     if let Some(tray) = app.tray_by_id("ultron-tray") {
@@ -43,17 +43,46 @@ fn spawn_command_from_tray(host: Arc<UltronHost>, phrase: &'static str) {
     });
 }
 
+fn open_settings_window(app: &AppHandle) -> tauri::Result<()> {
+    if let Some(window) = app.get_webview_window("settings") {
+        window.show()?;
+        window.set_focus()?;
+        return Ok(());
+    }
+
+    let settings_config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "settings")
+        .ok_or_else(|| tauri::Error::WindowNotFound)?;
+
+    WebviewWindowBuilder::from_config(app, settings_config)?
+        .visible(true)
+        .build()?;
+    Ok(())
+}
+
 pub fn setup_tray(app: &tauri::App, host: Arc<UltronHost>) -> tauri::Result<()> {
     let test_en =
         MenuItemBuilder::with_id("test_en", "Test Command (EN): Who created you?").build(app)?;
     let test_ar = MenuItemBuilder::with_id("test_ar", "Test Command (AR): من صنعك؟").build(app)?;
     let test_stop = MenuItemBuilder::with_id("test_stop", "Test Command: Stop").build(app)?;
+    let settings_item = MenuItemBuilder::with_id("settings", "Settings…").build(app)?;
     let pause_item =
         MenuItemBuilder::with_id("pause", "Pause / Resume Listening").build(app)?;
     let quit_item = MenuItemBuilder::with_id("quit", "Quit ULTRON").build(app)?;
 
     let menu = MenuBuilder::new(app)
-        .items(&[&test_en, &test_ar, &test_stop, &pause_item, &quit_item])
+        .items(&[
+            &test_en,
+            &test_ar,
+            &test_stop,
+            &settings_item,
+            &pause_item,
+            &quit_item,
+        ])
         .build()?;
 
     TrayIconBuilder::with_id("ultron-tray")
@@ -64,6 +93,9 @@ pub fn setup_tray(app: &tauri::App, host: Arc<UltronHost>) -> tauri::Result<()> 
             "test_en" => spawn_command_from_tray(host.clone(), "Who created you?"),
             "test_ar" => spawn_command_from_tray(host.clone(), "من صنعك؟"),
             "test_stop" => spawn_command_from_tray(host.clone(), "stop"),
+            "settings" => {
+                let _ = open_settings_window(app);
+            }
             "pause" => {
                 let pause_host = host.clone();
                 tauri::async_runtime::spawn_blocking(move || {

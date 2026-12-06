@@ -11,15 +11,11 @@
   },
   "app": {
     "macOSPrivateApi": true,
-    "trayIcon": {
-      "id": "ultron-tray",
-      "iconAsTemplate": true,
-      "tooltip": "ULTRON"
-    },
     "windows": [
       {
         "label": "hud",
         "title": "ULTRON HUD",
+        "create": false,
         "width": 520,
         "height": 120,
         "decorations": false,
@@ -33,6 +29,7 @@
       {
         "label": "settings",
         "title": "ULTRON Settings",
+        "create": false,
         "width": 860,
         "height": 640,
         "visible": false,

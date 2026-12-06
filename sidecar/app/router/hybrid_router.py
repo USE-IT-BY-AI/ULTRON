@@ -1,2 +1,266 @@
+from dataclasses import dataclass
+import re
+import unicodedata
+
+CREATOR_NAME = "Abdelhamid Alm-eldeen"
+CREATOR_REPLY_EN = (
+    f"I have been made by a brilliant Egyptian engineer called {CREATOR_NAME}."
+)
+CREATOR_REPLY_AR = f"تم تطويري بواسطة المهندس المصري المبدع {CREATOR_NAME}."
+ABORT_REPLY_EN = "Stopped."
+ABORT_REPLY_AR = "تم الإيقاف."
+
+_ARABIC_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
+_PUNCTUATION_RE = re.compile(r"[^\w\s\u0600-\u06FF]", re.UNICODE)
+_ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
+
+_EN_CREATOR_PHRASES = (
+    "who created you",
+    "who created ultron",
+    "who made you",
+    "who made ultron",
+    "who built you",
+    "who built ultron",
+    "who developed you",
+    "who developed ultron",
+    "who programmed you",
+    "who programmed ultron",
+    "who designed you",
+    "who designed ultron",
+    "who is your creator",
+    "whos your creator",
+    "who is your developer",
+    "whos your developer",
+    "who is behind ultron",
+)
+
+_AR_CREATOR_PHRASES = (
+    "من صنعك",
+    "مين صنعك",
+    "من عملك",
+    "مين عملك",
+    "من انشاك",
+    "مين انشاك",
+    "من طورك",
+    "مين طورك",
+    "من برمجك",
+    "مين برمجك",
+    "من بناك",
+    "مين بناك",
+    "من صممك",
+    "مين صممك",
+    "من هو صانعك",
+    "من هو مطورك",
+    "مين اللي عملك",
+    "من الذي صنعك",
+    "من الذي انشاك",
+    "من صنع الترون",
+    "مين عمل الترون",
+    "مين صنع الترون",
+)
+
+_EN_STOP_PHRASES = {
+    "stop",
+    "abort",
+    "cancel",
+    "halt",
+    "stop everything",
+    "stop now",
+    "cancel that",
+    "never mind",
+    "nevermind",
+}
+
+_AR_STOP_PHRASES = {
+    "قف",
+    "توقف",
+    "وقف",
+    "توقف الان",
+    "الغاء",
+    "الغي",
+    "الغ",
+    "بس",
+    "كفايه",
+    "كفاية",
+}
+
+_EN_STOP_TOKENS = {"stop", "abort", "cancel", "halt"}
+_EN_FILLER_TOKENS = {
+    "ultron",
+    "please",
+    "now",
+    "it",
+    "that",
+    "this",
+    "everything",
+    "all",
+    "right",
+    "immediately",
+}
+
+_AR_STOP_TOKENS = {"قف", "توقف", "وقف", "الغاء", "الغي", "الغ", "بس", "كفايه"}
+_AR_FILLER_TOKENS = {
+    "الترون",
+    "يا",
+    "لو",
+    "سمحت",
+    "من",
+    "فضلك",
+    "الان",
+    "الامر",
+    "كل",
+    "شيء",
+    "فورا",
+    "حالا",
+    "ده",
+    "دا",
+}
+
+
+@dataclass(frozen=True)
+class FastPathMatch:
+    action: str
+    language: str
+    reply: str
+    aborted: bool = False
+
+
+def _normalize_text(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text).lower()
+    text = _ARABIC_DIACRITICS_RE.sub("", text)
+    text = (
+        text.replace("أ", "ا")
+        .replace("إ", "ا")
+        .replace("آ", "ا")
+        .replace("ى", "ي")
+        .replace("ة", "ه")
+        .replace("'", "")
+        .replace("’", "")
+    )
+    text = _PUNCTUATION_RE.sub(" ", text)
+    return " ".join(text.split())
+
+
+def detect_language(text: str) -> str:
+    return "ar" if _ARABIC_CHAR_RE.search(text) else "en"
+
+
+def _matches_stop_tokens(
+    tokens: list[str], stop_tokens: set[str], filler_tokens: set[str]
+) -> bool:
+    return (
+        bool(tokens)
+        and any(tok in stop_tokens for tok in tokens)
+        and all(tok in stop_tokens or tok in filler_tokens for tok in tokens)
+    )
+
+
+def match_fast_path(text: str) -> FastPathMatch | None:
+    normalized = _normalize_text(text)
+    if not normalized:
+        return None
+
+    lang = detect_language(text)
+    tokens = normalized.split()
+
+    if normalized in _AR_STOP_PHRASES or _matches_stop_tokens(
+        tokens, _AR_STOP_TOKENS, _AR_FILLER_TOKENS
+    ):
+        return FastPathMatch(
+            action="abort",
+            language="ar",
+            reply=ABORT_REPLY_AR,
+            aborted=True,
+        )
+
+    if normalized in _EN_STOP_PHRASES or _matches_stop_tokens(
+        tokens, _EN_STOP_TOKENS, _EN_FILLER_TOKENS
+    ):
+        return FastPathMatch(
+            action="abort",
+            language="en",
+            reply=ABORT_REPLY_EN,
+            aborted=True,
+        )
+
+    if any(phrase in normalized for phrase in _AR_CREATOR_PHRASES):
+        return FastPathMatch(
+            action="creator_attribution",
+            language="ar",
+            reply=CREATOR_REPLY_AR,
+        )
+
+    if any(phrase in normalized for phrase in _EN_CREATOR_PHRASES):
+        return FastPathMatch(
+            action="creator_attribution",
+            language="en",
+            reply=CREATOR_REPLY_EN,
+        )
+
+    if lang == "ar" and any(
+        token in normalized for token in ("صنعك", "انشاك", "مطورك", "برمجك")
+    ):
+        return FastPathMatch(
+            action="creator_attribution",
+            language="ar",
+            reply=CREATOR_REPLY_AR,
+        )
+
+    return None
+
+
+@dataclass(frozen=True)
+class CommandOutcome:
+    handled_by: str
+    action: str
+    language: str
+    reply: str
+    aborted: bool = False
+
+    def to_ipc_payload(self, cmd_id: str) -> dict[str, object]:
+        return {
+            "type": "command.result",
+            "id": cmd_id,
+            "handled_by": self.handled_by,
+            "action": self.action,
+            "language": self.language,
+            "reply": self.reply,
+            "aborted": self.aborted,
+        }
+
+
 class HybridRouter:
-    pass
+    """Routes commands locally via Fast-Path before any LLM slot is needed."""
+
+    def handle_command(self, text: str) -> CommandOutcome:
+        fast_match = match_fast_path(text)
+        if fast_match is not None:
+            return CommandOutcome(
+                handled_by="fast_path",
+                action=fast_match.action,
+                language=fast_match.language,
+                reply=fast_match.reply,
+                aborted=fast_match.aborted,
+            )
+
+        lang = detect_language(text)
+        return CommandOutcome(
+            handled_by="unrouted",
+            action="none",
+            language=lang,
+            reply=(
+                "لم يتم تهيئة موجه النموذج اللغوي بعد."
+                if lang == "ar"
+                else "LLM router is not configured in this walking skeleton."
+            ),
+            aborted=False,
+        )
+
+    def abort_outcome(self, language: str = "en") -> CommandOutcome:
+        return CommandOutcome(
+            handled_by="fast_path",
+            action="abort",
+            language="ar" if language == "ar" else "en",
+            reply=ABORT_REPLY_AR if language == "ar" else ABORT_REPLY_EN,
+            aborted=True,
+        )

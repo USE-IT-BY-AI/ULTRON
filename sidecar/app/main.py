@@ -36,51 +36,53 @@ def _is_authorized(websocket: WebSocket) -> bool:
     return hmac.compare_digest(provided, expected)
 
 
-async def _send_json_locked(
-    websocket: WebSocket, send_lock: asyncio.Lock, payload: dict[str, object]
-) -> None:
-    async with send_lock:
-        await websocket.send_json(payload)
+class _WsSession:
+    def __init__(self, websocket: WebSocket) -> None:
+        self._websocket = websocket
+        self._send_lock = asyncio.Lock()
+        self._active_task: asyncio.Task[None] | None = None
 
+    async def send_json(self, payload: dict[str, object]) -> None:
+        async with self._send_lock:
+            await self._websocket.send_json(payload)
 
-async def _send_state(
-    websocket: WebSocket,
-    send_lock: asyncio.Lock,
-    state: str,
-    *,
-    transcript: str = "",
-    detail: str = "",
-) -> None:
-    await _send_json_locked(
-        websocket,
-        send_lock,
-        {
-            "type": "ui.state_update",
-            "state": state,
-            "transcript": transcript,
-            "detail": detail,
-        },
-    )
+    async def send_state(
+        self,
+        state: str,
+        *,
+        transcript: str = "",
+        detail: str = "",
+    ) -> None:
+        await self.send_json(
+            {
+                "type": "ui.state_update",
+                "state": state,
+                "transcript": transcript,
+                "detail": detail,
+            }
+        )
 
+    async def cancel_active_task(self) -> None:
+        if self._active_task is not None and not self._active_task.done():
+            self._active_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._active_task
+        self._active_task = None
 
-async def _execute_command(
-    websocket: WebSocket,
-    send_lock: asyncio.Lock,
-    cmd_id: str,
-    text: str,
-) -> None:
-    await _send_state(websocket, send_lock, "listening", transcript=text)
-    await _send_state(websocket, send_lock, "thinking", transcript=text)
-    outcome = _router.handle_command(text)
-    await _send_state(
-        websocket,
-        send_lock,
-        "acting",
-        transcript=text,
-        detail=outcome.reply,
-    )
-    await _send_json_locked(websocket, send_lock, outcome.to_ipc_payload(cmd_id))
-    await _send_state(websocket, send_lock, "standby")
+    async def start_command(self, cmd_id: str, text: str) -> None:
+        await self.cancel_active_task()
+        self._active_task = asyncio.create_task(self._execute_command(cmd_id, text))
+        # Yield so immediate sequential fast-path execution finishes in order,
+        # while remaining interruptible if a concurrent security.abort arrives.
+        await asyncio.sleep(0)
+
+    async def _execute_command(self, cmd_id: str, text: str) -> None:
+        await self.send_state("listening", transcript=text)
+        await self.send_state("thinking", transcript=text)
+        outcome = _router.handle_command(text)
+        await self.send_state("acting", transcript=text, detail=outcome.reply)
+        await self.send_json(outcome.to_ipc_payload(cmd_id))
+        await self.send_state("standby")
 
 
 @app.get("/health")
@@ -95,8 +97,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         return
 
     await websocket.accept()
-    send_lock = asyncio.Lock()
-    active_task: asyncio.Task[None] | None = None
+    session = _WsSession(websocket)
 
     try:
         while True:
@@ -104,46 +105,24 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             msg_type = payload.get("type")
 
             if msg_type == "ping":
-                await _send_json_locked(websocket, send_lock, {"type": "pong"})
+                await session.send_json({"type": "pong"})
                 continue
 
             if msg_type == "command.execute":
-                if active_task is not None and not active_task.done():
-                    active_task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await active_task
-
                 cmd_id = str(payload.get("id", ""))
                 text = str(payload.get("text") or "")
-                active_task = asyncio.create_task(
-                    _execute_command(websocket, send_lock, cmd_id, text)
-                )
-                # Yield so immediate sequential fast-path execution finishes in order,
-                # while remaining interruptible if a concurrent security.abort arrives.
-                await asyncio.sleep(0)
+                await session.start_command(cmd_id, text)
                 continue
 
             if msg_type == "security.abort":
-                if active_task is not None and not active_task.done():
-                    active_task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await active_task
-                active_task = None
-
+                await session.cancel_active_task()
                 cmd_id = str(payload.get("id", ""))
-                await _send_state(websocket, send_lock, "standby", detail="Aborted")
-                await _send_json_locked(
-                    websocket,
-                    send_lock,
-                    _router.abort_outcome().to_ipc_payload(cmd_id),
-                )
+                await session.send_state("standby", detail="Aborted")
+                await session.send_json(_router.abort_outcome().to_ipc_payload(cmd_id))
     except WebSocketDisconnect:
         return
     finally:
-        if active_task is not None and not active_task.done():
-            active_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await active_task
+        await session.cancel_active_task()
 
 
 def run_server(host: str = "127.0.0.1", port: int = 0) -> None:

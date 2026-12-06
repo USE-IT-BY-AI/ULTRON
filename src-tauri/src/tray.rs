@@ -1,67 +1,21 @@
-use crate::host::{HudWindowHost, UltronHost};
-use crate::ipc::{UiStateUpdate, UltronState};
+use crate::host::UltronHost;
+use crate::ipc::UltronState;
 use std::sync::Arc;
 use tauri::image::Image;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::AppHandle;
 
-pub struct TauriHudHost {
-    app: AppHandle,
-}
-
-impl TauriHudHost {
-    pub fn new(app: AppHandle) -> Self {
-        Self { app }
-    }
-}
-
-impl HudWindowHost for TauriHudHost {
-    fn ensure_hud_created(&self) -> Result<(), String> {
-        if self.app.get_webview_window("hud").is_none() {
-            WebviewWindowBuilder::new(&self.app, "hud", WebviewUrl::App("index.html".into()))
-                .title("ULTRON HUD")
-                .inner_size(520.0, 120.0)
-                .decorations(false)
-                .transparent(true)
-                .always_on_top(true)
-                .skip_taskbar(true)
-                .resizable(false)
-                .center()
-                .visible(true)
-                .build()
-                .map_err(|e| format!("failed to build HUD WKWebView: {e}"))?;
-        }
-        Ok(())
-    }
-
-    fn emit_state_update(&self, update: &UiStateUpdate) -> Result<(), String> {
-        if let Some(tray) = self.app.tray_by_id("ultron-tray") {
-            let label = match update.state {
-                UltronState::Standby => "ULTRON — Standby",
-                UltronState::Listening => "ULTRON — Listening",
-                UltronState::Thinking => "ULTRON — Thinking",
-                UltronState::Acting => "ULTRON — Acting",
-                UltronState::Paused => "ULTRON — Paused",
-            };
-            let _ = tray.set_tooltip(Some(label));
-        }
-        self.app
-            .emit("ui:state_update", update)
-            .map_err(|e| format!("failed to emit ui:state_update: {e}"))
-    }
-
-    fn destroy_hud(&self) -> Result<(), String> {
-        if let Some(window) = self.app.get_webview_window("hud") {
-            window
-                .destroy()
-                .map_err(|e| format!("failed to destroy HUD WKWebView: {e}"))?;
-        }
-        Ok(())
-    }
-
-    fn is_hud_active(&self) -> bool {
-        self.app.get_webview_window("hud").is_some()
+pub fn update_tray_tooltip(app: &AppHandle, state: UltronState) {
+    if let Some(tray) = app.tray_by_id("ultron-tray") {
+        let label = match state {
+            UltronState::Standby => "ULTRON — Standby",
+            UltronState::Listening => "ULTRON — Listening",
+            UltronState::Thinking => "ULTRON — Thinking",
+            UltronState::Acting => "ULTRON — Acting",
+            UltronState::Paused => "ULTRON — Paused",
+        };
+        let _ = tray.set_tooltip(Some(label));
     }
 }
 

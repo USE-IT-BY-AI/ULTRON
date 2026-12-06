@@ -8,7 +8,6 @@ export type HudEventSource = (
 ) => Promise<HudUnlisten>;
 
 export interface HudSubscriptionOptions {
-  initialState?: HudViewState;
   fetchInitialState?: () => Promise<unknown>;
 }
 
@@ -17,7 +16,7 @@ export async function startHudSubscription(
   onStateChange: (state: HudViewState) => void,
   options: HudSubscriptionOptions = {}
 ): Promise<HudUnlisten> {
-  let current = options.initialState ?? createInitialHudViewState();
+  let current = createInitialHudViewState();
   let stopped = false;
   let hydrated = options.fetchInitialState === undefined;
   const buffered: unknown[] = [];

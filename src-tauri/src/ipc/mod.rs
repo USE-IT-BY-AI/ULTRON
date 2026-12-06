@@ -1,15 +1,13 @@
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::sync::{mpsc, Arc, OnceLock};
-use tokio::runtime::Runtime;
+use std::sync::{mpsc, Arc};
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcError {
-    Runtime(String),
     InvalidUrl(String),
     InvalidHeader(String),
     Handshake(String),
@@ -22,7 +20,6 @@ pub enum IpcError {
 impl fmt::Display for IpcError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Runtime(msg) => write!(f, "IPC runtime error: {msg}"),
             Self::InvalidUrl(msg) => write!(f, "invalid websocket URL: {msg}"),
             Self::InvalidHeader(msg) => write!(f, "invalid authorization header: {msg}"),
             Self::Handshake(msg) => write!(f, "authenticated WebSocket handshake failed: {msg}"),
@@ -132,21 +129,6 @@ pub trait IpcTransport: Send + Sync {
     fn connect(&self, port: u16, token: &str) -> Result<IpcConnection, IpcError>;
 }
 
-static IPC_RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
-
-fn ipc_runtime() -> Result<&'static Runtime, IpcError> {
-    IPC_RUNTIME
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())
-        })
-        .as_ref()
-        .map_err(|e| IpcError::Runtime(e.clone()))
-}
-
 pub struct TungsteniteIpcTransport;
 
 struct TungsteniteIpcSender {
@@ -178,7 +160,6 @@ impl IpcReceiver for TungsteniteIpcReceiver {
 
 impl IpcTransport for TungsteniteIpcTransport {
     fn connect(&self, port: u16, token: &str) -> Result<IpcConnection, IpcError> {
-        let rt = ipc_runtime()?;
         let url = format!("ws://127.0.0.1:{port}/ws");
         let mut request = url
             .into_client_request()
@@ -195,7 +176,7 @@ impl IpcTransport for TungsteniteIpcTransport {
         let (inbound_tx, inbound_rx) =
             mpsc::channel::<Result<Option<IpcInbound>, IpcError>>();
 
-        rt.spawn(async move {
+        tauri::async_runtime::spawn(async move {
             let (ws_stream, _) = match tokio_tungstenite::connect_async(request).await {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -207,7 +188,7 @@ impl IpcTransport for TungsteniteIpcTransport {
 
             let (mut write, mut read) = ws_stream.split();
 
-            let writer_task = tokio::spawn(async move {
+            let writer_task = tauri::async_runtime::spawn(async move {
                 while let Some(json) = outbound_rx.recv().await {
                     if write.send(Message::Text(json.into())).await.is_err() {
                         break;

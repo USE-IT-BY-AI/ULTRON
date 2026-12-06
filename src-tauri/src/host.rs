@@ -4,7 +4,7 @@ use crate::ipc::{
 };
 use crate::sidecar::{SidecarError, SidecarManager};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -65,6 +65,8 @@ pub struct UltronHost {
     session_receiver: Mutex<Option<Box<dyn IpcReceiver>>>,
     latest_state: Mutex<UiStateUpdate>,
     abort_signal: (Mutex<bool>, Condvar),
+    pending_abort_acks: AtomicUsize,
+    paused: AtomicBool,
     standby_linger: Duration,
     next_command_seq: AtomicU64,
 }
@@ -93,6 +95,8 @@ impl UltronHost {
             session_receiver: Mutex::new(None),
             latest_state: Mutex::new(UiStateUpdate::new(UltronState::Standby, "", "")),
             abort_signal: (Mutex::new(false), Condvar::new()),
+            pending_abort_acks: AtomicUsize::new(0),
+            paused: AtomicBool::new(false),
             standby_linger,
             next_command_seq: AtomicU64::new(1),
         }
@@ -113,60 +117,77 @@ impl UltronHost {
     }
 
     pub fn issue_command(&self, text: &str) -> Result<CommandResult, HostError> {
-        let _cmd_guard = self
-            .command_gate
-            .lock()
-            .map_err(|_| HostError::LockPoisoned)?;
-
-        {
-            let mut flag = self
-                .abort_signal
-                .0
+        let result = {
+            let _cmd_guard = self
+                .command_gate
                 .lock()
                 .map_err(|_| HostError::LockPoisoned)?;
-            *flag = false;
-        }
 
-        self.ensure_connected()?;
+            {
+                let mut flag = self
+                    .abort_signal
+                    .0
+                    .lock()
+                    .map_err(|_| HostError::LockPoisoned)?;
+                *flag = false;
+            }
 
-        let cmd_id = format!(
-            "cmd-{}",
-            self.next_command_seq.fetch_add(1, Ordering::SeqCst)
-        );
-        let sender = self
-            .session_sender
-            .lock()
-            .map_err(|_| HostError::LockPoisoned)?
-            .clone()
-            .ok_or_else(|| HostError::Protocol("IPC sender unavailable".to_string()))?;
-        let mut receiver = self
-            .session_receiver
-            .lock()
-            .map_err(|_| HostError::LockPoisoned)?
-            .take()
-            .ok_or_else(|| HostError::Protocol("IPC receiver unavailable".to_string()))?;
+            self.ensure_connected()?;
 
-        let outcome = self.run_command_session(&*sender, &mut *receiver, &cmd_id, text);
-        match outcome {
-            Ok((result, eof)) => {
-                if !eof {
-                    if let Ok(mut rx_guard) = self.session_receiver.lock() {
-                        *rx_guard = Some(receiver);
+            let cmd_id = format!(
+                "cmd-{}",
+                self.next_command_seq.fetch_add(1, Ordering::SeqCst)
+            );
+            let sender = self
+                .session_sender
+                .lock()
+                .map_err(|_| HostError::LockPoisoned)?
+                .clone()
+                .ok_or_else(|| HostError::Protocol("IPC sender unavailable".to_string()))?;
+            let mut receiver = self
+                .session_receiver
+                .lock()
+                .map_err(|_| HostError::LockPoisoned)?
+                .take()
+                .ok_or_else(|| HostError::Protocol("IPC receiver unavailable".to_string()))?;
+
+            if self.pending_abort_acks.load(Ordering::SeqCst) > 0 {
+                drain_pending_abort_acks(&mut *receiver, &self.pending_abort_acks);
+            }
+
+            let outcome = self.run_command_session(&*sender, &mut *receiver, &cmd_id, text);
+            match outcome {
+                Ok((result, mut eof)) => {
+                    if !eof && self.pending_abort_acks.load(Ordering::SeqCst) > 0 {
+                        eof = !drain_pending_abort_acks(&mut *receiver, &self.pending_abort_acks);
                     }
-                } else {
+                    if !eof {
+                        if let Ok(mut rx_guard) = self.session_receiver.lock() {
+                            *rx_guard = Some(receiver);
+                        }
+                    } else {
+                        self.clear_session();
+                    }
+                    if let Ok(mut sc) = self.sidecar.lock() {
+                        sc.touch();
+                    }
+                    Ok(result)
+                }
+                Err(err) => {
                     self.clear_session();
+                    let _ = self.reset_to_resting_state();
+                    Err(err)
                 }
-                if let Ok(mut sc) = self.sidecar.lock() {
-                    sc.touch();
-                }
-                Ok(result)
             }
-            Err(err) => {
-                self.clear_session();
-                let _ = self.reset_to_standby();
-                Err(err)
+        };
+
+        if self.pending_abort_acks.load(Ordering::SeqCst) > 0 {
+            if let Ok(_cmd_guard) = self.command_gate.try_lock() {
+                self.drain_idle_abort_acks();
             }
         }
+
+        result
     }
 
     fn run_command_session(
@@ -182,7 +203,7 @@ impl UltronHost {
         })?;
 
         let mut command_result: Option<CommandResult> = None;
-        let mut deferred_resting_update: Option<UiStateUpdate> = None;
+        let mut saw_resting_state = false;
         let mut eof = false;
 
         loop {
@@ -194,19 +215,26 @@ impl UltronHost {
             match msg {
                 IpcInbound::UiStateUpdate(update) => {
                     if update.state.is_active() {
-                        if !self.is_aborted() {
+                        if !self.is_aborted() && !self.is_paused() {
                             self.apply_hud_state_update(update)?;
                         }
                     } else {
-                        deferred_resting_update = Some(update);
+                        saw_resting_state = true;
                         if command_result.is_some() {
                             break;
                         }
                     }
                 }
                 IpcInbound::CommandResult(result) => {
-                    command_result = Some(result);
-                    if deferred_resting_update.is_some() {
+                    if result.id == cmd_id {
+                        command_result = Some(result);
+                    } else if result.aborted {
+                        decrement_pending_abort_ack(&self.pending_abort_acks);
+                        if self.is_aborted() && command_result.is_none() {
+                            command_result = Some(result);
+                        }
+                    }
+                    if command_result.is_some() && saw_resting_state {
                         break;
                     }
                 }
@@ -217,31 +245,38 @@ impl UltronHost {
             HostError::Protocol(format!("sidecar closed before completing {cmd_id}"))
         })?;
 
-        if !result.aborted && self.standby_linger > Duration::ZERO && !self.is_aborted() {
+        if !result.aborted
+            && self.standby_linger > Duration::ZERO
+            && !self.is_aborted()
+            && !self.is_paused()
+        {
             self.wait_interruptible_linger(self.standby_linger);
         }
 
-        let final_update = deferred_resting_update
-            .unwrap_or_else(|| UiStateUpdate::new(UltronState::Standby, "", ""));
-        self.apply_hud_state_update(final_update)?;
+        self.reset_to_resting_state()?;
 
         Ok((result, eof))
     }
 
     pub fn toggle_pause(&self) -> Result<UltronState, HostError> {
-        let next = {
-            let current = self.current_state();
-            match current.state {
-                UltronState::Paused => UltronState::Standby,
-                _ => UltronState::Paused,
-            }
-        };
-        let update = UiStateUpdate::new(next, "", "");
-        self.apply_hud_state_update(update)?;
-        Ok(next)
+        let entering_pause = !self.paused.fetch_xor(true, Ordering::SeqCst);
+        if entering_pause {
+            self.send_abort_signal()?;
+        }
+        self.reset_to_resting_state()?;
+        Ok(if entering_pause {
+            UltronState::Paused
+        } else {
+            UltronState::Standby
+        })
     }
 
     pub fn abort(&self) -> Result<(), HostError> {
+        self.send_abort_signal()?;
+        self.reset_to_resting_state()
+    }
+
+    fn send_abort_signal(&self) -> Result<(), HostError> {
         {
             let mut flag = self
                 .abort_signal
@@ -259,26 +294,39 @@ impl UltronHost {
             .clone();
 
         if let Some(sender) = sender {
-            let _ = sender.send(&IpcOutbound::SecurityAbort {
-                id: format!(
-                    "abort-{}",
-                    self.next_command_seq.fetch_add(1, Ordering::SeqCst)
-                ),
-                reason: "host_abort".to_string(),
-            });
+            let abort_id = format!(
+                "abort-{}",
+                self.next_command_seq.fetch_add(1, Ordering::SeqCst)
+            );
+            if sender
+                .send(&IpcOutbound::SecurityAbort {
+                    id: abort_id,
+                    reason: "host_abort".to_string(),
+                })
+                .is_ok()
+            {
+                self.pending_abort_acks.fetch_add(1, Ordering::SeqCst);
+            }
 
-            // If no command is currently holding command_gate, drain the abort ack
-            // frames immediately so the socket stays clean for the next command.
+            // If no command holds command_gate, drain the abort ack frames immediately
+            // so the socket stays clean for the next command.
             if let Ok(_cmd_guard) = self.command_gate.try_lock() {
-                if let Ok(mut rx_guard) = self.session_receiver.lock() {
-                    if let Some(receiver) = rx_guard.as_mut() {
-                        drain_abort_ack(&mut **receiver);
-                    }
-                }
+                self.drain_idle_abort_acks();
             }
         }
+        Ok(())
+    }
 
-        self.reset_to_standby()
+    fn drain_idle_abort_acks(&self) {
+        let mut clear = false;
+        if let Ok(mut rx_guard) = self.session_receiver.lock() {
+            if let Some(receiver) = rx_guard.as_mut() {
+                clear = !drain_pending_abort_acks(&mut **receiver, &self.pending_abort_acks);
+            }
+        }
+        if clear {
+            self.clear_session();
+        }
     }
 
     pub fn tick_idle_ttl(&self) -> Result<bool, HostError> {
@@ -302,7 +350,7 @@ impl UltronHost {
             self.abort_signal.1.notify_all();
         }
         self.clear_session();
-        let hud_res = self.reset_to_standby();
+        let hud_res = self.reset_to_resting_state();
         let sidecar_res = self
             .sidecar
             .lock()
@@ -334,6 +382,7 @@ impl UltronHost {
 
         if needs_connect {
             let (sender, receiver) = self.transport.connect(endpoint.port, &endpoint.token)?;
+            self.pending_abort_acks.store(0, Ordering::SeqCst);
             *self
                 .session_sender
                 .lock()
@@ -347,6 +396,7 @@ impl UltronHost {
     }
 
     fn clear_session(&self) {
+        self.pending_abort_acks.store(0, Ordering::SeqCst);
         if let Ok(mut tx) = self.session_sender.lock() {
             *tx = None;
         }
@@ -363,6 +413,10 @@ impl UltronHost {
             .unwrap_or(false)
     }
 
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
     fn wait_interruptible_linger(&self, duration: Duration) {
         if let Ok(guard) = self.abort_signal.0.lock() {
             if !*guard {
@@ -371,8 +425,13 @@ impl UltronHost {
         }
     }
 
-    fn reset_to_standby(&self) -> Result<(), HostError> {
-        self.apply_hud_state_update(UiStateUpdate::new(UltronState::Standby, "", ""))
+    fn reset_to_resting_state(&self) -> Result<(), HostError> {
+        let resting = if self.is_paused() {
+            UltronState::Paused
+        } else {
+            UltronState::Standby
+        };
+        self.apply_hud_state_update(UiStateUpdate::new(resting, "", ""))
     }
 
     fn apply_hud_state_update(&self, update: UiStateUpdate) -> Result<(), HostError> {
@@ -394,24 +453,26 @@ impl UltronHost {
     }
 }
 
-fn drain_abort_ack(receiver: &mut dyn IpcReceiver) {
-    let mut saw_standby = false;
-    let mut saw_result = false;
-    while let Ok(Some(msg)) = receiver.recv() {
-        match msg {
-            IpcInbound::UiStateUpdate(update) => {
-                if !update.state.is_active() {
-                    saw_standby = true;
-                }
+fn decrement_pending_abort_ack(pending: &AtomicUsize) {
+    let _ = pending.try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+        Some(cur.saturating_sub(1))
+    });
+}
+
+fn drain_pending_abort_acks(receiver: &mut dyn IpcReceiver, pending: &AtomicUsize) -> bool {
+    while pending.load(Ordering::SeqCst) > 0 {
+        match receiver.recv() {
+            Ok(Some(IpcInbound::CommandResult(res))) if res.aborted => {
+                decrement_pending_abort_ack(pending);
             }
-            IpcInbound::CommandResult(_) => {
-                saw_result = true;
+            Ok(Some(_)) => continue,
+            Ok(None) | Err(_) => {
+                pending.store(0, Ordering::SeqCst);
+                return false;
             }
-        }
-        if saw_standby && saw_result {
-            break;
         }
     }
+    true
 }
 
 #[cfg(test)]
@@ -420,8 +481,26 @@ mod tests {
     use crate::ipc::{IpcConnection, TungsteniteIpcTransport};
     use crate::sidecar::test_support::{dev_sidecar_launcher, FakeClock, FakeLauncher};
     use crate::sidecar::{SidecarManager, SystemClock};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
+
+    fn emit_abort_response(
+        inbound_tx: &mpsc::Sender<Result<Option<IpcInbound>, IpcError>>,
+        id: &str,
+    ) {
+        let _ = inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(UiStateUpdate::new(
+            UltronState::Standby,
+            "",
+            "Aborted",
+        )))));
+        let _ = inbound_tx.send(Ok(Some(IpcInbound::CommandResult(CommandResult {
+            id: id.to_string(),
+            handled_by: "fast_path".to_string(),
+            action: "abort".to_string(),
+            language: "en".to_string(),
+            reply: "Stopped.".to_string(),
+            aborted: true,
+        }))));
+    }
 
     struct FakeChannelPair {
         outbound: Arc<Mutex<Vec<IpcOutbound>>>,
@@ -441,64 +520,43 @@ mod tests {
             self.outbound.lock().unwrap().push(message.clone());
             if self.manual_mode {
                 if let IpcOutbound::SecurityAbort { id, .. } = message {
+                    emit_abort_response(&self.inbound_tx, id);
+                }
+                return Ok(());
+            }
+
+            match message {
+                IpcOutbound::CommandExecute { id, text } => {
                     let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
-                        UiStateUpdate::new(UltronState::Standby, "", "Aborted"),
+                        UiStateUpdate::new(UltronState::Listening, text.clone(), ""),
+                    ))));
+                    let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
+                        UiStateUpdate::new(UltronState::Thinking, text.clone(), ""),
+                    ))));
+                    let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
+                        UiStateUpdate::new(
+                            UltronState::Acting,
+                            text.clone(),
+                            "I have been made by a brilliant Egyptian engineer called Abdelhamid Alm-eldeen.",
+                        ),
                     ))));
                     let _ = self.inbound_tx.send(Ok(Some(IpcInbound::CommandResult(
                         CommandResult {
                             id: id.clone(),
                             handled_by: "fast_path".to_string(),
-                            action: "abort".to_string(),
+                            action: "creator_attribution".to_string(),
                             language: "en".to_string(),
-                            reply: "Stopped.".to_string(),
-                            aborted: true,
+                            reply: "I have been made by a brilliant Egyptian engineer called Abdelhamid Alm-eldeen.".to_string(),
+                            aborted: false,
                         },
                     ))));
+                    let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
+                        UiStateUpdate::new(UltronState::Standby, "", ""),
+                    ))));
                 }
-                return Ok(());
-            }
-
-            if let IpcOutbound::CommandExecute { id, text } = message {
-                let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
-                    UiStateUpdate::new(UltronState::Listening, text.clone(), ""),
-                ))));
-                let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
-                    UiStateUpdate::new(UltronState::Thinking, text.clone(), ""),
-                ))));
-                let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
-                    UiStateUpdate::new(
-                        UltronState::Acting,
-                        text.clone(),
-                        "I have been made by a brilliant Egyptian engineer called Abdelhamid Alm-eldeen.",
-                    ),
-                ))));
-                let _ = self.inbound_tx.send(Ok(Some(IpcInbound::CommandResult(
-                    CommandResult {
-                        id: id.clone(),
-                        handled_by: "fast_path".to_string(),
-                        action: "creator_attribution".to_string(),
-                        language: "en".to_string(),
-                        reply: "I have been made by a brilliant Egyptian engineer called Abdelhamid Alm-eldeen.".to_string(),
-                        aborted: false,
-                    },
-                ))));
-                let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
-                    UiStateUpdate::new(UltronState::Standby, "", ""),
-                ))));
-            } else if let IpcOutbound::SecurityAbort { id, .. } = message {
-                let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
-                    UiStateUpdate::new(UltronState::Standby, "", "Aborted"),
-                ))));
-                let _ = self.inbound_tx.send(Ok(Some(IpcInbound::CommandResult(
-                    CommandResult {
-                        id: id.clone(),
-                        handled_by: "fast_path".to_string(),
-                        action: "abort".to_string(),
-                        language: "en".to_string(),
-                        reply: "Stopped.".to_string(),
-                        aborted: true,
-                    },
-                ))));
+                IpcOutbound::SecurityAbort { id, .. } => {
+                    emit_abort_response(&self.inbound_tx, id);
+                }
             }
             Ok(())
         }
@@ -686,7 +744,6 @@ mod tests {
         let worker_host = host.clone();
         let handle = std::thread::spawn(move || worker_host.issue_command("long command"));
 
-        // Push Listening so the HUD is created while command remains blocked waiting on recv()
         inbound_tx
             .send(Ok(Some(IpcInbound::UiStateUpdate(UiStateUpdate::new(
                 UltronState::Listening,
@@ -701,7 +758,6 @@ mod tests {
         }
         assert!(hud.is_hud_active());
 
-        // Abort must NOT block on issue_command's command_gate
         host.abort().expect("abort succeeds concurrently");
         assert!(!hud.is_hud_active());
         assert_eq!(host.current_state().state, UltronState::Standby);
@@ -774,6 +830,79 @@ mod tests {
         let result = handle.join().unwrap().expect("command completes");
         assert!(result.reply.contains("Abdelhamid Alm-eldeen"));
         assert!(!hud.is_hud_active());
+    }
+
+    #[test]
+    fn abort_during_standby_linger_does_not_desync_subsequent_command() {
+        let launcher = Arc::new(FakeLauncher::new());
+        let clock = Arc::new(FakeClock::new());
+        let sidecar = SidecarManager::new(launcher, clock);
+        let hud = Arc::new(FakeHudHost::new());
+        let host = Arc::new(UltronHost::with_standby_linger(
+            sidecar,
+            Arc::new(FakeTransport::auto()),
+            hud.clone(),
+            Duration::from_secs(5),
+        ));
+
+        let worker = host.clone();
+        let handle = std::thread::spawn(move || worker.issue_command("Who created you?"));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while host.current_state().state != UltronState::Acting
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(host.current_state().state, UltronState::Acting);
+
+        host.abort().expect("abort interrupts linger");
+        let first = handle.join().unwrap().expect("first command completes");
+        assert!(!first.aborted);
+        assert!(!hud.is_hud_active());
+
+        // Subsequent command must NOT read stale abort ack frames
+        let second = host
+            .issue_command("Who created you?")
+            .expect("second command succeeds cleanly");
+        assert!(!second.aborted);
+        assert!(second.reply.contains("Abdelhamid Alm-eldeen"));
+        assert!(!hud.is_hud_active());
+        assert_eq!(host.current_state().state, UltronState::Standby);
+    }
+
+    #[test]
+    fn toggle_pause_during_active_command_preserves_paused_state() {
+        let launcher = Arc::new(FakeLauncher::new());
+        let clock = Arc::new(FakeClock::new());
+        let sidecar = SidecarManager::new(launcher, clock);
+        let hud = Arc::new(FakeHudHost::new());
+        let host = Arc::new(UltronHost::with_standby_linger(
+            sidecar,
+            Arc::new(FakeTransport::auto()),
+            hud.clone(),
+            Duration::from_secs(5),
+        ));
+
+        let worker = host.clone();
+        let handle = std::thread::spawn(move || worker.issue_command("Who created you?"));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while host.current_state().state != UltronState::Acting
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(host.current_state().state, UltronState::Acting);
+        assert!(hud.is_hud_active());
+
+        let paused_state = host.toggle_pause().expect("toggle pause succeeds");
+        assert_eq!(paused_state, UltronState::Paused);
+        assert!(!hud.is_hud_active());
+
+        let _ = handle.join().unwrap().expect("worker finishes cleanly");
+        assert!(!hud.is_hud_active());
+        assert_eq!(host.current_state().state, UltronState::Paused);
     }
 
     #[test]

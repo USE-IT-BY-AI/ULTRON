@@ -84,6 +84,38 @@ _AR_STOP_PHRASES = {
     "كفاية",
 }
 
+_EN_STOP_TOKENS = {"stop", "abort", "cancel", "halt"}
+_EN_FILLER_TOKENS = {
+    "ultron",
+    "please",
+    "now",
+    "it",
+    "that",
+    "this",
+    "everything",
+    "all",
+    "right",
+    "immediately",
+}
+
+_AR_STOP_TOKENS = {"قف", "توقف", "وقف", "الغاء", "الغي", "الغ", "بس", "كفايه"}
+_AR_FILLER_TOKENS = {
+    "الترون",
+    "يا",
+    "لو",
+    "سمحت",
+    "من",
+    "فضلك",
+    "الان",
+    "الامر",
+    "كل",
+    "شيء",
+    "فورا",
+    "حالا",
+    "ده",
+    "دا",
+}
+
 
 @dataclass(frozen=True)
 class FastPathMatch:
@@ -113,18 +145,41 @@ def detect_language(text: str) -> str:
     return "ar" if _ARABIC_CHAR_RE.search(text) else "en"
 
 
+def _matches_stop_tokens(
+    tokens: list[str], stop_tokens: set[str], filler_tokens: set[str]
+) -> bool:
+    return (
+        bool(tokens)
+        and any(tok in stop_tokens for tok in tokens)
+        and all(tok in stop_tokens or tok in filler_tokens for tok in tokens)
+    )
+
+
 def match_fast_path(text: str) -> FastPathMatch | None:
     normalized = _normalize_text(text)
     if not normalized:
         return None
 
     lang = detect_language(text)
+    tokens = normalized.split()
 
-    if normalized in _EN_STOP_PHRASES or normalized in _AR_STOP_PHRASES:
+    if normalized in _AR_STOP_PHRASES or _matches_stop_tokens(
+        tokens, _AR_STOP_TOKENS, _AR_FILLER_TOKENS
+    ):
         return FastPathMatch(
             action="abort",
-            language="ar" if normalized in _AR_STOP_PHRASES else "en",
-            reply=ABORT_REPLY_AR if normalized in _AR_STOP_PHRASES else ABORT_REPLY_EN,
+            language="ar",
+            reply=ABORT_REPLY_AR,
+            aborted=True,
+        )
+
+    if normalized in _EN_STOP_PHRASES or _matches_stop_tokens(
+        tokens, _EN_STOP_TOKENS, _EN_FILLER_TOKENS
+    ):
+        return FastPathMatch(
+            action="abort",
+            language="en",
+            reply=ABORT_REPLY_EN,
             aborted=True,
         )
 

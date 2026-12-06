@@ -107,8 +107,12 @@ def test_ws_rejects_when_server_token_env_is_unset(
     [
         ("stop", "en"),
         ("Abort!", "en"),
+        ("please stop", "en"),
+        ("stop ULTRON", "en"),
         ("توقف", "ar"),
         ("إلغاء", "ar"),
+        ("توقف يا الترون", "ar"),
+        ("لو سمحت توقف", "ar"),
     ],
 )
 def test_ws_fast_path_stop_and_abort_phrases(
@@ -134,6 +138,30 @@ def test_ws_fast_path_stop_and_abort_phrases(
     assert result["action"] == "abort"
     assert result["language"] == expected_lang
     assert result["aborted"] is True
+
+
+def test_ws_unrelated_sentence_containing_stop_does_not_abort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+    client = TestClient(app)
+
+    with client.websocket_connect(
+        "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+    ) as ws:
+        ws.send_json(
+            {
+                "type": "command.execute",
+                "id": "cmd-non-stop",
+                "text": "Where is the bus stop?",
+            }
+        )
+        messages = [ws.receive_json() for _ in range(5)]
+
+    result = next(m for m in messages if m["type"] == "command.result")
+    assert result["id"] == "cmd-non-stop"
+    assert result["handled_by"] == "unrouted"
+    assert result["aborted"] is False
 
 
 def test_ws_security_abort_transitions_to_standby(

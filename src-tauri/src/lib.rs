@@ -28,8 +28,7 @@ fn get_hud_state(state: tauri::State<'_, SharedHostState>) -> UiStateUpdate {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let launcher =
-        Arc::new(PythonSidecarLauncher::discover().expect("Python sidecar must be available"));
+    let launcher = Arc::new(PythonSidecarLauncher::lazy());
     let sidecar = SidecarManager::new(launcher, Arc::new(SystemClock::new()));
 
     let builder = tauri::Builder::default()

@@ -209,24 +209,26 @@ struct ReadyEvent {
 }
 
 pub struct PythonSidecarLauncher {
-    sidecar_dir: PathBuf,
-    python_bin: PathBuf,
+    explicit: Option<(PathBuf, PathBuf)>,
 }
 
 impl PythonSidecarLauncher {
     pub fn new(sidecar_dir: PathBuf, python_bin: PathBuf) -> Self {
         Self {
-            sidecar_dir,
-            python_bin,
+            explicit: Some((sidecar_dir, python_bin)),
         }
     }
 
-    pub fn discover() -> Result<Self, SidecarError> {
+    pub fn lazy() -> Self {
+        Self { explicit: None }
+    }
+
+    fn discover_paths() -> Result<(PathBuf, PathBuf), SidecarError> {
         if let (Ok(dir), Ok(bin)) = (
             std::env::var("ULTRON_SIDECAR_DIR"),
             std::env::var("ULTRON_PYTHON_BIN"),
         ) {
-            return Ok(Self::new(PathBuf::from(dir), PathBuf::from(bin)));
+            return Ok((PathBuf::from(dir), PathBuf::from(bin)));
         }
 
         let candidates = [
@@ -242,16 +244,21 @@ impl PythonSidecarLauncher {
         for dir in candidates {
             let venv_python = dir.join(".venv/bin/python");
             if venv_python.exists() {
-                return Ok(Self::new(dir, venv_python));
+                return Ok((dir, venv_python));
             }
             if dir.join("app/main.py").exists() {
-                return Ok(Self::new(dir, PathBuf::from("python3")));
+                return Ok((dir, PathBuf::from("python3")));
             }
         }
 
         Err(SidecarError::Discovery(
             "could not locate Python sidecar directory".to_string(),
         ))
+    }
+
+    pub fn discover() -> Result<Self, SidecarError> {
+        let (dir, bin) = Self::discover_paths()?;
+        Ok(Self::new(dir, bin))
     }
 }
 
@@ -325,9 +332,14 @@ impl Drop for PythonSidecarProcess {
 
 impl SidecarLauncher for PythonSidecarLauncher {
     fn spawn(&self, token: &str) -> Result<Box<dyn SidecarProcess>, SidecarError> {
-        let mut child = Command::new(&self.python_bin)
+        let (sidecar_dir, python_bin) = match &self.explicit {
+            Some((dir, bin)) => (dir.clone(), bin.clone()),
+            None => Self::discover_paths()?,
+        };
+
+        let mut child = Command::new(&python_bin)
             .args(["-m", "app.main", "--port", "0"])
-            .current_dir(&self.sidecar_dir)
+            .current_dir(&sidecar_dir)
             .env("ULTRON_IPC_TOKEN", token)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -536,5 +548,12 @@ mod tests {
         manager.shutdown().expect("shutdown succeeds");
         assert!(!manager.is_running());
         assert!(!launcher.any_process_alive());
+    }
+
+    #[test]
+    fn lazy_launcher_defers_discovery_until_spawn() {
+        let launcher = Arc::new(PythonSidecarLauncher::lazy());
+        let mut manager = SidecarManager::new(launcher, Arc::new(FakeClock::new()));
+        assert!(!manager.is_running());
     }
 }

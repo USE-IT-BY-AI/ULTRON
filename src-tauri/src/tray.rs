@@ -65,7 +65,10 @@ pub fn setup_tray(app: &tauri::App, host: Arc<UltronHost>) -> tauri::Result<()> 
             "test_ar" => spawn_command_from_tray(host.clone(), "من صنعك؟"),
             "test_stop" => spawn_command_from_tray(host.clone(), "stop"),
             "pause" => {
-                let _ = host.toggle_pause();
+                let pause_host = host.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = pause_host.toggle_pause();
+                });
             }
             "quit" => {
                 let _ = host.shutdown();

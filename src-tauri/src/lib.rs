@@ -5,12 +5,15 @@ pub mod ipc;
 pub mod keychain;
 pub mod os_tools;
 pub mod safety;
+pub mod settings;
 pub mod sidecar;
 mod tray;
 
 use crate::host::UltronHost;
 use crate::hud::TauriHudHost;
 use crate::ipc::{TungsteniteIpcTransport, UiStateUpdate};
+use crate::keychain::{KeychainStore, MacOsKeychainAdapter};
+use crate::settings::{ByokSettingsManager, ByokSettingsSnapshot, LlmSlotConfig, ProviderId};
 use crate::sidecar::{PythonSidecarLauncher, SidecarManager, SystemClock};
 use crate::tray::setup_tray;
 use std::sync::Arc;
@@ -19,11 +22,59 @@ use tauri::{Manager, RunEvent};
 
 struct SharedHostState {
     host: Arc<UltronHost>,
+    settings: Arc<ByokSettingsManager>,
 }
 
 #[tauri::command]
 fn get_hud_state(state: tauri::State<'_, SharedHostState>) -> UiStateUpdate {
     state.host.current_state()
+}
+
+#[tauri::command]
+fn get_byok_settings(
+    state: tauri::State<'_, SharedHostState>,
+) -> Result<ByokSettingsSnapshot, String> {
+    state.settings.get_snapshot().map_err(String::from)
+}
+
+fn finalize_settings_update(
+    state: &tauri::State<'_, SharedHostState>,
+    result: Result<ByokSettingsSnapshot, crate::settings::SettingsError>,
+) -> Result<ByokSettingsSnapshot, String> {
+    let snapshot = result.map_err(String::from)?;
+    // Persisted settings/keychain updates succeed independently of warm sidecar sync;
+    // any failed live push clears the IPC session so the next Command syncs cleanly.
+    let _ = state.host.sync_settings_if_connected();
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn update_byok_slots(
+    state: tauri::State<'_, SharedHostState>,
+    fast_router: LlmSlotConfig,
+    vision_computer_use: LlmSlotConfig,
+) -> Result<ByokSettingsSnapshot, String> {
+    finalize_settings_update(
+        &state,
+        state.settings.update_slots(fast_router, vision_computer_use),
+    )
+}
+
+#[tauri::command]
+fn set_provider_api_key(
+    state: tauri::State<'_, SharedHostState>,
+    provider: ProviderId,
+    api_key: String,
+) -> Result<ByokSettingsSnapshot, String> {
+    finalize_settings_update(&state, state.settings.set_provider_api_key(provider, &api_key))
+}
+
+#[tauri::command]
+fn remove_provider_api_key(
+    state: tauri::State<'_, SharedHostState>,
+    provider: ProviderId,
+) -> Result<ByokSettingsSnapshot, String> {
+    finalize_settings_update(&state, state.settings.remove_provider_api_key(provider))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -32,20 +83,41 @@ pub fn run() {
     let sidecar = SidecarManager::new(launcher, Arc::new(SystemClock::new()));
 
     let builder = tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![get_hud_state])
+        .invoke_handler(tauri::generate_handler![
+            get_hud_state,
+            get_byok_settings,
+            update_byok_slots,
+            set_provider_api_key,
+            remove_provider_api_key
+        ])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
-            let hud = Arc::new(TauriHudHost::new(app.handle().clone()));
-            let host = Arc::new(UltronHost::with_standby_linger(
-                sidecar,
-                Arc::new(TungsteniteIpcTransport),
-                hud,
-                Duration::from_secs(3),
-            ));
+            let config_dir = app.path().app_config_dir().map_err(Box::new)?;
+            let settings = Arc::new(
+                ByokSettingsManager::load_or_default(
+                    config_dir.join("byok_settings.json"),
+                    KeychainStore::new(Arc::new(MacOsKeychainAdapter)),
+                )
+                .map_err(Box::new)?,
+            );
 
-            app.manage(SharedHostState { host: host.clone() });
+            let hud = Arc::new(TauriHudHost::new(app.handle().clone()));
+            let host = Arc::new(
+                UltronHost::with_standby_linger(
+                    sidecar,
+                    Arc::new(TungsteniteIpcTransport),
+                    hud,
+                    Duration::from_secs(3),
+                )
+                .with_settings(settings.clone()),
+            );
+
+            app.manage(SharedHostState {
+                host: host.clone(),
+                settings,
+            });
             setup_tray(app, host.clone())?;
 
             let host_for_ttl = host;

@@ -2,6 +2,7 @@ use crate::ipc::{
     CommandResult, IpcError, IpcInbound, IpcOutbound, IpcReceiver, IpcSender, IpcTransport,
     UiStateUpdate, UltronState,
 };
+use crate::settings::{ByokSettingsManager, SettingsError};
 use crate::sidecar::{SidecarError, SidecarManager};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -12,6 +13,7 @@ use std::time::Duration;
 pub enum HostError {
     Sidecar(SidecarError),
     Ipc(IpcError),
+    Settings(SettingsError),
     Hud(String),
     Protocol(String),
     LockPoisoned,
@@ -22,6 +24,7 @@ impl fmt::Display for HostError {
         match self {
             Self::Sidecar(err) => write!(f, "{err}"),
             Self::Ipc(err) => write!(f, "{err}"),
+            Self::Settings(err) => write!(f, "{err}"),
             Self::Hud(msg) => write!(f, "HUD error: {msg}"),
             Self::Protocol(msg) => write!(f, "IPC protocol error: {msg}"),
             Self::LockPoisoned => write!(f, "host lock poisoned"),
@@ -43,6 +46,12 @@ impl From<IpcError> for HostError {
     }
 }
 
+impl From<SettingsError> for HostError {
+    fn from(err: SettingsError) -> Self {
+        Self::Settings(err)
+    }
+}
+
 impl From<HostError> for String {
     fn from(err: HostError) -> Self {
         err.to_string()
@@ -61,6 +70,8 @@ pub struct UltronHost {
     command_gate: Mutex<()>,
     transport: Arc<dyn IpcTransport>,
     hud: Arc<dyn HudWindowHost>,
+    settings: Option<Arc<ByokSettingsManager>>,
+    synced_config_revision: Mutex<Option<u64>>,
     session_sender: Mutex<Option<Arc<dyn IpcSender>>>,
     session_receiver: Mutex<Option<Box<dyn IpcReceiver>>>,
     latest_state: Mutex<UiStateUpdate>,
@@ -91,6 +102,8 @@ impl UltronHost {
             command_gate: Mutex::new(()),
             transport,
             hud,
+            settings: None,
+            synced_config_revision: Mutex::new(None),
             session_sender: Mutex::new(None),
             session_receiver: Mutex::new(None),
             latest_state: Mutex::new(UiStateUpdate::new(UltronState::Standby, "", "")),
@@ -100,6 +113,11 @@ impl UltronHost {
             standby_linger,
             next_command_seq: AtomicU64::new(1),
         }
+    }
+
+    pub fn with_settings(mut self, settings: Arc<ByokSettingsManager>) -> Self {
+        self.settings = Some(settings);
+        self
     }
 
     pub fn current_state(&self) -> UiStateUpdate {
@@ -151,8 +169,43 @@ impl UltronHost {
                 .take()
                 .ok_or_else(|| HostError::Protocol("IPC receiver unavailable".to_string()))?;
 
-            if self.pending_abort_acks.load(Ordering::SeqCst) > 0 {
-                drain_pending_abort_acks(&mut *receiver, &self.pending_abort_acks);
+            match self.prepare_session_and_sync(&*sender, &mut *receiver) {
+                Ok(SessionSyncOutcome::SidecarClosed) => {
+                    self.clear_session();
+                    let _ = self.reset_to_resting_state();
+                    return Err(HostError::Protocol(
+                        "sidecar closed before preparing session".to_string(),
+                    ));
+                }
+                Ok(SessionSyncOutcome::Synced) => {}
+                Err(err) => {
+                    self.clear_session();
+                    let _ = self.reset_to_resting_state();
+                    return Err(err);
+                }
+            }
+
+            if self.is_aborted() {
+                if let Ok(mut rx_guard) = self.session_receiver.lock() {
+                    *rx_guard = Some(receiver);
+                }
+                if let Ok(mut sc) = self.sidecar.lock() {
+                    sc.touch();
+                }
+                self.reset_to_resting_state()?;
+                return Ok(CommandResult {
+                    id: cmd_id,
+                    handled_by: "fast_path".to_string(),
+                    action: "abort".to_string(),
+                    language: "en".to_string(),
+                    reply: "Stopped.".to_string(),
+                    aborted: true,
+                    tool_name: None,
+                    tool_arguments: None,
+                    tool_tier: None,
+                    slot_used: None,
+                    error_code: None,
+                });
             }
 
             let outcome = self.run_command_session(&*sender, &mut *receiver, &cmd_id, text);
@@ -213,6 +266,7 @@ impl UltronHost {
             };
 
             match msg {
+                IpcInbound::ConfigSynced => continue,
                 IpcInbound::UiStateUpdate(update) => {
                     if update.state.is_active() {
                         if !self.is_aborted() {
@@ -356,6 +410,95 @@ impl UltronHost {
         hud_res.and(sidecar_res)
     }
 
+    pub fn sync_settings_if_connected(&self) -> Result<(), HostError> {
+        let Ok(_cmd_guard) = self.command_gate.try_lock() else {
+            return Ok(());
+        };
+        let Some(sender) = self
+            .session_sender
+            .lock()
+            .map_err(|_| HostError::LockPoisoned)?
+            .clone()
+        else {
+            return Ok(());
+        };
+        let Some(mut receiver) = self
+            .session_receiver
+            .lock()
+            .map_err(|_| HostError::LockPoisoned)?
+            .take()
+        else {
+            return Ok(());
+        };
+
+        match self.prepare_session_and_sync(&*sender, &mut *receiver) {
+            Ok(SessionSyncOutcome::Synced) => {
+                if let Ok(mut rx_guard) = self.session_receiver.lock() {
+                    *rx_guard = Some(receiver);
+                }
+                if let Ok(mut sc) = self.sidecar.lock() {
+                    sc.touch();
+                }
+                Ok(())
+            }
+            Ok(SessionSyncOutcome::SidecarClosed) => {
+                self.clear_session();
+                Ok(())
+            }
+            Err(err) => {
+                self.clear_session();
+                Err(err)
+            }
+        }
+    }
+
+    fn prepare_session_and_sync(
+        &self,
+        sender: &dyn IpcSender,
+        receiver: &mut dyn IpcReceiver,
+    ) -> Result<SessionSyncOutcome, HostError> {
+        if self.pending_abort_acks.load(Ordering::SeqCst) > 0
+            && !drain_pending_abort_acks(receiver, &self.pending_abort_acks)
+        {
+            return Ok(SessionSyncOutcome::SidecarClosed);
+        }
+
+        let Some(ref settings) = self.settings else {
+            return Ok(SessionSyncOutcome::Synced);
+        };
+        let (revision, runtime_cfg) = settings.resolve_runtime_config()?;
+        let already_synced = *self
+            .synced_config_revision
+            .lock()
+            .map_err(|_| HostError::LockPoisoned)?
+            == Some(revision);
+        if already_synced {
+            return Ok(SessionSyncOutcome::Synced);
+        }
+
+        sender.send(&IpcOutbound::ConfigSync {
+            fast_router: runtime_cfg.fast_router,
+            vision_computer_use: runtime_cfg.vision_computer_use,
+        })?;
+
+        loop {
+            match receiver.recv()? {
+                Some(IpcInbound::ConfigSynced) => {
+                    *self
+                        .synced_config_revision
+                        .lock()
+                        .map_err(|_| HostError::LockPoisoned)? = Some(revision);
+                    return Ok(SessionSyncOutcome::Synced);
+                }
+                Some(IpcInbound::CommandResult(res)) if res.aborted => {
+                    decrement_pending_abort_ack(&self.pending_abort_acks);
+                }
+                Some(_) => continue,
+                None => return Ok(SessionSyncOutcome::SidecarClosed),
+            }
+        }
+    }
+
     fn ensure_connected(&self) -> Result<(), HostError> {
         let (was_running, endpoint) = {
             let mut sc = self.sidecar.lock().map_err(|_| HostError::LockPoisoned)?;
@@ -380,6 +523,10 @@ impl UltronHost {
             let (sender, receiver) = self.transport.connect(endpoint.port, &endpoint.token)?;
             self.pending_abort_acks.store(0, Ordering::SeqCst);
             *self
+                .synced_config_revision
+                .lock()
+                .map_err(|_| HostError::LockPoisoned)? = None;
+            *self
                 .session_sender
                 .lock()
                 .map_err(|_| HostError::LockPoisoned)? = Some(sender);
@@ -393,6 +540,9 @@ impl UltronHost {
 
     fn clear_session(&self) {
         self.pending_abort_acks.store(0, Ordering::SeqCst);
+        if let Ok(mut rev) = self.synced_config_revision.lock() {
+            *rev = None;
+        }
         if let Ok(mut tx) = self.session_sender.lock() {
             *tx = None;
         }
@@ -449,6 +599,11 @@ impl UltronHost {
     }
 }
 
+enum SessionSyncOutcome {
+    Synced,
+    SidecarClosed,
+}
+
 fn decrement_pending_abort_ack(pending: &AtomicUsize) {
     let _ = pending.try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
         Some(cur.saturating_sub(1))
@@ -495,6 +650,11 @@ mod tests {
             language: "en".to_string(),
             reply: "Stopped.".to_string(),
             aborted: true,
+            tool_name: None,
+            tool_arguments: None,
+            tool_tier: None,
+            slot_used: None,
+            error_code: None,
         }))));
     }
 
@@ -522,6 +682,9 @@ mod tests {
             }
 
             match message {
+                IpcOutbound::ConfigSync { .. } => {
+                    let _ = self.inbound_tx.send(Ok(Some(IpcInbound::ConfigSynced)));
+                }
                 IpcOutbound::CommandExecute { id, text } => {
                     let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
                         UiStateUpdate::new(UltronState::Listening, text.clone(), ""),
@@ -544,6 +707,11 @@ mod tests {
                             language: "en".to_string(),
                             reply: "I have been made by a brilliant Egyptian engineer called Abdelhamid Alm-eldeen.".to_string(),
                             aborted: false,
+                            tool_name: None,
+                            tool_arguments: None,
+                            tool_tier: None,
+                            slot_used: None,
+                            error_code: None,
                         },
                     ))));
                     let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
@@ -957,5 +1125,249 @@ mod tests {
         host.shutdown().expect("clean shutdown succeeds");
         assert!(!host.is_sidecar_running());
         assert!(!hud.is_hud_active());
+    }
+
+    #[test]
+    fn byok_settings_sync_lazily_on_command_and_updates_when_warm() {
+        use crate::keychain::test_support::InMemoryKeychainAdapter;
+        use crate::keychain::KeychainStore;
+        use crate::settings::{LlmSlotConfig, ProviderId};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ultron-host-sync-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let adapter = Arc::new(InMemoryKeychainAdapter::new());
+        let settings = Arc::new(
+            ByokSettingsManager::load_or_default(
+                dir.join("byok_settings.json"),
+                KeychainStore::new(adapter),
+            )
+            .expect("load settings"),
+        );
+
+        let launcher = Arc::new(FakeLauncher::new());
+        let clock = Arc::new(FakeClock::new());
+        let sidecar = SidecarManager::new(launcher.clone(), clock);
+        let (transport, inbound_tx, outbound) = FakeTransport::with_manual_channel();
+        let hud = Arc::new(FakeHudHost::new());
+        let host = UltronHost::new(sidecar, Arc::new(transport), hud).with_settings(settings.clone());
+
+        // Editing settings before any command must NOT lazily spawn the sidecar
+        settings
+            .set_provider_api_key(ProviderId::Groq, "sk-groq-lazy-key")
+            .expect("set groq key");
+        settings
+            .set_provider_api_key(ProviderId::Claude, "sk-claude-vision-key")
+            .expect("set claude key");
+        settings
+            .update_slots(
+                LlmSlotConfig {
+                    provider: ProviderId::Groq,
+                    model: "llama-3.3-70b-versatile".to_string(),
+                    base_url: None,
+                },
+                LlmSlotConfig {
+                    provider: ProviderId::Claude,
+                    model: "claude-sonnet-4-20250514".to_string(),
+                    base_url: None,
+                },
+            )
+            .expect("update slots");
+        host.sync_settings_if_connected()
+            .expect("sync while disconnected is a no-op");
+        assert_eq!(launcher.spawn_count(), 0);
+        assert!(!host.is_sidecar_running());
+
+        // Pre-queue ConfigSynced + CommandResult responses for the first command
+        let _ = inbound_tx.send(Ok(Some(IpcInbound::ConfigSynced)));
+        let _ = inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(UiStateUpdate::new(
+            UltronState::Listening,
+            "Open Safari",
+            "",
+        )))));
+        let _ = inbound_tx.send(Ok(Some(IpcInbound::CommandResult(CommandResult {
+            id: "cmd-1".to_string(),
+            handled_by: "router".to_string(),
+            action: "tool_call".to_string(),
+            language: "en".to_string(),
+            reply: "Opening Safari.".to_string(),
+            aborted: false,
+            tool_name: Some("open_application".to_string()),
+            tool_arguments: None,
+            tool_tier: Some(1),
+            slot_used: Some("fast_router".to_string()),
+            error_code: None,
+        }))));
+        let _ = inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(UiStateUpdate::new(
+            UltronState::Standby,
+            "",
+            "",
+        )))));
+
+        let res = host.issue_command("Open Safari").expect("command succeeds");
+        assert_eq!(res.tool_name.as_deref(), Some("open_application"));
+        assert_eq!(launcher.spawn_count(), 1);
+
+        // Removing key while sidecar is warm pushes updated ConfigSync immediately
+        settings
+            .remove_provider_api_key(ProviderId::Groq)
+            .expect("remove groq key");
+        let _ = inbound_tx.send(Ok(Some(IpcInbound::ConfigSynced)));
+        host.sync_settings_if_connected()
+            .expect("pushes config update to warm sidecar");
+
+        let sent = outbound.lock().unwrap().clone();
+        let sync_msgs: Vec<_> = sent
+            .iter()
+            .filter_map(|msg| match msg {
+                IpcOutbound::ConfigSync {
+                    fast_router,
+                    vision_computer_use,
+                } => Some((fast_router, vision_computer_use)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sync_msgs.len(), 2);
+        assert_eq!(sync_msgs[0].0.api_key.as_deref(), Some("sk-groq-lazy-key"));
+        assert_eq!(
+            sync_msgs[0].1.api_key.as_deref(),
+            Some("sk-claude-vision-key")
+        );
+        assert!(matches!(sent[1], IpcOutbound::CommandExecute { .. }));
+        assert_eq!(sync_msgs[1].0.api_key, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_config_sync_end_to_end_with_real_python_sidecar() {
+        use crate::keychain::test_support::InMemoryKeychainAdapter;
+        use crate::keychain::KeychainStore;
+        use crate::settings::{LlmSlotConfig, ProviderId};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ultron-host-py-sync-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let adapter = Arc::new(InMemoryKeychainAdapter::new());
+        let settings = Arc::new(
+            ByokSettingsManager::load_or_default(
+                dir.join("byok_settings.json"),
+                KeychainStore::new(adapter),
+            )
+            .expect("load settings"),
+        );
+        settings
+            .update_slots(
+                LlmSlotConfig {
+                    provider: ProviderId::Openai,
+                    model: "gpt-4o-mini".to_string(),
+                    base_url: None,
+                },
+                LlmSlotConfig {
+                    provider: ProviderId::Claude,
+                    model: "claude-sonnet-4-20250514".to_string(),
+                    base_url: None,
+                },
+            )
+            .expect("update slots");
+
+        let launcher = Arc::new(dev_sidecar_launcher());
+        let sidecar = SidecarManager::new(launcher, Arc::new(SystemClock::new()));
+        let hud = Arc::new(FakeHudHost::new());
+        let host =
+            UltronHost::new(sidecar, Arc::new(TungsteniteIpcTransport), hud).with_settings(settings);
+
+        // No API key set -> config.sync succeeds, then Router returns clear not_configured error
+        let res = host
+            .issue_command("Open Safari")
+            .expect("unconfigured router returns clean result");
+        assert_eq!(res.handled_by, "error");
+        assert_eq!(res.error_code.as_deref(), Some("not_configured"));
+
+        host.shutdown().expect("clean shutdown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn abort_during_config_sync_cancels_before_executing_command() {
+        use crate::keychain::test_support::InMemoryKeychainAdapter;
+        use crate::keychain::KeychainStore;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ultron-host-abort-sync-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let adapter = Arc::new(InMemoryKeychainAdapter::new());
+        let settings = Arc::new(
+            ByokSettingsManager::load_or_default(
+                dir.join("byok_settings.json"),
+                KeychainStore::new(adapter),
+            )
+            .expect("load settings"),
+        );
+
+        let launcher = Arc::new(FakeLauncher::new());
+        let clock = Arc::new(FakeClock::new());
+        let sidecar = SidecarManager::new(launcher, clock);
+        let (transport, inbound_tx, outbound) = FakeTransport::with_manual_channel();
+        let hud = Arc::new(FakeHudHost::new());
+        let host = Arc::new(
+            UltronHost::new(sidecar, Arc::new(transport), hud).with_settings(settings),
+        );
+
+        let worker = host.clone();
+        let handle = std::thread::spawn(move || worker.issue_command("Open Safari"));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if outbound
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| matches!(m, IpcOutbound::ConfigSync { .. }))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        host.abort().expect("abort fires while waiting on ConfigSynced");
+        let _ = inbound_tx.send(Ok(Some(IpcInbound::ConfigSynced)));
+
+        let result = handle.join().unwrap().expect("aborted command returns cleanly");
+        assert!(result.aborted);
+
+        let sent = outbound.lock().unwrap().clone();
+        assert!(
+            !sent
+                .iter()
+                .any(|m| matches!(m, IpcOutbound::CommandExecute { .. })),
+            "command must NOT execute after abort during config.sync"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -10,7 +10,8 @@ import sys
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, status
 import uvicorn
 
-from app.router.hybrid_router import HybridRouter
+from app.brain.llm_client import BrainError, RuntimeLlmConfig
+from app.router.hybrid_router import CommandOutcome, HybridRouter, detect_language
 
 app = FastAPI(title="ULTRON Sidecar", version="0.1.0")
 _router = HybridRouter()
@@ -41,6 +42,10 @@ class _WsSession:
         self._websocket = websocket
         self._send_lock = asyncio.Lock()
         self._active_task: asyncio.Task[None] | None = None
+        self._runtime_config = RuntimeLlmConfig()
+
+    def update_runtime_config(self, payload: dict[str, object]) -> None:
+        self._runtime_config = RuntimeLlmConfig.from_ipc_payload(payload)
 
     async def send_json(self, payload: dict[str, object]) -> None:
         async with self._send_lock:
@@ -79,7 +84,20 @@ class _WsSession:
     async def _execute_command(self, cmd_id: str, text: str) -> None:
         await self.send_state("listening", transcript=text)
         await self.send_state("thinking", transcript=text)
-        outcome = _router.handle_command(text)
+        try:
+            outcome = await _router.handle_command(text, self._runtime_config)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            lang = detect_language(text)
+            outcome = CommandOutcome(
+                handled_by="error",
+                action="error",
+                language=lang,
+                reply=BrainError("provider_error", "unexpected runtime failure").user_message(lang),
+                aborted=False,
+                error_code="provider_error",
+            )
         await self.send_state("acting", transcript=text, detail=outcome.reply)
         await self.send_json(outcome.to_ipc_payload(cmd_id))
         await self.send_state("standby")
@@ -106,6 +124,11 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
             if msg_type == "ping":
                 await session.send_json({"type": "pong"})
+                continue
+
+            if msg_type == "config.sync":
+                session.update_runtime_config(payload)
+                await session.send_json({"type": "config.synced"})
                 continue
 
             if msg_type == "command.execute":

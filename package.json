@@ -11,7 +11,7 @@
     "tauri": "tauri",
     "prepare": "husky",
     "lint:boundaries": "depcruise src",
-    "test": "node -e 'import(\"./src/packages/hud/tests/hud.test.ts\").then(m => m.runHudTests())' && npm run lint:boundaries"
+    "test": "node -e 'Promise.all([import(\"./src/packages/hud/tests/hud.test.ts\").then(m => m.runHudTests()), import(\"./src/packages/settings/tests/settings.test.ts\").then(m => m.runSettingsTests())])' && npm run lint:boundaries"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",

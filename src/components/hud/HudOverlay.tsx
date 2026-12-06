@@ -1,6 +1,7 @@
 import { useUltronState } from "../../hooks/useUltronState";
+import type { HudStatus } from "../../packages/hud/index.ts";
 
-const STATUS_BADGE: Record<string, string> = {
+const STATUS_BADGE: Record<HudStatus, string> = {
   standby: "Standby",
   listening: "Listening",
   thinking: "Thinking",
@@ -19,7 +20,7 @@ export function HudOverlay() {
             ULTRON
           </span>
           <span className="rounded-full bg-white/10 px-2.5 py-0.5 text-xs font-medium text-emerald-300">
-            {STATUS_BADGE[status] ?? status}
+            {STATUS_BADGE[status]}
           </span>
         </div>
         {transcript ? (

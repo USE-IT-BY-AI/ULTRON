@@ -154,29 +154,58 @@ def match_fast_path(text: str) -> FastPathMatch | None:
     return None
 
 
+@dataclass(frozen=True)
+class CommandOutcome:
+    handled_by: str
+    action: str
+    language: str
+    reply: str
+    aborted: bool = False
+
+    def to_ipc_payload(self, cmd_id: str) -> dict[str, object]:
+        return {
+            "type": "command.result",
+            "id": cmd_id,
+            "handled_by": self.handled_by,
+            "action": self.action,
+            "language": self.language,
+            "reply": self.reply,
+            "aborted": self.aborted,
+        }
+
+
 class HybridRouter:
     """Routes commands locally via Fast-Path before any LLM slot is needed."""
 
-    def handle_command(self, text: str) -> dict[str, object]:
+    def handle_command(self, text: str) -> CommandOutcome:
         fast_match = match_fast_path(text)
         if fast_match is not None:
-            return {
-                "handled_by": "fast_path",
-                "action": fast_match.action,
-                "language": fast_match.language,
-                "reply": fast_match.reply,
-                "aborted": fast_match.aborted,
-            }
+            return CommandOutcome(
+                handled_by="fast_path",
+                action=fast_match.action,
+                language=fast_match.language,
+                reply=fast_match.reply,
+                aborted=fast_match.aborted,
+            )
 
         lang = detect_language(text)
-        return {
-            "handled_by": "unrouted",
-            "action": "none",
-            "language": lang,
-            "reply": (
+        return CommandOutcome(
+            handled_by="unrouted",
+            action="none",
+            language=lang,
+            reply=(
                 "لم يتم تهيئة موجه النموذج اللغوي بعد."
                 if lang == "ar"
                 else "LLM router is not configured in this walking skeleton."
             ),
-            "aborted": False,
-        }
+            aborted=False,
+        )
+
+    def abort_outcome(self, language: str = "en") -> CommandOutcome:
+        return CommandOutcome(
+            handled_by="fast_path",
+            action="abort",
+            language="ar" if language == "ar" else "en",
+            reply=ABORT_REPLY_AR if language == "ar" else ABORT_REPLY_EN,
+            aborted=True,
+        )

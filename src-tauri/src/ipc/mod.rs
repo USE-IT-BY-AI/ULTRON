@@ -1,9 +1,40 @@
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::net::TcpStream;
-use tokio_tungstenite::tungstenite;
+use std::fmt;
+use std::sync::{mpsc, Arc, OnceLock};
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc as tokio_mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::stream::MaybeTlsStream;
-use tokio_tungstenite::tungstenite::{Message, WebSocket};
+use tokio_tungstenite::tungstenite::Message;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcError {
+    Runtime(String),
+    InvalidUrl(String),
+    InvalidHeader(String),
+    Handshake(String),
+    Serialize(String),
+    Deserialize(String),
+    Transport(String),
+    UnexpectedBinary,
+}
+
+impl fmt::Display for IpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Runtime(msg) => write!(f, "IPC runtime error: {msg}"),
+            Self::InvalidUrl(msg) => write!(f, "invalid websocket URL: {msg}"),
+            Self::InvalidHeader(msg) => write!(f, "invalid authorization header: {msg}"),
+            Self::Handshake(msg) => write!(f, "authenticated WebSocket handshake failed: {msg}"),
+            Self::Serialize(msg) => write!(f, "failed to serialize IPC message: {msg}"),
+            Self::Deserialize(msg) => write!(f, "invalid IPC inbound JSON: {msg}"),
+            Self::Transport(msg) => write!(f, "IPC transport error: {msg}"),
+            Self::UnexpectedBinary => write!(f, "unexpected binary IPC message"),
+        }
+    }
+}
+
+impl std::error::Error for IpcError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,97 +118,176 @@ enum TaggedInbound {
     CommandResult(CommandResult),
 }
 
-pub trait IpcSession: Send {
-    fn send(&mut self, message: &IpcOutbound) -> Result<(), String>;
-    fn recv(&mut self) -> Result<Option<IpcInbound>, String>;
+pub trait IpcSender: Send + Sync {
+    fn send(&self, message: &IpcOutbound) -> Result<(), IpcError>;
 }
 
+pub trait IpcReceiver: Send {
+    fn recv(&mut self) -> Result<Option<IpcInbound>, IpcError>;
+}
+
+pub type IpcConnection = (Arc<dyn IpcSender>, Box<dyn IpcReceiver>);
+
 pub trait IpcTransport: Send + Sync {
-    fn connect(&self, port: u16, token: &str) -> Result<Box<dyn IpcSession>, String>;
+    fn connect(&self, port: u16, token: &str) -> Result<IpcConnection, IpcError>;
+}
+
+static IPC_RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
+
+fn ipc_runtime() -> Result<&'static Runtime, IpcError> {
+    IPC_RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|e| IpcError::Runtime(e.clone()))
 }
 
 pub struct TungsteniteIpcTransport;
 
-pub struct TungsteniteIpcSession {
-    socket: WebSocket<MaybeTlsStream<TcpStream>>,
+struct TungsteniteIpcSender {
+    outbound_tx: tokio_mpsc::UnboundedSender<String>,
 }
 
-impl IpcSession for TungsteniteIpcSession {
-    fn send(&mut self, message: &IpcOutbound) -> Result<(), String> {
-        let json = serde_json::to_string(message)
-            .map_err(|e| format!("failed to serialize IPC outbound message: {e}"))?;
-        self.socket
-            .send(Message::Text(json.into()))
-            .map_err(|e| format!("failed to send IPC message: {e}"))
+impl IpcSender for TungsteniteIpcSender {
+    fn send(&self, message: &IpcOutbound) -> Result<(), IpcError> {
+        let json =
+            serde_json::to_string(message).map_err(|e| IpcError::Serialize(e.to_string()))?;
+        self.outbound_tx
+            .send(json)
+            .map_err(|_| IpcError::Transport("IPC writer closed".to_string()))
     }
+}
 
-    fn recv(&mut self) -> Result<Option<IpcInbound>, String> {
-        loop {
-            match self.socket.read() {
-                Ok(Message::Text(text)) => {
-                    let parsed: TaggedInbound = serde_json::from_str(&text)
-                        .map_err(|e| format!("invalid IPC inbound JSON '{text}': {e}"))?;
-                    return Ok(Some(match parsed {
-                        TaggedInbound::UiStateUpdate {
-                            state,
-                            transcript,
-                            detail,
-                        } => IpcInbound::UiStateUpdate(UiStateUpdate::new(
-                            state,
-                            transcript,
-                            detail,
-                        )),
-                        TaggedInbound::CommandResult(res) => IpcInbound::CommandResult(res),
-                    }));
-                }
-                Ok(Message::Ping(payload)) => {
-                    let _ = self.socket.send(Message::Pong(payload));
-                }
-                Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => continue,
-                Ok(Message::Binary(_)) => {
-                    return Err("unexpected binary IPC message".to_string());
-                }
-                Ok(Message::Close(_)) => return Ok(None),
-                Err(tungstenite::Error::ConnectionClosed)
-                | Err(tungstenite::Error::AlreadyClosed) => return Ok(None),
-                Err(e) => return Err(format!("IPC read error: {e}")),
-            }
+struct TungsteniteIpcReceiver {
+    inbound_rx: mpsc::Receiver<Result<Option<IpcInbound>, IpcError>>,
+}
+
+impl IpcReceiver for TungsteniteIpcReceiver {
+    fn recv(&mut self) -> Result<Option<IpcInbound>, IpcError> {
+        match self.inbound_rx.recv() {
+            Ok(item) => item,
+            Err(_) => Ok(None),
         }
     }
 }
 
 impl IpcTransport for TungsteniteIpcTransport {
-    fn connect(&self, port: u16, token: &str) -> Result<Box<dyn IpcSession>, String> {
+    fn connect(&self, port: u16, token: &str) -> Result<IpcConnection, IpcError> {
+        let rt = ipc_runtime()?;
         let url = format!("ws://127.0.0.1:{port}/ws");
         let mut request = url
             .into_client_request()
-            .map_err(|e| format!("invalid websocket URL: {e}"))?;
+            .map_err(|e| IpcError::InvalidUrl(e.to_string()))?;
         let auth_value = format!("Bearer {token}")
             .parse()
-            .map_err(|e| format!("invalid authorization header: {e}"))?;
+            .map_err(|e: tokio_tungstenite::tungstenite::http::header::InvalidHeaderValue| {
+                IpcError::InvalidHeader(e.to_string())
+            })?;
         request.headers_mut().insert("Authorization", auth_value);
 
-        let (socket, _) = tungstenite::connect(request)
-            .map_err(|e| format!("authenticated WebSocket handshake failed: {e}"))?;
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), IpcError>>();
+        let (outbound_tx, mut outbound_rx) = tokio_mpsc::unbounded_channel::<String>();
+        let (inbound_tx, inbound_rx) =
+            mpsc::channel::<Result<Option<IpcInbound>, IpcError>>();
 
-        Ok(Box::new(TungsteniteIpcSession { socket }))
+        rt.spawn(async move {
+            let (ws_stream, _) = match tokio_tungstenite::connect_async(request).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(IpcError::Handshake(e.to_string())));
+                    return;
+                }
+            };
+            let _ = ready_tx.send(Ok(()));
+
+            let (mut write, mut read) = ws_stream.split();
+
+            let writer_task = tokio::spawn(async move {
+                while let Some(json) = outbound_rx.recv().await {
+                    if write.send(Message::Text(json.into())).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = write.close().await;
+            });
+
+            while let Some(frame) = read.next().await {
+                match frame {
+                    Ok(Message::Text(text)) => {
+                        match serde_json::from_str::<TaggedInbound>(&text) {
+                            Ok(TaggedInbound::UiStateUpdate {
+                                state,
+                                transcript,
+                                detail,
+                            }) => {
+                                if inbound_tx
+                                    .send(Ok(Some(IpcInbound::UiStateUpdate(UiStateUpdate::new(
+                                        state, transcript, detail,
+                                    )))))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(TaggedInbound::CommandResult(res)) => {
+                                if inbound_tx
+                                    .send(Ok(Some(IpcInbound::CommandResult(res))))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = inbound_tx
+                                    .send(Err(IpcError::Deserialize(format!("'{text}': {e}"))));
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Message::Ping(_)) | Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => continue,
+                    Ok(Message::Binary(_)) => {
+                        let _ = inbound_tx.send(Err(IpcError::UnexpectedBinary));
+                        break;
+                    }
+                    Ok(Message::Close(_)) => {
+                        let _ = inbound_tx.send(Ok(None));
+                        break;
+                    }
+                    Err(e) => {
+                        let _ = inbound_tx.send(Err(IpcError::Transport(e.to_string())));
+                        break;
+                    }
+                }
+            }
+
+            writer_task.abort();
+        });
+
+        ready_rx
+            .recv()
+            .map_err(|e| IpcError::Handshake(e.to_string()))??;
+
+        Ok((
+            Arc::new(TungsteniteIpcSender { outbound_tx }),
+            Box::new(TungsteniteIpcReceiver { inbound_rx }),
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sidecar::{generate_ipc_token, PythonSidecarLauncher, SidecarLauncher};
-    use std::path::PathBuf;
+    use crate::sidecar::test_support::dev_sidecar_launcher;
+    use crate::sidecar::{generate_ipc_token, SidecarLauncher};
 
     #[test]
     fn real_python_sidecar_rejects_bad_token_and_runs_fast_path_over_ws() {
-        let sidecar_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("sidecar");
-        let python_bin = sidecar_dir.join(".venv/bin/python");
-        let launcher = PythonSidecarLauncher::new(sidecar_dir, python_bin);
+        let launcher = dev_sidecar_launcher();
 
         let token = generate_ipc_token().expect("token generation");
         let mut proc = launcher.spawn(&token).expect("spawn real python sidecar");
@@ -191,11 +301,11 @@ mod tests {
         assert!(bad_conn.is_err(), "mismatched token must fail handshake");
 
         // Valid token connects and executes Fast-Path commands
-        let mut session = transport
+        let (sender, mut receiver) = transport
             .connect(port, &token)
             .expect("valid token should connect");
 
-        session
+        sender
             .send(&IpcOutbound::CommandExecute {
                 id: "rust-en-1".to_string(),
                 text: "Who created you?".to_string(),
@@ -205,10 +315,10 @@ mod tests {
         let mut seen_states = Vec::new();
         let mut en_reply = String::new();
         for _ in 0..5 {
-            match session.recv().expect("recv message") {
+            match receiver.recv().expect("recv message") {
                 Some(IpcInbound::UiStateUpdate(update)) => seen_states.push(update.state),
                 Some(IpcInbound::CommandResult(res)) => en_reply = res.reply,
-                other => panic!("unexpected message: {other:?}"),
+                None => panic!("unexpected EOF"),
             }
         }
 
@@ -223,7 +333,7 @@ mod tests {
         );
         assert!(en_reply.contains("Abdelhamid Alm-eldeen"));
 
-        session
+        sender
             .send(&IpcOutbound::CommandExecute {
                 id: "rust-ar-1".to_string(),
                 text: "من صنعك؟".to_string(),
@@ -232,13 +342,14 @@ mod tests {
 
         let mut ar_reply = String::new();
         for _ in 0..5 {
-            if let Some(IpcInbound::CommandResult(res)) = session.recv().expect("recv") {
+            if let Some(IpcInbound::CommandResult(res)) = receiver.recv().expect("recv") {
                 ar_reply = res.reply;
             }
         }
         assert!(ar_reply.contains("Abdelhamid Alm-eldeen"));
 
-        drop(session);
+        drop(sender);
+        drop(receiver);
         proc.terminate().expect("clean terminate");
         assert!(!proc.is_running());
     }

@@ -137,4 +137,64 @@ export async function runHudTests(): Promise<void> {
     "bridge streams reduced HUD states"
   );
   assertEqual(unsubscribed, true, "bridge calls cleanup function on stop");
+
+  // 5. Bridge registers listener before fetching snapshot and buffers in-flight events
+  const orderedLog: string[] = [];
+  let resolveSnapshot!: (value: unknown) => void;
+  const snapshotPromise = new Promise<unknown>((resolve) => {
+    resolveSnapshot = resolve;
+  });
+
+  let bufferedListener: ((payload: unknown) => void) | null = null;
+  const bufferedEvents: string[] = [];
+  const subPromise = subscribeHudUpdates(
+    async (_eventName, handler) => {
+      orderedLog.push("listen");
+      bufferedListener = handler;
+      return () => {};
+    },
+    (next) => {
+      bufferedEvents.push(`${next.status}:${next.detail}`);
+    },
+    {
+      fetchInitialState: () => {
+        orderedLog.push("fetch");
+        return snapshotPromise;
+      },
+    }
+  );
+
+  // Wait a microtask so listen() has registered and fetchInitialState() is pending
+  await Promise.resolve();
+  assertDeepEqual(
+    orderedLog,
+    ["listen", "fetch"],
+    "listener is registered before snapshot fetch"
+  );
+
+  if (!bufferedListener) {
+    throw new Error("buffered listener was not registered");
+  }
+  const emitBuffered = bufferedListener as (payload: unknown) => void;
+  emitBuffered({
+    type: "ui.state_update",
+    state: "acting",
+    transcript: "Who created you?",
+    detail: "Abdelhamid Alm-eldeen",
+  });
+
+  resolveSnapshot({
+    type: "ui.state_update",
+    state: "listening",
+    transcript: "Who created you?",
+  });
+
+  const stopBuffered = await subPromise;
+  stopBuffered();
+
+  assertDeepEqual(
+    bufferedEvents,
+    ["listening:", "acting:Abdelhamid Alm-eldeen"],
+    "snapshot seeds initial state and buffered live events replay after without overwrite"
+  );
 }

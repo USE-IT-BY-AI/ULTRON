@@ -122,7 +122,7 @@ def test_ws_fast_path_stop_and_abort_phrases(
     with client.websocket_connect(
         "/ws", headers={"Authorization": "Bearer expected-secret-token"}
     ) as ws:
-        ws.send_json({"type": "audio.command_stream", "id": "cmd-stop", "transcript": phrase})
+        ws.send_json({"type": "command.execute", "id": "cmd-stop", "text": phrase})
         messages = [ws.receive_json() for _ in range(5)]
 
     states = [m["state"] for m in messages if m["type"] == "ui.state_update"]

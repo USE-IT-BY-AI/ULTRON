@@ -1,16 +1,7 @@
-export type UltronStatus =
-  | "standby"
-  | "listening"
-  | "thinking"
-  | "acting"
-  | "confirming";
+import { createInitialHudState } from "../packages/hud/index.ts";
+import type { HudStatus, HudViewState } from "../packages/hud/index.ts";
 
-export interface UltronState {
-  status: UltronStatus;
-  transcript: string;
-}
+export type UltronStatus = HudStatus;
+export type UltronState = HudViewState;
 
-export const initialUltronState: UltronState = {
-  status: "standby",
-  transcript: "",
-};
+export const initialUltronState: UltronState = createInitialHudState();

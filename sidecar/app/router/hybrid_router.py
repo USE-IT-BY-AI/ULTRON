@@ -1,2 +1,182 @@
+from dataclasses import dataclass
+import re
+import unicodedata
+
+CREATOR_NAME = "Abdelhamid Alm-eldeen"
+CREATOR_REPLY_EN = (
+    f"I have been made by a brilliant Egyptian engineer called {CREATOR_NAME}."
+)
+CREATOR_REPLY_AR = f"تم تطويري بواسطة المهندس المصري المبدع {CREATOR_NAME}."
+ABORT_REPLY_EN = "Stopped."
+ABORT_REPLY_AR = "تم الإيقاف."
+
+_ARABIC_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
+_PUNCTUATION_RE = re.compile(r"[^\w\s\u0600-\u06FF]", re.UNICODE)
+_ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
+
+_EN_CREATOR_PHRASES = (
+    "who created you",
+    "who created ultron",
+    "who made you",
+    "who made ultron",
+    "who built you",
+    "who built ultron",
+    "who developed you",
+    "who developed ultron",
+    "who programmed you",
+    "who programmed ultron",
+    "who designed you",
+    "who designed ultron",
+    "who is your creator",
+    "whos your creator",
+    "who is your developer",
+    "whos your developer",
+    "who is behind ultron",
+)
+
+_AR_CREATOR_PHRASES = (
+    "من صنعك",
+    "مين صنعك",
+    "من عملك",
+    "مين عملك",
+    "من انشاك",
+    "مين انشاك",
+    "من طورك",
+    "مين طورك",
+    "من برمجك",
+    "مين برمجك",
+    "من بناك",
+    "مين بناك",
+    "من صممك",
+    "مين صممك",
+    "من هو صانعك",
+    "من هو مطورك",
+    "مين اللي عملك",
+    "من الذي صنعك",
+    "من الذي انشاك",
+    "من صنع الترون",
+    "مين عمل الترون",
+    "مين صنع الترون",
+)
+
+_EN_STOP_PHRASES = {
+    "stop",
+    "abort",
+    "cancel",
+    "halt",
+    "stop everything",
+    "stop now",
+    "cancel that",
+    "never mind",
+    "nevermind",
+}
+
+_AR_STOP_PHRASES = {
+    "قف",
+    "توقف",
+    "وقف",
+    "توقف الان",
+    "الغاء",
+    "الغي",
+    "الغ",
+    "بس",
+    "كفايه",
+    "كفاية",
+}
+
+
+@dataclass(frozen=True)
+class FastPathMatch:
+    action: str
+    language: str
+    reply: str
+    aborted: bool = False
+
+
+def _normalize_text(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text).lower()
+    text = _ARABIC_DIACRITICS_RE.sub("", text)
+    text = (
+        text.replace("أ", "ا")
+        .replace("إ", "ا")
+        .replace("آ", "ا")
+        .replace("ى", "ي")
+        .replace("ة", "ه")
+        .replace("'", "")
+        .replace("’", "")
+    )
+    text = _PUNCTUATION_RE.sub(" ", text)
+    return " ".join(text.split())
+
+
+def detect_language(text: str) -> str:
+    return "ar" if _ARABIC_CHAR_RE.search(text) else "en"
+
+
+def match_fast_path(text: str) -> FastPathMatch | None:
+    normalized = _normalize_text(text)
+    if not normalized:
+        return None
+
+    lang = detect_language(text)
+
+    if normalized in _EN_STOP_PHRASES or normalized in _AR_STOP_PHRASES:
+        return FastPathMatch(
+            action="abort",
+            language="ar" if normalized in _AR_STOP_PHRASES else "en",
+            reply=ABORT_REPLY_AR if normalized in _AR_STOP_PHRASES else ABORT_REPLY_EN,
+            aborted=True,
+        )
+
+    if any(phrase in normalized for phrase in _AR_CREATOR_PHRASES):
+        return FastPathMatch(
+            action="creator_attribution",
+            language="ar",
+            reply=CREATOR_REPLY_AR,
+        )
+
+    if any(phrase in normalized for phrase in _EN_CREATOR_PHRASES):
+        return FastPathMatch(
+            action="creator_attribution",
+            language="en",
+            reply=CREATOR_REPLY_EN,
+        )
+
+    if lang == "ar" and any(
+        token in normalized for token in ("صنعك", "انشاك", "مطورك", "برمجك")
+    ):
+        return FastPathMatch(
+            action="creator_attribution",
+            language="ar",
+            reply=CREATOR_REPLY_AR,
+        )
+
+    return None
+
+
 class HybridRouter:
-    pass
+    """Routes commands locally via Fast-Path before any LLM slot is needed."""
+
+    def handle_command(self, text: str) -> dict[str, object]:
+        fast_match = match_fast_path(text)
+        if fast_match is not None:
+            return {
+                "handled_by": "fast_path",
+                "action": fast_match.action,
+                "language": fast_match.language,
+                "reply": fast_match.reply,
+                "aborted": fast_match.aborted,
+            }
+
+        lang = detect_language(text)
+        return {
+            "handled_by": "unrouted",
+            "action": "none",
+            "language": lang,
+            "reply": (
+                "لم يتم تهيئة موجه النموذج اللغوي بعد."
+                if lang == "ar"
+                else "LLM router is not configured in this walking skeleton."
+            ),
+            "aborted": False,
+        }

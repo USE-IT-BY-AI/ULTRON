@@ -1,12 +1,33 @@
 import { useUltronState } from "../../hooks/useUltronState";
 
+const STATUS_BADGE: Record<string, string> = {
+  standby: "Standby",
+  listening: "Listening",
+  thinking: "Thinking",
+  acting: "Acting",
+  paused: "Paused",
+};
+
 export function HudOverlay() {
-  const { status } = useUltronState();
+  const { status, transcript, detail } = useUltronState();
 
   return (
     <div className="flex h-screen w-screen items-center justify-center bg-transparent">
-      <div className="rounded-2xl border border-white/10 bg-zinc-950/85 px-5 py-3 text-sm text-zinc-100 backdrop-blur-md">
-        <span>ULTRON: {status}</span>
+      <div className="w-[480px] rounded-2xl border border-white/10 bg-zinc-950/90 px-5 py-3 text-sm text-zinc-100 shadow-2xl backdrop-blur-md">
+        <div className="flex items-center justify-between gap-3">
+          <span className="font-semibold tracking-wide text-zinc-100">
+            ULTRON
+          </span>
+          <span className="rounded-full bg-white/10 px-2.5 py-0.5 text-xs font-medium text-emerald-300">
+            {STATUS_BADGE[status] ?? status}
+          </span>
+        </div>
+        {transcript ? (
+          <p className="mt-1.5 truncate text-xs text-zinc-400">{transcript}</p>
+        ) : null}
+        {detail ? (
+          <p className="mt-1 line-clamp-2 text-xs text-zinc-200">{detail}</p>
+        ) : null}
       </div>
     </div>
   );

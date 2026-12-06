@@ -1,1 +1,482 @@
-pub struct SidecarManager;
+use serde::Deserialize;
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(600);
+
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Duration;
+}
+
+pub struct SystemClock {
+    origin: Instant,
+}
+
+impl SystemClock {
+    pub fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+}
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clock for SystemClock {
+    fn now(&self) -> Duration {
+        self.origin.elapsed()
+    }
+}
+
+pub trait SidecarProcess: Send {
+    fn port(&self) -> u16;
+    fn is_running(&mut self) -> bool;
+    fn terminate(&mut self) -> Result<(), String>;
+}
+
+pub trait SidecarLauncher: Send + Sync {
+    fn spawn(&self, token: &str) -> Result<Box<dyn SidecarProcess>, String>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidecarEndpoint {
+    pub port: u16,
+    pub token: String,
+}
+
+struct RunningSidecar {
+    process: Box<dyn SidecarProcess>,
+    token: String,
+    last_active: Duration,
+}
+
+pub struct SidecarManager {
+    launcher: Arc<dyn SidecarLauncher>,
+    clock: Arc<dyn Clock>,
+    idle_ttl: Duration,
+    running: Option<RunningSidecar>,
+}
+
+impl SidecarManager {
+    pub fn new(launcher: Arc<dyn SidecarLauncher>, clock: Arc<dyn Clock>) -> Self {
+        Self::with_idle_ttl(launcher, clock, DEFAULT_IDLE_TTL)
+    }
+
+    pub fn with_idle_ttl(
+        launcher: Arc<dyn SidecarLauncher>,
+        clock: Arc<dyn Clock>,
+        idle_ttl: Duration,
+    ) -> Self {
+        Self {
+            launcher,
+            clock,
+            idle_ttl,
+            running: None,
+        }
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        let Some(entry) = self.running.as_mut() else {
+            return false;
+        };
+        if entry.process.is_running() {
+            true
+        } else {
+            self.running = None;
+            false
+        }
+    }
+
+    pub fn ensure_started(&mut self) -> Result<SidecarEndpoint, String> {
+        let now = self.clock.now();
+        if let Some(entry) = self.running.as_mut() {
+            if entry.process.is_running() {
+                entry.last_active = now;
+                return Ok(SidecarEndpoint {
+                    port: entry.process.port(),
+                    token: entry.token.clone(),
+                });
+            }
+            self.running = None;
+        }
+
+        let token = generate_ipc_token()?;
+        let process = self.launcher.spawn(&token)?;
+        let port = process.port();
+        self.running = Some(RunningSidecar {
+            process,
+            token: token.clone(),
+            last_active: now,
+        });
+
+        Ok(SidecarEndpoint { port, token })
+    }
+
+    pub fn touch(&mut self) {
+        if let Some(entry) = self.running.as_mut() {
+            entry.last_active = self.clock.now();
+        }
+    }
+
+    pub fn evict_if_idle(&mut self) -> Result<bool, String> {
+        let now = self.clock.now();
+        let should_evict = {
+            let Some(entry) = self.running.as_mut() else {
+                return Ok(false);
+            };
+            if !entry.process.is_running() {
+                self.running = None;
+                return Ok(false);
+            }
+            now.saturating_sub(entry.last_active) >= self.idle_ttl
+        };
+
+        if should_evict {
+            self.shutdown()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn shutdown(&mut self) -> Result<(), String> {
+        if let Some(mut entry) = self.running.take() {
+            entry.process.terminate()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SidecarManager {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+pub fn generate_ipc_token() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| format!("failed to generate IPC token: {e}"))?;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+#[derive(Debug, Deserialize)]
+struct ReadyEvent {
+    event: String,
+    port: u16,
+}
+
+pub struct PythonSidecarLauncher {
+    sidecar_dir: PathBuf,
+    python_bin: PathBuf,
+}
+
+impl PythonSidecarLauncher {
+    pub fn new(sidecar_dir: PathBuf, python_bin: PathBuf) -> Self {
+        Self {
+            sidecar_dir,
+            python_bin,
+        }
+    }
+
+    pub fn discover() -> Result<Self, String> {
+        if let (Ok(dir), Ok(bin)) = (
+            std::env::var("ULTRON_SIDECAR_DIR"),
+            std::env::var("ULTRON_PYTHON_BIN"),
+        ) {
+            return Ok(Self::new(PathBuf::from(dir), PathBuf::from(bin)));
+        }
+
+        let candidates = [
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .map(|p| p.join("sidecar"))
+                .unwrap_or_default(),
+            std::env::current_dir()
+                .map(|p| p.join("sidecar"))
+                .unwrap_or_default(),
+        ];
+
+        for dir in candidates {
+            let venv_python = dir.join(".venv/bin/python");
+            if venv_python.exists() {
+                return Ok(Self::new(dir, venv_python));
+            }
+            if dir.join("app/main.py").exists() {
+                return Ok(Self::new(dir, PathBuf::from("python3")));
+            }
+        }
+
+        Err("could not locate Python sidecar directory".to_string())
+    }
+}
+
+pub struct PythonSidecarProcess {
+    child: Child,
+    port: u16,
+    terminated: bool,
+}
+
+impl SidecarProcess for PythonSidecarProcess {
+    fn port(&self) -> u16 {
+        self.port
+    }
+
+    fn is_running(&mut self) -> bool {
+        if self.terminated {
+            return false;
+        }
+        match self.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) | Err(_) => {
+                self.terminated = true;
+                false
+            }
+        }
+    }
+
+    fn terminate(&mut self) -> Result<(), String> {
+        if self.terminated {
+            return Ok(());
+        }
+        self.terminated = true;
+
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return Ok(());
+        }
+
+        #[cfg(unix)]
+        {
+            let pid = self.child.id().to_string();
+            let _ = Command::new("kill").args(["-TERM", &pid]).status();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        Ok(())
+    }
+}
+
+fn kill_and_wait(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+impl Drop for PythonSidecarProcess {
+    fn drop(&mut self) {
+        let _ = self.terminate();
+    }
+}
+
+impl SidecarLauncher for PythonSidecarLauncher {
+    fn spawn(&self, token: &str) -> Result<Box<dyn SidecarProcess>, String> {
+        let mut child = Command::new(&self.python_bin)
+            .args(["-m", "app.main", "--port", "0"])
+            .current_dir(&self.sidecar_dir)
+            .env("ULTRON_IPC_TOKEN", token)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("failed to spawn python sidecar: {e}"))?;
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "sidecar stdout unavailable".to_string())?;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let res = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("failed to read sidecar readiness line: {e}"))
+                .and_then(|n| {
+                    if n == 0 {
+                        Err("sidecar exited before reporting ready port".to_string())
+                    } else {
+                        serde_json::from_str::<ReadyEvent>(line.trim())
+                            .map_err(|e| format!("invalid sidecar ready payload '{line}': {e}"))
+                    }
+                });
+            let _ = tx.send(res);
+        });
+
+        let ready = rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|e| {
+                kill_and_wait(&mut child);
+                format!("timed out waiting for sidecar readiness: {e}")
+            })?
+            .inspect_err(|_| {
+                kill_and_wait(&mut child);
+            })?;
+
+        if ready.event != "ready" || ready.port == 0 {
+            kill_and_wait(&mut child);
+            return Err("sidecar reported invalid ready state".to_string());
+        }
+
+        Ok(Box::new(PythonSidecarProcess {
+            child,
+            port: ready.port,
+            terminated: false,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Mutex,
+    };
+
+    struct FakeClock {
+        now: Mutex<Duration>,
+    }
+
+    impl FakeClock {
+        fn new() -> Self {
+            Self {
+                now: Mutex::new(Duration::from_secs(0)),
+            }
+        }
+
+        fn advance(&self, delta: Duration) {
+            let mut guard = self.now.lock().unwrap();
+            *guard += delta;
+        }
+    }
+
+    impl Clock for FakeClock {
+        fn now(&self) -> Duration {
+            *self.now.lock().unwrap()
+        }
+    }
+
+    struct FakeProcess {
+        port: u16,
+        running: Arc<AtomicBool>,
+    }
+
+    impl SidecarProcess for FakeProcess {
+        fn port(&self) -> u16 {
+            self.port
+        }
+
+        fn is_running(&mut self) -> bool {
+            self.running.load(Ordering::SeqCst)
+        }
+
+        fn terminate(&mut self) -> Result<(), String> {
+            self.running.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct FakeLauncher {
+        spawns: AtomicUsize,
+        tokens: Mutex<Vec<String>>,
+        active_flags: Mutex<Vec<Arc<AtomicBool>>>,
+    }
+
+    impl FakeLauncher {
+        fn new() -> Self {
+            Self {
+                spawns: AtomicUsize::new(0),
+                tokens: Mutex::new(Vec::new()),
+                active_flags: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn spawn_count(&self) -> usize {
+            self.spawns.load(Ordering::SeqCst)
+        }
+
+        fn any_process_alive(&self) -> bool {
+            self.active_flags
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|f| f.load(Ordering::SeqCst))
+        }
+
+        fn recorded_tokens(&self) -> Vec<String> {
+            self.tokens.lock().unwrap().clone()
+        }
+    }
+
+    impl SidecarLauncher for FakeLauncher {
+        fn spawn(&self, token: &str) -> Result<Box<dyn SidecarProcess>, String> {
+            let count = self.spawns.fetch_add(1, Ordering::SeqCst) + 1;
+            self.tokens.lock().unwrap().push(token.to_string());
+            let flag = Arc::new(AtomicBool::new(true));
+            self.active_flags.lock().unwrap().push(flag.clone());
+            Ok(Box::new(FakeProcess {
+                port: 40000 + count as u16,
+                running: flag,
+            }))
+        }
+    }
+
+    #[test]
+    fn lazy_spawn_idle_ttl_and_clean_shutdown() {
+        let launcher = Arc::new(FakeLauncher::new());
+        let clock = Arc::new(FakeClock::new());
+        let mut manager = SidecarManager::new(launcher.clone(), clock.clone());
+
+        assert_eq!(launcher.spawn_count(), 0);
+        assert!(!manager.is_running());
+
+        let first = manager.ensure_started().expect("sidecar should spawn");
+        assert_eq!(launcher.spawn_count(), 1);
+        assert!(first.port > 0);
+        assert!(first.token.len() >= 32);
+        assert!(manager.is_running());
+
+        // Reuses warm sidecar before idle TTL expires
+        clock.advance(Duration::from_secs(599));
+        assert!(!manager.evict_if_idle().expect("evict check"));
+        let reused = manager.ensure_started().expect("sidecar should reuse");
+        assert_eq!(reused.port, first.port);
+        assert_eq!(reused.token, first.token);
+        assert_eq!(launcher.spawn_count(), 1);
+
+        // Unloads cleanly after 10-minute idle TTL
+        clock.advance(Duration::from_secs(600));
+        assert!(manager.evict_if_idle().expect("idle TTL should evict"));
+        assert!(!manager.is_running());
+        assert!(!launcher.any_process_alive());
+
+        // Subsequent command re-spawns with a fresh token
+        let second = manager.ensure_started().expect("sidecar should respawn");
+        assert_eq!(launcher.spawn_count(), 2);
+        assert_ne!(second.token, first.token);
+        assert_eq!(launcher.recorded_tokens().len(), 2);
+
+        // App exit terminates with zero orphan processes
+        manager.shutdown().expect("shutdown succeeds");
+        assert!(!manager.is_running());
+        assert!(!launcher.any_process_alive());
+    }
+}

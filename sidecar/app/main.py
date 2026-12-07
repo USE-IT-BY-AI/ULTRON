@@ -1,6 +1,5 @@
 import argparse
 import asyncio
-import base64
 from contextlib import suppress
 from dataclasses import dataclass, replace
 import hmac
@@ -186,7 +185,7 @@ class _WsSession:
                 tts_engine=audio.engine,
                 tts_fallback_used=audio.fallback_used,
             )
-            await self.send_json(self._build_audio_reply(cmd_id, outcome.reply, audio))
+            await self.send_json(audio.to_ipc_payload(cmd_id, outcome.reply))
         else:
             outcome = replace(outcome, transcript=transcript)
 
@@ -234,24 +233,6 @@ class _WsSession:
             outcome,
             force_local_piper=(outcome.handled_by == "error"),
         )
-
-    @staticmethod
-    def _build_audio_reply(
-        cmd_id: str, text: str, audio: SynthesizedAudio
-    ) -> dict[str, object]:
-        return {
-            "type": "audio.reply",
-            "id": cmd_id,
-            "audio_base64": base64.b64encode(audio.wav_bytes).decode("ascii"),
-            "mime_type": "audio/wav",
-            "sample_rate": audio.sample_rate,
-            "channels": audio.channels,
-            "language": audio.language,
-            "engine": audio.engine,
-            "fallback_used": audio.fallback_used,
-            "voice_id": audio.voice_id,
-            "text": text,
-        }
 
 
 @app.get("/health")

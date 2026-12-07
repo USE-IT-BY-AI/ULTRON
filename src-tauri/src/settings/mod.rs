@@ -202,6 +202,10 @@ pub struct ByokSettingsSnapshot {
     pub configured_providers: Vec<ApiKeyProvider>,
 }
 
+fn redacted_secret(secret: &Option<String>) -> Option<&'static str> {
+    secret.as_ref().map(|_| "[REDACTED]")
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeSlotConfig {
     pub provider: ProviderId,
@@ -218,7 +222,7 @@ impl fmt::Debug for RuntimeSlotConfig {
             .field("provider", &self.provider)
             .field("model", &self.model)
             .field("base_url", &self.base_url)
-            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_key", &redacted_secret(&self.api_key))
             .finish()
     }
 }
@@ -228,8 +232,6 @@ pub struct RuntimeSttConfig {
     pub provider: SttProviderId,
     pub model: String,
     #[serde(default)]
-    pub base_url: Option<String>,
-    #[serde(default)]
     pub api_key: Option<String>,
 }
 
@@ -238,8 +240,7 @@ impl fmt::Debug for RuntimeSttConfig {
         f.debug_struct("RuntimeSttConfig")
             .field("provider", &self.provider)
             .field("model", &self.model)
-            .field("base_url", &self.base_url)
-            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_key", &redacted_secret(&self.api_key))
             .finish()
     }
 }
@@ -251,8 +252,6 @@ pub struct RuntimeTtsConfig {
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
-    pub base_url: Option<String>,
-    #[serde(default)]
     pub api_key: Option<String>,
 }
 
@@ -262,8 +261,7 @@ impl fmt::Debug for RuntimeTtsConfig {
             .field("provider", &self.provider)
             .field("voice", &self.voice)
             .field("model", &self.model)
-            .field("base_url", &self.base_url)
-            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_key", &redacted_secret(&self.api_key))
             .finish()
     }
 }
@@ -597,14 +595,12 @@ impl ByokSettingsManager {
                 stt: RuntimeSttConfig {
                     provider: guard.stt.provider,
                     model: guard.stt.model.clone(),
-                    base_url: None,
                     api_key: stt_key,
                 },
                 tts: RuntimeTtsConfig {
                     provider: guard.tts.provider,
                     voice: guard.tts.voice.clone(),
                     model: guard.tts.model.clone(),
-                    base_url: None,
                     api_key: tts_key,
                 },
             },
@@ -911,14 +907,12 @@ mod tests {
             stt: RuntimeSttConfig {
                 provider: SttProviderId::Groq,
                 model: "whisper-large-v3-turbo".to_string(),
-                base_url: None,
                 api_key: Some("gsk-super-secret-stt-789".to_string()),
             },
             tts: RuntimeTtsConfig {
                 provider: TtsProviderId::Elevenlabs,
                 voice: "voice-1".to_string(),
                 model: Some("eleven_multilingual_v2".to_string()),
-                base_url: None,
                 api_key: Some("el-super-secret-tts-000".to_string()),
             },
         };

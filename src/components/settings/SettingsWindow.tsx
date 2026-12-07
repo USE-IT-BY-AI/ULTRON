@@ -341,18 +341,12 @@ export function SettingsWindow() {
                   ))}
                 </select>
               </label>
-              <label className="flex flex-col gap-1 text-xs text-zinc-300">
+              <div className="flex flex-col gap-1 text-xs text-zinc-400">
                 <span>STT Model</span>
-                <input
-                  type="text"
-                  value={sttDraft.model}
-                  onChange={(event) =>
-                    setSttDraft({ ...sttDraft, model: event.target.value })
-                  }
-                  placeholder="whisper-large-v3-turbo"
-                  className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-400"
-                />
-              </label>
+                <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 px-3 py-2 text-xs text-zinc-300">
+                  {sttDraft.model}
+                </div>
+              </div>
             </div>
 
             <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4 space-y-3">

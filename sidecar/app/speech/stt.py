@@ -55,7 +55,7 @@ class BatchWhisperSttClient:
                 "stt_provider_error",
                 f"Expected 16 kHz mono audio, got {sample_rate} Hz / {channels} ch.",
             )
-        if config.provider not in SUPPORTED_STT_PROVIDERS:
+        if config.provider is None or config.provider not in SUPPORTED_STT_PROVIDERS:
             raise SpeechError(
                 "stt_not_configured",
                 f"Unsupported STT provider: {config.provider}",

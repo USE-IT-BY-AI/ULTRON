@@ -1,4 +1,4 @@
-use crate::settings::{RuntimeSlotConfig, RuntimeSttConfig, RuntimeTtsConfig};
+use crate::settings::{RuntimeSlotConfig, RuntimeSttConfig, RuntimeTtsConfig, TtsProviderId};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -102,6 +102,12 @@ pub struct CommandResult {
     pub tts_fallback_used: Option<bool>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioEncoding {
+    #[serde(rename = "pcm_s16le")]
+    PcmS16le,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioReplyPayload {
     pub id: String,
@@ -110,7 +116,7 @@ pub struct AudioReplyPayload {
     pub sample_rate: u32,
     pub channels: u8,
     pub language: String,
-    pub engine: String,
+    pub engine: TtsProviderId,
     #[serde(default)]
     pub fallback_used: bool,
     #[serde(default)]
@@ -135,7 +141,7 @@ pub enum IpcOutbound {
     AudioCommandStream {
         id: String,
         audio_base64: String,
-        encoding: String,
+        encoding: AudioEncoding,
         sample_rate: u32,
         channels: u8,
         voiceprint_score: f32,

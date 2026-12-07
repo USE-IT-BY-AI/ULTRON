@@ -1594,7 +1594,7 @@ def test_ws_unexpected_piper_error_does_not_hang_ipc_session(
     assert messages[-1]["state"] == "standby"
 
 
-def test_ws_equal_arabic_english_tie_prefers_arabic_and_localizes_tool_fallback(
+def test_ws_arabic_with_multiword_english_app_prefers_arabic(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import base64
@@ -1604,16 +1604,21 @@ def test_ws_equal_arabic_english_tie_prefers_arabic_and_localizes_tool_fallback(
     stt_stub = _StubSpeechHttpServer()
     llm_stub = _StubLlmServer()
 
-    # Equal word counts (1 Arabic, 1 Latin) with Whisper guessing "english" -> Arabic still wins
+    # 1) Equal Arabic/Latin words ("افتح Safari") with Whisper guessing "english"
     stt_stub.queue_json(200, {"text": "افتح Safari", "language": "english"})
     llm_stub.queue_response(
         200, _chat_tool_call_response("open_application", {"app_name": "Safari"})
     )
 
-    # French Command with tool call & empty LLM content -> localized French fallback reply
-    stt_stub.queue_json(200, {"text": "Ouvre Safari", "language": "french"})
+    # 2) Multi-word English app name in an Arabic Command ("افتح Visual Studio Code")
+    stt_stub.queue_json(
+        200, {"text": "افتح Visual Studio Code", "language": "english"}
+    )
     llm_stub.queue_response(
-        200, _chat_tool_call_response("open_application", {"app_name": "Safari"})
+        200,
+        _chat_tool_call_response(
+            "open_application", {"app_name": "Visual Studio Code"}
+        ),
     )
 
     client = TestClient(app)
@@ -1645,25 +1650,25 @@ def test_ws_equal_arabic_english_tie_prefers_arabic_and_localizes_tool_fallback(
             ws.send_json(
                 {"type": "audio.command_stream", "id": "aud-tie-ar", "audio_base64": payload_b64}
             )
-            ar_msgs = _drain_audio_command(ws)
+            tie_msgs = _drain_audio_command(ws)
 
             ws.send_json(
-                {"type": "audio.command_stream", "id": "aud-fr", "audio_base64": payload_b64}
+                {"type": "audio.command_stream", "id": "aud-vscode-ar", "audio_base64": payload_b64}
             )
-            fr_msgs = _drain_audio_command(ws)
+            vscode_msgs = _drain_audio_command(ws)
     finally:
         stt_stub.close()
         llm_stub.close()
 
-    ar_result = next(m for m in ar_msgs if m["type"] == "command.result")
-    assert ar_result["language"] == "ar"
-    assert ar_result["reply"] == "جاري تنفيذ الأمر."
+    tie_result = next(m for m in tie_msgs if m["type"] == "command.result")
+    assert tie_result["language"] == "ar"
+    assert tie_result["reply"] == "جاري تنفيذ الأمر."
     assert piper_calls[0]["voice_name"] == "ar_JO-kareem-medium"
 
-    fr_result = next(m for m in fr_msgs if m["type"] == "command.result")
-    assert fr_result["language"] == "fr"
-    assert fr_result["reply"] == "Exécution de la commande en cours."
-    assert piper_calls[1]["voice_name"] == "en_US-lessac-medium"
+    vscode_result = next(m for m in vscode_msgs if m["type"] == "command.result")
+    assert vscode_result["language"] == "ar"
+    assert vscode_result["reply"] == "جاري تنفيذ الأمر."
+    assert piper_calls[1]["voice_name"] == "ar_JO-kareem-medium"
 
 
 def test_piper_local_tts_resolves_voices_dir_and_raises_clear_error_when_missing(
@@ -1683,7 +1688,13 @@ def test_piper_local_tts_resolves_voices_dir_and_raises_clear_error_when_missing
     with pytest.raises(SpeechError) as exc_info:
         asyncio.run(tts.synthesize("Hello ULTRON", language="en"))
     assert exc_info.value.code == "tts_error"
-    assert "en_US-lessac-medium.onnx" in exc_info.value.detail
+    assert "en_US-lessac-medium" in exc_info.value.detail
+
+    # Having .onnx without .onnx.json must also raise SpeechError instead of FileNotFoundError
+    (custom_dir / "en_US-lessac-medium.onnx").write_bytes(b"not-a-model")
+    with pytest.raises(SpeechError) as missing_cfg_exc:
+        asyncio.run(tts.synthesize("Hello ULTRON", language="en"))
+    assert missing_cfg_exc.value.code == "tts_error"
 
 
 

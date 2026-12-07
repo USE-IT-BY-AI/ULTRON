@@ -2,8 +2,8 @@ use crate::audio::{
     AudioError, AudioOutputAdapter, NoopAudioOutputAdapter, PostVadAudioBuffer,
 };
 use crate::ipc::{
-    AudioReplyPayload, CommandResult, IpcError, IpcInbound, IpcOutbound, IpcReceiver, IpcSender,
-    IpcTransport, UiStateUpdate, UltronState,
+    AudioEncoding, AudioReplyPayload, CommandResult, IpcError, IpcInbound, IpcOutbound,
+    IpcReceiver, IpcSender, IpcTransport, UiStateUpdate, UltronState,
 };
 use crate::settings::{ByokSettingsManager, SettingsError};
 use crate::sidecar::{SidecarError, SidecarManager};
@@ -169,7 +169,7 @@ impl UltronHost {
         self.execute_with_session(|cmd_id| IpcOutbound::AudioCommandStream {
             id: cmd_id.to_string(),
             audio_base64,
-            encoding: "pcm_s16le".to_string(),
+            encoding: AudioEncoding::PcmS16le,
             sample_rate,
             channels,
             voiceprint_score,
@@ -353,10 +353,12 @@ impl UltronHost {
 
         if let Some(reply) = audio_reply {
             if !result.aborted && !self.is_aborted() {
-                let wav_bytes = base64::engine::general_purpose::STANDARD
-                    .decode(reply.audio_base64.trim())
-                    .map_err(|e| HostError::Protocol(format!("invalid audio.reply base64: {e}")))?;
-                self.audio_output.play_wav(&wav_bytes)?;
+                if let Ok(wav_bytes) =
+                    base64::engine::general_purpose::STANDARD.decode(reply.audio_base64.trim())
+                {
+                    // Playback failures must not discard an already-succeeded CommandResult.
+                    let _ = self.audio_output.play_wav(&wav_bytes);
+                }
             }
         } else if !result.aborted && self.standby_linger > Duration::ZERO && !self.is_aborted() {
             self.wait_interruptible_linger(self.standby_linger);
@@ -810,7 +812,7 @@ mod tests {
                             sample_rate: 22_050,
                             channels: 1,
                             language: "en".to_string(),
-                            engine: "piper".to_string(),
+                            engine: crate::settings::TtsProviderId::Piper,
                             fallback_used: false,
                             voice_id: "en_US-lessac-medium".to_string(),
                             text: "I have been made by a brilliant Egyptian engineer called Abdelhamid Alm-eldeen.".to_string(),
@@ -1573,7 +1575,7 @@ mod tests {
             sample_rate: 22_050,
             channels: 1,
             language: "ar".to_string(),
-            engine: "piper".to_string(),
+            engine: TtsProviderId::Piper,
             fallback_used: false,
             voice_id: "ar_JO-kareem-medium".to_string(),
             text: "جاري تنفيذ الأمر.".to_string(),
@@ -1631,7 +1633,7 @@ mod tests {
                 voiceprint_score,
                 ..
             } if *audio_base64 == expected_b64
-                && encoding == "pcm_s16le"
+                && *encoding == AudioEncoding::PcmS16le
                 && *sample_rate == 16_000
                 && *channels == 1
                 && (*voiceprint_score - 0.92).abs() < 1e-5
@@ -1714,5 +1716,35 @@ mod tests {
 
         host.shutdown().expect("clean shutdown");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_playback_failure_preserves_succeeded_command_result_and_resets_hud() {
+        struct FailingAudioOutputAdapter;
+
+        impl AudioOutputAdapter for FailingAudioOutputAdapter {
+            fn play_wav(&self, _wav_bytes: &[u8]) -> Result<(), AudioError> {
+                Err(AudioError::Playback("afplay failed".to_string()))
+            }
+
+            fn stop(&self) -> Result<(), AudioError> {
+                Ok(())
+            }
+        }
+
+        let launcher = Arc::new(FakeLauncher::new());
+        let clock = Arc::new(FakeClock::new());
+        let sidecar = SidecarManager::new(launcher, clock);
+        let hud = Arc::new(FakeHudHost::new());
+        let host = UltronHost::new(sidecar, Arc::new(FakeTransport::auto()), hud.clone())
+            .with_audio_output(Arc::new(FailingAudioOutputAdapter));
+
+        let buffer = PostVadAudioBuffer::from_i16_mono_16khz(&[100, -100], 0.9).unwrap();
+        let res = host
+            .issue_audio_command(buffer)
+            .expect("playback failure must not drop succeeded CommandResult");
+        assert!(res.reply.contains("Abdelhamid Alm-eldeen"));
+        assert!(!hud.is_hud_active());
+        assert_eq!(host.current_state().state, UltronState::Standby);
     }
 }

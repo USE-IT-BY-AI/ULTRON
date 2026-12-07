@@ -380,6 +380,10 @@ export function hasConfiguredKey(
   return snapshot.configured_providers.includes(provider);
 }
 
+function sanitizeTrimmedString(raw: unknown, fallback: string): string {
+  return typeof raw === "string" && raw.trim() ? raw.trim() : fallback;
+}
+
 function sanitizeSlot(raw: unknown, fallback: LlmSlotConfig): LlmSlotConfig {
   if (typeof raw !== "object" || raw === null) {
     return fallback;
@@ -388,10 +392,7 @@ function sanitizeSlot(raw: unknown, fallback: LlmSlotConfig): LlmSlotConfig {
   const provider = isProviderId(candidate.provider)
     ? candidate.provider
     : fallback.provider;
-  const model =
-    typeof candidate.model === "string" && candidate.model.trim()
-      ? candidate.model.trim()
-      : fallback.model;
+  const model = sanitizeTrimmedString(candidate.model, fallback.model);
   const baseUrl =
     typeof candidate.base_url === "string" && candidate.base_url.trim()
       ? candidate.base_url.trim()
@@ -412,11 +413,10 @@ function sanitizeStt(raw: unknown, fallback: SttConfig): SttConfig {
   const provider = isSttProviderId(candidate.provider)
     ? candidate.provider
     : fallback.provider;
-  const model =
-    typeof candidate.model === "string" && candidate.model.trim()
-      ? candidate.model.trim()
-      : fallback.model;
-  return { provider, model };
+  return {
+    provider,
+    model: sanitizeTrimmedString(candidate.model, fallback.model),
+  };
 }
 
 function sanitizeTts(raw: unknown, fallback: TtsConfig): TtsConfig {
@@ -427,10 +427,7 @@ function sanitizeTts(raw: unknown, fallback: TtsConfig): TtsConfig {
   const provider = isTtsProviderId(candidate.provider)
     ? candidate.provider
     : fallback.provider;
-  const voice =
-    typeof candidate.voice === "string" && candidate.voice.trim()
-      ? candidate.voice.trim()
-      : fallback.voice;
+  const voice = sanitizeTrimmedString(candidate.voice, fallback.voice);
   const model =
     provider === "piper"
       ? null

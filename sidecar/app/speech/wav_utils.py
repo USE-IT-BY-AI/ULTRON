@@ -20,7 +20,7 @@ def has_wav_header(data: bytes) -> bool:
 
 
 def read_wav_metadata(
-    wav_bytes: bytes, *, error_message: str = "Invalid RIFF WAV payload."
+    wav_bytes: bytes, *, error_message: str = "Cloud TTS did not return a valid RIFF WAV payload."
 ) -> tuple[int, int]:
     if not has_wav_header(wav_bytes):
         raise SpeechError("tts_error", error_message)

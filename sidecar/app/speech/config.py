@@ -1,3 +1,4 @@
+import base64
 from dataclasses import dataclass, field
 from typing import Literal, cast
 
@@ -29,7 +30,7 @@ def _clean_optional_str(raw: object) -> str | None:
 
 @dataclass(frozen=True)
 class RuntimeSttConfig:
-    provider: SttProviderName | str = "groq"
+    provider: SttProviderName | None = "groq"
     model: str = DEFAULT_STT_MODEL
     base_url: str | None = None
     api_key: str | None = None
@@ -46,10 +47,10 @@ class RuntimeSttConfig:
         if not isinstance(raw, dict):
             return cls()
         raw_provider = str(raw.get("provider", "groq") or "groq").strip().lower()
-        provider: SttProviderName | str = (
+        provider: SttProviderName | None = (
             cast(SttProviderName, raw_provider)
             if raw_provider in SUPPORTED_STT_PROVIDERS
-            else raw_provider
+            else None
         )
         model = str(raw.get("model", DEFAULT_STT_MODEL) or DEFAULT_STT_MODEL).strip()
         return cls(
@@ -62,7 +63,7 @@ class RuntimeSttConfig:
 
 @dataclass(frozen=True)
 class RuntimeTtsConfig:
-    provider: TtsProviderName | str = "piper"
+    provider: TtsProviderName | None = "piper"
     voice: str = "auto"
     model: str | None = None
     base_url: str | None = None
@@ -80,10 +81,10 @@ class RuntimeTtsConfig:
         if not isinstance(raw, dict):
             return cls()
         raw_provider = str(raw.get("provider", "piper") or "piper").strip().lower()
-        provider: TtsProviderName | str = (
+        provider: TtsProviderName | None = (
             cast(TtsProviderName, raw_provider)
             if raw_provider in SUPPORTED_TTS_PROVIDERS
-            else raw_provider
+            else None
         )
         voice = str(raw.get("voice", "auto") or "auto").strip()
         return cls(
@@ -117,6 +118,21 @@ class SynthesizedAudio:
     engine: TtsProviderName
     voice_id: str
     fallback_used: bool = False
+
+    def to_ipc_payload(self, cmd_id: str, text: str) -> dict[str, object]:
+        return {
+            "type": "audio.reply",
+            "id": cmd_id,
+            "audio_base64": base64.b64encode(self.wav_bytes).decode("ascii"),
+            "mime_type": "audio/wav",
+            "sample_rate": self.sample_rate,
+            "channels": self.channels,
+            "language": self.language,
+            "engine": self.engine,
+            "fallback_used": self.fallback_used,
+            "voice_id": self.voice_id,
+            "text": text,
+        }
 
 
 class SpeechError(Exception):

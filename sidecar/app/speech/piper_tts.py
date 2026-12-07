@@ -62,20 +62,23 @@ class PiperLocalTts:
             voices_root = resolve_voices_dir(self._voices_dir)
             model_path = voices_root / f"{voice_name}.onnx"
             config_path = voices_root / f"{voice_name}.onnx.json"
-            if not model_path.exists():
+            if not model_path.exists() or not config_path.exists():
                 raise SpeechError(
                     "tts_error",
-                    f"Piper voice model '{voice_name}.onnx' not found in {voices_root}. "
+                    f"Piper voice files '{voice_name}.onnx(.json)' not found in {voices_root}. "
                     "Run sidecar/scripts/download_piper_voices.py to download starter voices.",
                 )
 
             # Lazy import preserves zero ONNX/Piper startup on Standby and text-only commands.
             from piper_tts.voice import PiperVoice
 
-            voice = PiperVoice.load(
-                model_path,
-                config_path=config_path if config_path.exists() else None,
-            )
+            try:
+                voice = PiperVoice.load(model_path, config_path=config_path)
+            except Exception as exc:
+                raise SpeechError(
+                    "tts_error",
+                    f"Failed to load Piper voice '{voice_name}': {exc}",
+                ) from exc
             voice.use_tashkeel = True
             self._voice_cache[voice_name] = voice
             return voice

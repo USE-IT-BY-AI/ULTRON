@@ -98,9 +98,7 @@ class CloudTtsClient:
             },
             api_key=config.api_key,
         )
-        sample_rate, channels = read_wav_metadata(
-            wav_bytes, error_message="Cloud TTS did not return a valid RIFF WAV payload."
-        )
+        sample_rate, channels = read_wav_metadata(wav_bytes)
         return SynthesizedAudio(
             wav_bytes=wav_bytes,
             sample_rate=sample_rate,
@@ -137,9 +135,7 @@ class CloudTtsClient:
 
         if has_wav_header(raw_audio):
             wav_bytes = raw_audio
-            sample_rate, channels = read_wav_metadata(
-                wav_bytes, error_message="Cloud TTS did not return a valid RIFF WAV payload."
-            )
+            sample_rate, channels = read_wav_metadata(wav_bytes)
         else:
             sample_rate = _ELEVENLABS_PCM_SAMPLE_RATE
             channels = 1

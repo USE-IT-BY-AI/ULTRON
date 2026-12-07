@@ -9,11 +9,14 @@ pub mod settings;
 pub mod sidecar;
 mod tray;
 
+use crate::audio::MacOsAudioOutputAdapter;
 use crate::host::UltronHost;
 use crate::hud::TauriHudHost;
 use crate::ipc::{TungsteniteIpcTransport, UiStateUpdate};
 use crate::keychain::{KeychainStore, MacOsKeychainAdapter};
-use crate::settings::{ByokSettingsManager, ByokSettingsSnapshot, LlmSlotConfig, ProviderId};
+use crate::settings::{
+    ApiKeyProvider, ByokSettingsManager, ByokSettingsSnapshot, LlmSlotConfig, SttConfig, TtsConfig,
+};
 use crate::sidecar::{PythonSidecarLauncher, SidecarManager, SystemClock};
 use crate::tray::setup_tray;
 use std::sync::Arc;
@@ -61,9 +64,18 @@ fn update_byok_slots(
 }
 
 #[tauri::command]
+fn update_speech_settings(
+    state: tauri::State<'_, SharedHostState>,
+    stt: SttConfig,
+    tts: TtsConfig,
+) -> Result<ByokSettingsSnapshot, String> {
+    finalize_settings_update(&state, state.settings.update_speech(stt, tts))
+}
+
+#[tauri::command]
 fn set_provider_api_key(
     state: tauri::State<'_, SharedHostState>,
-    provider: ProviderId,
+    provider: ApiKeyProvider,
     api_key: String,
 ) -> Result<ByokSettingsSnapshot, String> {
     finalize_settings_update(&state, state.settings.set_provider_api_key(provider, &api_key))
@@ -72,7 +84,7 @@ fn set_provider_api_key(
 #[tauri::command]
 fn remove_provider_api_key(
     state: tauri::State<'_, SharedHostState>,
-    provider: ProviderId,
+    provider: ApiKeyProvider,
 ) -> Result<ByokSettingsSnapshot, String> {
     finalize_settings_update(&state, state.settings.remove_provider_api_key(provider))
 }
@@ -87,6 +99,7 @@ pub fn run() {
             get_hud_state,
             get_byok_settings,
             update_byok_slots,
+            update_speech_settings,
             set_provider_api_key,
             remove_provider_api_key
         ])
@@ -111,7 +124,8 @@ pub fn run() {
                     hud,
                     Duration::from_secs(3),
                 )
-                .with_settings(settings.clone()),
+                .with_settings(settings.clone())
+                .with_audio_output(Arc::new(MacOsAudioOutputAdapter::new())),
             );
 
             app.manage(SharedHostState {

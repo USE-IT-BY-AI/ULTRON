@@ -1,8 +1,10 @@
-import { sanitizeSnapshot, validateSlots } from "./model.ts";
+import { sanitizeSnapshot, validateSlots, validateSpeech } from "./model.ts";
 import type {
+  ApiKeyProviderId,
   ByokSettingsSnapshot,
   LlmSlotConfig,
-  ProviderId,
+  SttConfig,
+  TtsConfig,
 } from "./model.ts";
 
 export type SettingsInvokeFn = <T = unknown>(
@@ -16,11 +18,14 @@ export interface SettingsClient {
     fastRouter: LlmSlotConfig,
     visionComputerUse: LlmSlotConfig
   ): Promise<ByokSettingsSnapshot>;
+  updateSpeech(stt: SttConfig, tts: TtsConfig): Promise<ByokSettingsSnapshot>;
   setProviderApiKey(
-    provider: ProviderId,
+    provider: ApiKeyProviderId,
     apiKey: string
   ): Promise<ByokSettingsSnapshot>;
-  removeProviderApiKey(provider: ProviderId): Promise<ByokSettingsSnapshot>;
+  removeProviderApiKey(
+    provider: ApiKeyProviderId
+  ): Promise<ByokSettingsSnapshot>;
 }
 
 export function buildSettingsClient(
@@ -41,6 +46,19 @@ export function buildSettingsClient(
       const raw = await invokeFn("update_byok_slots", {
         fastRouter: check.fastRouter,
         visionComputerUse: check.visionComputerUse,
+      });
+      return sanitizeSnapshot(raw);
+    },
+
+    async updateSpeech(stt, tts) {
+      const check = validateSpeech(stt, tts);
+      if (!check.valid || !check.stt || !check.tts) {
+        throw new Error(check.error ?? "Invalid speech configuration.");
+      }
+
+      const raw = await invokeFn("update_speech_settings", {
+        stt: check.stt,
+        tts: check.tts,
       });
       return sanitizeSnapshot(raw);
     },

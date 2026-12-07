@@ -3,6 +3,7 @@ import re
 import unicodedata
 
 from app.brain.llm_client import BrainClient, BrainError, RuntimeLlmConfig
+from app.speech.language import detect_dominant_language
 from app.tools.registry import ToolRegistry
 
 CREATOR_NAME = "Abdelhamid Alm-eldeen"
@@ -15,7 +16,6 @@ ABORT_REPLY_AR = "تم الإيقاف."
 
 _ARABIC_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
 _PUNCTUATION_RE = re.compile(r"[^\w\s\u0600-\u06FF]", re.UNICODE)
-_ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
 
 _EN_CREATOR_PHRASES = (
     "who created you",
@@ -144,10 +144,6 @@ def _normalize_text(text: str) -> str:
     return " ".join(text.split())
 
 
-def detect_language(text: str) -> str:
-    return "ar" if _ARABIC_CHAR_RE.search(text) else "en"
-
-
 def _matches_stop_tokens(
     tokens: list[str], stop_tokens: set[str], filler_tokens: set[str]
 ) -> bool:
@@ -163,7 +159,7 @@ def match_fast_path(text: str) -> FastPathMatch | None:
     if not normalized:
         return None
 
-    lang = detect_language(text)
+    lang = detect_dominant_language(text)
     tokens = normalized.split()
 
     if normalized in _AR_STOP_PHRASES or _matches_stop_tokens(
@@ -224,6 +220,9 @@ class CommandOutcome:
     tool_tier: int | None = None
     slot_used: str | None = None
     error_code: str | None = None
+    transcript: str | None = None
+    tts_engine: str | None = None
+    tts_fallback_used: bool | None = None
 
     def to_ipc_payload(self, cmd_id: str) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -245,6 +244,12 @@ class CommandOutcome:
             payload["slot_used"] = self.slot_used
         if self.error_code is not None:
             payload["error_code"] = self.error_code
+        if self.transcript is not None:
+            payload["transcript"] = self.transcript
+        if self.tts_engine is not None:
+            payload["tts_engine"] = self.tts_engine
+        if self.tts_fallback_used is not None:
+            payload["tts_fallback_used"] = self.tts_fallback_used
         return payload
 
 
@@ -263,6 +268,7 @@ class HybridRouter:
         self,
         text: str,
         config: RuntimeLlmConfig | None = None,
+        detected_language: str | None = None,
     ) -> CommandOutcome:
         fast_match = match_fast_path(text)
         if fast_match is not None:
@@ -274,7 +280,7 @@ class HybridRouter:
                 aborted=fast_match.aborted,
             )
 
-        lang = detect_language(text)
+        lang = detect_dominant_language(text, detected_language)
         try:
             decision = await self._brain.route_command(text, config, self._tools)
         except BrainError as err:
@@ -288,11 +294,14 @@ class HybridRouter:
             )
 
         if decision.kind == "tool_call":
+            reply = decision.reply
+            if lang == "ar" and reply.startswith("Routing to "):
+                reply = "جاري تنفيذ الأمر."
             return CommandOutcome(
                 handled_by="router",
                 action="tool_call",
                 language=lang,
-                reply=decision.reply,
+                reply=reply,
                 aborted=False,
                 tool_name=decision.tool_name,
                 tool_arguments=decision.tool_arguments,

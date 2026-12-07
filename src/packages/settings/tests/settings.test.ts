@@ -1,10 +1,16 @@
 import {
   createDefaultSettingsSnapshot,
+  getApiKeyProviders,
   getSupportedProviders,
+  getSupportedSttProviders,
+  getSupportedTtsProviders,
   isProviderKeyConfigured,
   validateDualSlots,
   validateSlotConfig,
+  validateSpeechConfig,
   type LlmSlotConfig,
+  type SttConfig,
+  type TtsConfig,
 } from "../index.ts";
 import { createSettingsClient } from "../bridge.ts";
 
@@ -32,7 +38,29 @@ export async function runSettingsTests(): Promise<void> {
     "provider IDs match canonical backend contract"
   );
 
-  // 2. Default snapshot starts with dual slots and zero configured keys
+  // 2. Speech defaults start on Groq Whisper + offline Piper TTS; ElevenLabs key slot exposed
+  const apiKeyProviders = getApiKeyProviders();
+  assertEqual(
+    apiKeyProviders.some((p) => p.id === "elevenlabs"),
+    true,
+    "includes ElevenLabs in Keychain provider list"
+  );
+  assertEqual(
+    getSupportedSttProviders()
+      .map((p) => p.id)
+      .join(","),
+    "groq,openai",
+    "STT providers support Groq and OpenAI Whisper"
+  );
+  assertEqual(
+    getSupportedTtsProviders()
+      .map((p) => p.id)
+      .join(","),
+    "piper,openai_tts,elevenlabs",
+    "TTS providers include Piper default and optional Cloud TTS"
+  );
+
+  // 3. Default snapshot starts with dual slots, offline Piper TTS, and zero configured keys
   const defaults = createDefaultSettingsSnapshot();
   assertEqual(
     defaults.fast_router.provider,
@@ -44,6 +72,13 @@ export async function runSettingsTests(): Promise<void> {
     "openrouter",
     "default vision provider"
   );
+  assertEqual(defaults.stt.provider, "groq", "default STT provider");
+  assertEqual(
+    defaults.stt.model,
+    "whisper-large-v3-turbo",
+    "default STT Whisper model"
+  );
+  assertEqual(defaults.tts.provider, "piper", "default TTS is offline Piper");
   assertEqual(
     isProviderKeyConfigured(defaults, "openai"),
     false,
@@ -84,10 +119,30 @@ export async function runSettingsTests(): Promise<void> {
   );
   assertEqual(emptyModel.valid, false, "empty fast_router model fails");
 
+  // Validate speech config rejects blank Cloud TTS voice ID and blank STT model
+  assertEqual(
+    validateSpeechConfig(
+      { provider: "groq", model: "   " },
+      { provider: "piper", voice: "auto", model: null }
+    ).valid,
+    false,
+    "blank STT model fails validation"
+  );
+  assertEqual(
+    validateSpeechConfig(
+      { provider: "openai", model: "whisper-large-v3-turbo" },
+      { provider: "elevenlabs", voice: "   ", model: "eleven_multilingual_v2" }
+    ).valid,
+    false,
+    "blank Cloud TTS voice ID fails validation"
+  );
+
   // 4. Bridge client invokes Rust commands, never persists secrets, and updates state
   const calls: Array<{ command: string; args?: Record<string, unknown> }> = [];
   let currentFast: LlmSlotConfig = defaults.fast_router;
   let currentVision: LlmSlotConfig = defaults.vision_computer_use;
+  let currentStt: SttConfig = defaults.stt;
+  let currentTts: TtsConfig = defaults.tts;
   const configured = new Set<string>();
 
   const client = createSettingsClient(
@@ -100,10 +155,15 @@ export async function runSettingsTests(): Promise<void> {
       } else if (command === "update_byok_slots") {
         currentFast = args?.fastRouter as LlmSlotConfig;
         currentVision = args?.visionComputerUse as LlmSlotConfig;
+      } else if (command === "update_speech_settings") {
+        currentStt = args?.stt as SttConfig;
+        currentTts = args?.tts as TtsConfig;
       }
       return {
         fast_router: currentFast,
         vision_computer_use: currentVision,
+        stt: currentStt,
+        tts: currentTts,
         configured_providers: Array.from(configured),
         leaked_secret_ignored: "sk-must-not-survive-sanitize",
       } as T;
@@ -157,5 +217,33 @@ export async function runSettingsTests(): Promise<void> {
     isProviderKeyConfigured(afterRemove, "groq"),
     false,
     "groq key removed cleanly"
+  );
+
+  // 5. Speech settings update & ElevenLabs Keychain CRUD
+  const afterElKey = await client.setProviderApiKey(
+    "elevenlabs",
+    "  sk_el_123  "
+  );
+  assertTrue(
+    isProviderKeyConfigured(afterElKey, "elevenlabs"),
+    "elevenlabs key marked configured"
+  );
+  const afterSpeech = await client.updateSpeech(
+    { provider: "openai", model: "whisper-large-v3-turbo" },
+    {
+      provider: "elevenlabs",
+      voice: "voice_abc",
+      model: "eleven_multilingual_v2",
+    }
+  );
+  assertEqual(afterSpeech.stt.provider, "openai", "updates STT provider");
+  assertEqual(afterSpeech.tts.provider, "elevenlabs", "updates TTS provider");
+  assertEqual(afterSpeech.tts.voice, "voice_abc", "updates Cloud TTS voice");
+
+  const afterRemoveEl = await client.removeProviderApiKey("elevenlabs");
+  assertEqual(
+    isProviderKeyConfigured(afterRemoveEl, "elevenlabs"),
+    false,
+    "elevenlabs key removed cleanly"
   );
 }

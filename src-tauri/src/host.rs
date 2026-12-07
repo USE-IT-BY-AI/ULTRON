@@ -1,9 +1,13 @@
+use crate::audio::{
+    AudioError, AudioOutputAdapter, NoopAudioOutputAdapter, PostVadAudioBuffer,
+};
 use crate::ipc::{
-    CommandResult, IpcError, IpcInbound, IpcOutbound, IpcReceiver, IpcSender, IpcTransport,
-    UiStateUpdate, UltronState,
+    AudioReplyPayload, CommandResult, IpcError, IpcInbound, IpcOutbound, IpcReceiver, IpcSender,
+    IpcTransport, UiStateUpdate, UltronState,
 };
 use crate::settings::{ByokSettingsManager, SettingsError};
 use crate::sidecar::{SidecarError, SidecarManager};
+use base64::Engine as _;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -14,6 +18,7 @@ pub enum HostError {
     Sidecar(SidecarError),
     Ipc(IpcError),
     Settings(SettingsError),
+    Audio(AudioError),
     Hud(String),
     Protocol(String),
     LockPoisoned,
@@ -25,6 +30,7 @@ impl fmt::Display for HostError {
             Self::Sidecar(err) => write!(f, "{err}"),
             Self::Ipc(err) => write!(f, "{err}"),
             Self::Settings(err) => write!(f, "{err}"),
+            Self::Audio(err) => write!(f, "{err}"),
             Self::Hud(msg) => write!(f, "HUD error: {msg}"),
             Self::Protocol(msg) => write!(f, "IPC protocol error: {msg}"),
             Self::LockPoisoned => write!(f, "host lock poisoned"),
@@ -52,6 +58,12 @@ impl From<SettingsError> for HostError {
     }
 }
 
+impl From<AudioError> for HostError {
+    fn from(err: AudioError) -> Self {
+        Self::Audio(err)
+    }
+}
+
 impl From<HostError> for String {
     fn from(err: HostError) -> Self {
         err.to_string()
@@ -70,6 +82,7 @@ pub struct UltronHost {
     command_gate: Mutex<()>,
     transport: Arc<dyn IpcTransport>,
     hud: Arc<dyn HudWindowHost>,
+    audio_output: Arc<dyn AudioOutputAdapter>,
     settings: Option<Arc<ByokSettingsManager>>,
     synced_config_revision: Mutex<Option<u64>>,
     session_sender: Mutex<Option<Arc<dyn IpcSender>>>,
@@ -102,6 +115,7 @@ impl UltronHost {
             command_gate: Mutex::new(()),
             transport,
             hud,
+            audio_output: Arc::new(NoopAudioOutputAdapter),
             settings: None,
             synced_config_revision: Mutex::new(None),
             session_sender: Mutex::new(None),
@@ -120,6 +134,11 @@ impl UltronHost {
         self
     }
 
+    pub fn with_audio_output(mut self, audio_output: Arc<dyn AudioOutputAdapter>) -> Self {
+        self.audio_output = audio_output;
+        self
+    }
+
     pub fn current_state(&self) -> UiStateUpdate {
         self.latest_state
             .lock()
@@ -135,6 +154,32 @@ impl UltronHost {
     }
 
     pub fn issue_command(&self, text: &str) -> Result<CommandResult, HostError> {
+        let text = text.to_string();
+        self.execute_with_session(|cmd_id| IpcOutbound::CommandExecute {
+            id: cmd_id.to_string(),
+            text,
+        })
+    }
+
+    pub fn issue_audio_command(&self, audio: PostVadAudioBuffer) -> Result<CommandResult, HostError> {
+        let audio_base64 = base64::engine::general_purpose::STANDARD.encode(&audio.pcm_s16le);
+        let sample_rate = audio.sample_rate;
+        let channels = audio.channels;
+        let voiceprint_score = audio.voiceprint_score;
+        self.execute_with_session(|cmd_id| IpcOutbound::AudioCommandStream {
+            id: cmd_id.to_string(),
+            audio_base64,
+            encoding: "pcm_s16le".to_string(),
+            sample_rate,
+            channels,
+            voiceprint_score,
+        })
+    }
+
+    fn execute_with_session(
+        &self,
+        make_outbound: impl FnOnce(&str) -> IpcOutbound,
+    ) -> Result<CommandResult, HostError> {
         let result = {
             let _cmd_guard = self
                 .command_gate
@@ -205,10 +250,14 @@ impl UltronHost {
                     tool_tier: None,
                     slot_used: None,
                     error_code: None,
+                    transcript: None,
+                    tts_engine: None,
+                    tts_fallback_used: None,
                 });
             }
 
-            let outcome = self.run_command_session(&*sender, &mut *receiver, &cmd_id, text);
+            let outbound = make_outbound(&cmd_id);
+            let outcome = self.run_command_session(&*sender, &mut *receiver, &cmd_id, outbound);
             match outcome {
                 Ok((result, mut eof)) => {
                     if !eof && self.pending_abort_acks.load(Ordering::SeqCst) > 0 {
@@ -248,14 +297,12 @@ impl UltronHost {
         sender: &dyn IpcSender,
         receiver: &mut dyn IpcReceiver,
         cmd_id: &str,
-        text: &str,
+        outbound: IpcOutbound,
     ) -> Result<(CommandResult, bool), HostError> {
-        sender.send(&IpcOutbound::CommandExecute {
-            id: cmd_id.to_string(),
-            text: text.to_string(),
-        })?;
+        sender.send(&outbound)?;
 
         let mut command_result: Option<CommandResult> = None;
+        let mut audio_reply: Option<AudioReplyPayload> = None;
         let mut saw_resting_state = false;
         let mut eof = false;
 
@@ -279,6 +326,11 @@ impl UltronHost {
                         }
                     }
                 }
+                IpcInbound::AudioReply(payload) => {
+                    if payload.id == cmd_id {
+                        audio_reply = Some(payload);
+                    }
+                }
                 IpcInbound::CommandResult(result) => {
                     if result.id == cmd_id {
                         command_result = Some(result);
@@ -299,7 +351,14 @@ impl UltronHost {
             HostError::Protocol(format!("sidecar closed before completing {cmd_id}"))
         })?;
 
-        if !result.aborted && self.standby_linger > Duration::ZERO && !self.is_aborted() {
+        if let Some(reply) = audio_reply {
+            if !result.aborted && !self.is_aborted() {
+                let wav_bytes = base64::engine::general_purpose::STANDARD
+                    .decode(reply.audio_base64.trim())
+                    .map_err(|e| HostError::Protocol(format!("invalid audio.reply base64: {e}")))?;
+                self.audio_output.play_wav(&wav_bytes)?;
+            }
+        } else if !result.aborted && self.standby_linger > Duration::ZERO && !self.is_aborted() {
             self.wait_interruptible_linger(self.standby_linger);
         }
 
@@ -327,6 +386,7 @@ impl UltronHost {
     }
 
     fn send_abort_signal(&self) -> Result<(), HostError> {
+        let _ = self.audio_output.stop();
         {
             let mut flag = self
                 .abort_signal
@@ -395,6 +455,7 @@ impl UltronHost {
     }
 
     pub fn shutdown(&self) -> Result<(), HostError> {
+        let _ = self.audio_output.stop();
         if let Ok(mut flag) = self.abort_signal.0.lock() {
             *flag = true;
             self.abort_signal.1.notify_all();
@@ -477,8 +538,10 @@ impl UltronHost {
         }
 
         sender.send(&IpcOutbound::ConfigSync {
-            fast_router: runtime_cfg.fast_router,
-            vision_computer_use: runtime_cfg.vision_computer_use,
+            fast_router: Box::new(runtime_cfg.fast_router),
+            vision_computer_use: Box::new(runtime_cfg.vision_computer_use),
+            stt: Box::new(runtime_cfg.stt),
+            tts: Box::new(runtime_cfg.tts),
         })?;
 
         loop {
@@ -655,6 +718,9 @@ mod tests {
             tool_tier: None,
             slot_used: None,
             error_code: None,
+            transcript: None,
+            tts_engine: None,
+            tts_fallback_used: None,
         }))));
     }
 
@@ -712,6 +778,60 @@ mod tests {
                             tool_tier: None,
                             slot_used: None,
                             error_code: None,
+                            transcript: None,
+                            tts_engine: None,
+                            tts_fallback_used: None,
+                        },
+                    ))));
+                    let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
+                        UiStateUpdate::new(UltronState::Standby, "", ""),
+                    ))));
+                }
+                IpcOutbound::AudioCommandStream { id, .. } => {
+                    let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
+                        UiStateUpdate::new(UltronState::Listening, "", "Transcribing..."),
+                    ))));
+                    let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
+                        UiStateUpdate::new(UltronState::Thinking, "Who created you?", ""),
+                    ))));
+                    let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
+                        UiStateUpdate::new(
+                            UltronState::Acting,
+                            "Who created you?",
+                            "I have been made by a brilliant Egyptian engineer called Abdelhamid Alm-eldeen.",
+                        ),
+                    ))));
+                    let wav = crate::audio::test_support::sample_wav_bytes();
+                    let _ = self.inbound_tx.send(Ok(Some(IpcInbound::AudioReply(
+                        AudioReplyPayload {
+                            id: id.clone(),
+                            audio_base64: base64::engine::general_purpose::STANDARD.encode(wav),
+                            mime_type: "audio/wav".to_string(),
+                            sample_rate: 22_050,
+                            channels: 1,
+                            language: "en".to_string(),
+                            engine: "piper".to_string(),
+                            fallback_used: false,
+                            voice_id: "en_US-lessac-medium".to_string(),
+                            text: "I have been made by a brilliant Egyptian engineer called Abdelhamid Alm-eldeen.".to_string(),
+                        },
+                    ))));
+                    let _ = self.inbound_tx.send(Ok(Some(IpcInbound::CommandResult(
+                        CommandResult {
+                            id: id.clone(),
+                            handled_by: "fast_path".to_string(),
+                            action: "creator_attribution".to_string(),
+                            language: "en".to_string(),
+                            reply: "I have been made by a brilliant Egyptian engineer called Abdelhamid Alm-eldeen.".to_string(),
+                            aborted: false,
+                            tool_name: None,
+                            tool_arguments: None,
+                            tool_tier: None,
+                            slot_used: None,
+                            error_code: None,
+                            transcript: Some("Who created you?".to_string()),
+                            tts_engine: Some("piper".to_string()),
+                            tts_fallback_used: Some(false),
                         },
                     ))));
                     let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
@@ -1205,6 +1325,9 @@ mod tests {
             tool_tier: Some(1),
             slot_used: Some("fast_router".to_string()),
             error_code: None,
+            transcript: None,
+            tts_engine: None,
+            tts_fallback_used: None,
         }))));
         let _ = inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(UiStateUpdate::new(
             UltronState::Standby,
@@ -1231,6 +1354,7 @@ mod tests {
                 IpcOutbound::ConfigSync {
                     fast_router,
                     vision_computer_use,
+                    ..
                 } => Some((fast_router, vision_computer_use)),
                 _ => None,
             })
@@ -1368,6 +1492,227 @@ mod tests {
             "command must NOT execute after abort during config.sync"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_audio_command_streams_pcm_syncs_speech_and_plays_wav() {
+        use crate::audio::test_support::{sample_wav_bytes, RecordingAudioOutputAdapter};
+        use crate::keychain::test_support::InMemoryKeychainAdapter;
+        use crate::keychain::KeychainStore;
+        use crate::settings::{ApiKeyProvider, SttConfig, SttProviderId, TtsConfig, TtsProviderId};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ultron-host-audio-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let adapter = Arc::new(InMemoryKeychainAdapter::new());
+        let settings = Arc::new(
+            ByokSettingsManager::load_or_default(
+                dir.join("byok_settings.json"),
+                KeychainStore::new(adapter),
+            )
+            .expect("load settings"),
+        );
+        settings
+            .set_provider_api_key(ApiKeyProvider::Groq, "gsk-host-audio-key")
+            .expect("set groq key");
+        settings
+            .update_speech(
+                SttConfig {
+                    provider: SttProviderId::Groq,
+                    model: "whisper-large-v3-turbo".to_string(),
+                },
+                TtsConfig {
+                    provider: TtsProviderId::Piper,
+                    voice: "auto".to_string(),
+                    model: None,
+                },
+            )
+            .expect("update speech settings");
+
+        let launcher = Arc::new(FakeLauncher::new());
+        let clock = Arc::new(FakeClock::new());
+        let sidecar = SidecarManager::new(launcher.clone(), clock);
+        let (transport, inbound_tx, outbound) = FakeTransport::with_manual_channel();
+        let hud = Arc::new(FakeHudHost::new());
+        let audio_out = Arc::new(RecordingAudioOutputAdapter::new());
+        let host = UltronHost::new(sidecar, Arc::new(transport), hud.clone())
+            .with_settings(settings)
+            .with_audio_output(audio_out.clone());
+
+        let expected_wav = sample_wav_bytes();
+        let wav_b64 = base64::engine::general_purpose::STANDARD.encode(&expected_wav);
+        let _ = inbound_tx.send(Ok(Some(IpcInbound::ConfigSynced)));
+        let _ = inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(UiStateUpdate::new(
+            UltronState::Listening,
+            "",
+            "Transcribing...",
+        )))));
+        let _ = inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(UiStateUpdate::new(
+            UltronState::Thinking,
+            "افتح Safari",
+            "",
+        )))));
+        let _ = inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(UiStateUpdate::new(
+            UltronState::Acting,
+            "افتح Safari",
+            "جاري تنفيذ الأمر.",
+        )))));
+        let _ = inbound_tx.send(Ok(Some(IpcInbound::AudioReply(AudioReplyPayload {
+            id: "cmd-1".to_string(),
+            audio_base64: wav_b64,
+            mime_type: "audio/wav".to_string(),
+            sample_rate: 22_050,
+            channels: 1,
+            language: "ar".to_string(),
+            engine: "piper".to_string(),
+            fallback_used: false,
+            voice_id: "ar_JO-kareem-medium".to_string(),
+            text: "جاري تنفيذ الأمر.".to_string(),
+        }))));
+        let _ = inbound_tx.send(Ok(Some(IpcInbound::CommandResult(CommandResult {
+            id: "cmd-1".to_string(),
+            handled_by: "router".to_string(),
+            action: "tool_call".to_string(),
+            language: "ar".to_string(),
+            reply: "جاري تنفيذ الأمر.".to_string(),
+            aborted: false,
+            tool_name: Some("open_application".to_string()),
+            tool_arguments: None,
+            tool_tier: Some(1),
+            slot_used: Some("fast_router".to_string()),
+            error_code: None,
+            transcript: Some("افتح Safari".to_string()),
+            tts_engine: Some("piper".to_string()),
+            tts_fallback_used: Some(false),
+        }))));
+        let _ = inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(UiStateUpdate::new(
+            UltronState::Standby,
+            "",
+            "",
+        )))));
+
+        let pcm_samples = vec![120i16, -120, 340, -340];
+        let buffer = PostVadAudioBuffer::from_i16_mono_16khz(&pcm_samples, 0.92).unwrap();
+        let expected_b64 = base64::engine::general_purpose::STANDARD.encode(&buffer.pcm_s16le);
+
+        let result = host
+            .issue_audio_command(buffer)
+            .expect("audio command succeeds");
+        assert_eq!(result.transcript.as_deref(), Some("افتح Safari"));
+        assert_eq!(result.tts_engine.as_deref(), Some("piper"));
+        assert_eq!(launcher.spawn_count(), 1);
+        assert_eq!(audio_out.recorded_clips(), vec![expected_wav]);
+        assert!(!hud.is_hud_active());
+
+        let sent = outbound.lock().unwrap().clone();
+        assert!(matches!(
+            &sent[0],
+            IpcOutbound::ConfigSync { stt, tts, .. }
+            if stt.provider == SttProviderId::Groq
+                && stt.api_key.as_deref() == Some("gsk-host-audio-key")
+                && tts.provider == TtsProviderId::Piper
+        ));
+        assert!(matches!(
+            &sent[1],
+            IpcOutbound::AudioCommandStream {
+                audio_base64,
+                encoding,
+                sample_rate,
+                channels,
+                voiceprint_score,
+                ..
+            } if *audio_base64 == expected_b64
+                && encoding == "pcm_s16le"
+                && *sample_rate == 16_000
+                && *channels == 1
+                && (*voiceprint_score - 0.92).abs() < 1e-5
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn abort_during_audio_playback_stops_audio_output_and_dismisses_hud() {
+        use crate::audio::test_support::RecordingAudioOutputAdapter;
+
+        let launcher = Arc::new(FakeLauncher::new());
+        let clock = Arc::new(FakeClock::new());
+        let sidecar = SidecarManager::new(launcher, clock);
+        let hud = Arc::new(FakeHudHost::new());
+        let audio_out = Arc::new(RecordingAudioOutputAdapter::blocking_until_stopped());
+        let host = Arc::new(
+            UltronHost::new(sidecar, Arc::new(FakeTransport::auto()), hud.clone())
+                .with_audio_output(audio_out.clone()),
+        );
+
+        let worker = host.clone();
+        let buffer = PostVadAudioBuffer::from_i16_mono_16khz(&[100, -100], 0.95).unwrap();
+        let handle = std::thread::spawn(move || worker.issue_audio_command(buffer));
+
+        audio_out.wait_until_playing();
+        assert!(hud.is_hud_active());
+
+        host.abort().expect("abort succeeds during playback");
+        assert!(audio_out.stop_count() >= 1);
+        assert!(!hud.is_hud_active());
+
+        let res = handle.join().unwrap().expect("worker finishes cleanly");
+        assert!(!res.aborted);
+    }
+
+    #[test]
+    fn host_audio_command_end_to_end_with_real_python_sidecar() {
+        use crate::audio::test_support::RecordingAudioOutputAdapter;
+        use crate::keychain::test_support::InMemoryKeychainAdapter;
+        use crate::keychain::KeychainStore;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ultron-host-py-audio-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let adapter = Arc::new(InMemoryKeychainAdapter::new());
+        let settings = Arc::new(
+            ByokSettingsManager::load_or_default(
+                dir.join("byok_settings.json"),
+                KeychainStore::new(adapter),
+            )
+            .expect("load settings"),
+        );
+
+        let launcher = Arc::new(dev_sidecar_launcher());
+        let sidecar = SidecarManager::new(launcher, Arc::new(SystemClock::new()));
+        let hud = Arc::new(FakeHudHost::new());
+        let audio_out = Arc::new(RecordingAudioOutputAdapter::new());
+        let host = UltronHost::new(sidecar, Arc::new(TungsteniteIpcTransport), hud.clone())
+            .with_settings(settings)
+            .with_audio_output(audio_out);
+
+        let buf = PostVadAudioBuffer::from_i16_mono_16khz(&[10, 20, 30, 40], 0.88).unwrap();
+        let res = host
+            .issue_audio_command(buf)
+            .expect("real python sidecar handles audio.command_stream cleanly");
+        assert_eq!(res.handled_by, "error");
+        assert_eq!(res.action, "stt_error");
+        assert_eq!(res.error_code.as_deref(), Some("stt_not_configured"));
+        assert!(!hud.is_hud_active());
+
+        host.shutdown().expect("clean shutdown");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

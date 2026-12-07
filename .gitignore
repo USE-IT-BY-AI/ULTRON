@@ -28,6 +28,8 @@ assets/models/*.onnx
 assets/models/*.bin
 assets/models/*.gguf
 assets/models/*.safetensors
+sidecar/voices/*.onnx
+sidecar/voices/*.onnx.json
 
 # OS / Editor
 .DS_Store

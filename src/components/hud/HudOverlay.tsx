@@ -28,10 +28,14 @@ export function HudOverlay() {
           </span>
         </div>
         {transcript ? (
-          <p className="mt-1.5 truncate text-xs text-zinc-400">{transcript}</p>
+          <p dir="auto" className="mt-1.5 truncate text-xs text-zinc-400">
+            {transcript}
+          </p>
         ) : null}
         {detail ? (
-          <p className="mt-1 line-clamp-2 text-xs text-zinc-200">{detail}</p>
+          <p dir="auto" className="mt-1 line-clamp-2 text-xs text-zinc-200">
+            {detail}
+          </p>
         ) : null}
       </div>
     </div>

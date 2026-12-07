@@ -1,24 +1,44 @@
 import {
   buildDefaultSnapshot,
   hasConfiguredKey,
+  listApiKeyProviders,
   listProviders,
+  listSttProviders,
+  listTtsProviders,
   validateSlot,
   validateSlots,
+  validateSpeech,
 } from "./lib/model.ts";
 import type {
+  ApiKeyProviderId,
+  ApiKeyProviderMetadata,
   ByokSettingsSnapshot,
   LlmSlotConfig,
   ProviderId,
   ProviderMetadata,
   SlotValidationResult,
+  SttConfig,
+  SttProviderId,
+  SttProviderMetadata,
+  TtsConfig,
+  TtsProviderId,
+  TtsProviderMetadata,
 } from "./lib/model.ts";
 
 export type {
+  ApiKeyProviderId,
+  ApiKeyProviderMetadata,
   ByokSettingsSnapshot,
   LlmSlotConfig,
   ProviderId,
   ProviderMetadata,
   SlotValidationResult,
+  SttConfig,
+  SttProviderId,
+  SttProviderMetadata,
+  TtsConfig,
+  TtsProviderId,
+  TtsProviderMetadata,
 };
 
 /** Returns metadata for all supported BYOK LLM providers. */
@@ -26,7 +46,22 @@ export function getSupportedProviders(): readonly ProviderMetadata[] {
   return listProviders();
 }
 
-/** Returns the default dual-slot BYOK snapshot before hydration. */
+/** Returns all API-key providers managed in macOS Keychain (LLM + ElevenLabs TTS). */
+export function getApiKeyProviders(): readonly ApiKeyProviderMetadata[] {
+  return listApiKeyProviders();
+}
+
+/** Returns supported batch Cloud STT providers (Whisper-large-v3-turbo). */
+export function getSupportedSttProviders(): readonly SttProviderMetadata[] {
+  return listSttProviders();
+}
+
+/** Returns supported TTS providers (offline Piper default + optional Cloud TTS). */
+export function getSupportedTtsProviders(): readonly TtsProviderMetadata[] {
+  return listTtsProviders();
+}
+
+/** Returns the default dual-slot + speech BYOK snapshot before hydration. */
 export function createDefaultSettingsSnapshot(): ByokSettingsSnapshot {
   return buildDefaultSnapshot();
 }
@@ -44,10 +79,18 @@ export function validateDualSlots(
   return validateSlots(fastRouter, visionComputerUse);
 }
 
+/** Validates Cloud STT and offline/cloud TTS selections. */
+export function validateSpeechConfig(
+  stt: SttConfig,
+  tts: TtsConfig
+): { valid: boolean; error: string | null } {
+  return validateSpeech(stt, tts);
+}
+
 /** Returns true when a provider currently has an API key stored in the Keychain. */
 export function isProviderKeyConfigured(
   snapshot: ByokSettingsSnapshot,
-  provider: ProviderId
+  provider: ApiKeyProviderId
 ): boolean {
   return hasConfiguredKey(snapshot, provider);
 }

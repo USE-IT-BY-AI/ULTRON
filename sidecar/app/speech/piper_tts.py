@@ -1,0 +1,114 @@
+import asyncio
+from collections.abc import Callable
+import io
+import os
+from pathlib import Path
+import threading
+import wave
+
+from app.speech.config import SpeechError, SynthesizedAudio
+from app.speech.language import normalize_language_code
+
+STARTER_EN_VOICE = "en_US-lessac-medium"
+STARTER_AR_VOICE = "ar_JO-kareem-medium"
+
+PiperSynthesizerFn = Callable[[str, str, str], tuple[bytes, int, int]]
+
+
+def select_piper_voice(language: str) -> str:
+    normalized = normalize_language_code(language)
+    if normalized == "ar":
+        return STARTER_AR_VOICE
+    return STARTER_EN_VOICE
+
+
+def resolve_voices_dir(explicit: Path | None = None) -> Path:
+    if explicit is not None:
+        return explicit
+
+    env_dir = os.environ.get("ULTRON_PIPER_VOICES_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+
+    sidecar_root = Path(__file__).resolve().parents[2]
+    bundled_resources_voices = sidecar_root.parent / "Resources" / "voices"
+    if bundled_resources_voices.exists():
+        return bundled_resources_voices
+
+    return sidecar_root / "voices"
+
+
+class PiperLocalTts:
+    """Offline Piper TTS synthesizer with Arabic tashkeel and lazy voice loading."""
+
+    def __init__(
+        self,
+        *,
+        voices_dir: Path | None = None,
+        synthesizer: PiperSynthesizerFn | None = None,
+    ) -> None:
+        self._voices_dir = voices_dir
+        self._synthesizer = synthesizer
+        self._voice_cache: dict[str, object] = {}
+        self._lock = threading.Lock()
+
+    def _load_voice(self, voice_name: str) -> object:
+        with self._lock:
+            cached = self._voice_cache.get(voice_name)
+            if cached is not None:
+                return cached
+
+            voices_root = resolve_voices_dir(self._voices_dir)
+            model_path = voices_root / f"{voice_name}.onnx"
+            config_path = voices_root / f"{voice_name}.onnx.json"
+            if not model_path.exists():
+                raise SpeechError(
+                    "tts_error",
+                    f"Piper voice model '{voice_name}.onnx' not found in {voices_root}. "
+                    "Run sidecar/scripts/download_piper_voices.py to download starter voices.",
+                )
+
+            # Lazy import preserves zero ONNX/Piper startup on Standby and text-only commands.
+            from piper_tts.voice import PiperVoice
+
+            voice = PiperVoice.load(
+                model_path,
+                config_path=config_path if config_path.exists() else None,
+            )
+            voice.use_tashkeel = True
+            self._voice_cache[voice_name] = voice
+            return voice
+
+    def _synthesize_sync(self, text: str, voice_name: str, language: str) -> tuple[bytes, int, int]:
+        if self._synthesizer is not None:
+            return self._synthesizer(text, voice_name, language)
+
+        voice = self._load_voice(voice_name)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wav_file:
+            voice.synthesize_wav(text, wav_file)  # type: ignore[attr-defined]
+        wav_bytes = buf.getvalue()
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wav_reader:
+            return wav_bytes, wav_reader.getframerate(), wav_reader.getnchannels()
+
+    async def synthesize(
+        self,
+        text: str,
+        *,
+        language: str,
+        fallback_used: bool = False,
+    ) -> SynthesizedAudio:
+        normalized_lang = normalize_language_code(language) or "en"
+        voice_name = select_piper_voice(normalized_lang)
+        wav_bytes, sample_rate, channels = await asyncio.to_thread(
+            self._synthesize_sync, text, voice_name, normalized_lang
+        )
+        return SynthesizedAudio(
+            wav_bytes=wav_bytes,
+            sample_rate=sample_rate,
+            channels=channels,
+            language=normalized_lang,
+            engine="piper",
+            voice_id=voice_name,
+            fallback_used=fallback_used,
+        )

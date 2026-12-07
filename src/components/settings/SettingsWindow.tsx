@@ -3,12 +3,21 @@ import { invoke } from "@tauri-apps/api/core";
 
 import {
   createDefaultSettingsSnapshot,
+  getApiKeyProviders,
   getSupportedProviders,
+  getSupportedSttProviders,
+  getSupportedTtsProviders,
   isProviderKeyConfigured,
   validateDualSlots,
+  validateSpeechConfig,
+  type ApiKeyProviderId,
   type ByokSettingsSnapshot,
   type LlmSlotConfig,
   type ProviderId,
+  type SttConfig,
+  type SttProviderId,
+  type TtsConfig,
+  type TtsProviderId,
 } from "../../packages/settings/index.ts";
 import { createSettingsClient } from "../../packages/settings/bridge.ts";
 
@@ -96,7 +105,9 @@ export function SettingsWindow() {
     () => createSettingsClient((command, args) => invoke(command, args)),
     []
   );
-  const providers = getSupportedProviders();
+  const apiKeyProviders = getApiKeyProviders();
+  const sttProviders = getSupportedSttProviders();
+  const ttsProviders = getSupportedTtsProviders();
 
   const [snapshot, setSnapshot] = useState<ByokSettingsSnapshot>(
     createDefaultSettingsSnapshot
@@ -105,8 +116,10 @@ export function SettingsWindow() {
   const [visionSlot, setVisionSlot] = useState<LlmSlotConfig>(
     snapshot.vision_computer_use
   );
+  const [sttDraft, setSttDraft] = useState<SttConfig>(snapshot.stt);
+  const [ttsDraft, setTtsDraft] = useState<TtsConfig>(snapshot.tts);
   const [keyDrafts, setKeyDrafts] = useState<
-    Partial<Record<ProviderId, string>>
+    Partial<Record<ApiKeyProviderId, string>>
   >({});
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -123,6 +136,8 @@ export function SettingsWindow() {
         setSnapshot(loaded);
         setFastSlot(loaded.fast_router);
         setVisionSlot(loaded.vision_computer_use);
+        setSttDraft(loaded.stt);
+        setTtsDraft(loaded.tts);
       } catch (err) {
         if (active) {
           setErrorMessage(
@@ -139,7 +154,11 @@ export function SettingsWindow() {
   const runMutation = async (
     action: () => Promise<ByokSettingsSnapshot>,
     feedback: string,
-    options: { syncSlotDrafts?: boolean; clearKeyProvider?: ProviderId } = {}
+    options: {
+      syncSlotDrafts?: boolean;
+      syncSpeechDrafts?: boolean;
+      clearKeyProvider?: ApiKeyProviderId;
+    } = {}
   ) => {
     setBusy(true);
     try {
@@ -148,6 +167,10 @@ export function SettingsWindow() {
       if (options.syncSlotDrafts) {
         setFastSlot(next.fast_router);
         setVisionSlot(next.vision_computer_use);
+      }
+      if (options.syncSpeechDrafts) {
+        setSttDraft(next.stt);
+        setTtsDraft(next.tts);
       }
       if (options.clearKeyProvider) {
         const provider = options.clearKeyProvider;
@@ -180,7 +203,22 @@ export function SettingsWindow() {
     );
   };
 
-  const handleSaveKey = async (provider: ProviderId) => {
+  const handleSaveSpeech = async () => {
+    const check = validateSpeechConfig(sttDraft, ttsDraft);
+    if (!check.valid) {
+      setStatusMessage(null);
+      setErrorMessage(check.error ?? "Invalid speech configuration.");
+      return;
+    }
+
+    await runMutation(
+      () => client.updateSpeech(sttDraft, ttsDraft),
+      "Saved Cloud STT and TTS preferences.",
+      { syncSpeechDrafts: true }
+    );
+  };
+
+  const handleSaveKey = async (provider: ApiKeyProviderId) => {
     const draft = keyDrafts[provider] ?? "";
     await runMutation(
       () => client.setProviderApiKey(provider, draft),
@@ -189,12 +227,14 @@ export function SettingsWindow() {
     );
   };
 
-  const handleRemoveKey = async (provider: ProviderId) => {
+  const handleRemoveKey = async (provider: ApiKeyProviderId) => {
     await runMutation(
       () => client.removeProviderApiKey(provider),
       `Removed ${provider} API key from macOS Keychain.`
     );
   };
+
+  const selectedTtsMeta = ttsProviders.find((p) => p.id === ttsDraft.provider);
 
   return (
     <main className="min-h-screen bg-zinc-950 p-6 text-zinc-100">
@@ -253,12 +293,147 @@ export function SettingsWindow() {
         </section>
 
         <section className="space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-zinc-200">
+              Speech — Cloud STT & Offline / Cloud TTS
+            </h2>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleSaveSpeech()}
+              className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-medium text-zinc-950 hover:bg-emerald-400 disabled:opacity-50"
+            >
+              Save Speech Settings
+            </button>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4 space-y-3">
+              <div>
+                <h3 className="text-sm font-semibold text-zinc-100">
+                  Batch Cloud STT (Whisper)
+                </h3>
+                <p className="text-xs text-zinc-400">
+                  Multilingual & Arabic/English code-switching transcription
+                  using your Groq or OpenAI key.
+                </p>
+              </div>
+              <label className="flex flex-col gap-1 text-xs text-zinc-300">
+                <span>STT Provider</span>
+                <select
+                  value={sttDraft.provider}
+                  onChange={(event) => {
+                    const nextProvider = event.target.value as SttProviderId;
+                    const meta = sttProviders.find(
+                      (p) => p.id === nextProvider
+                    );
+                    setSttDraft({
+                      provider: nextProvider,
+                      model: meta?.defaultModel ?? sttDraft.model,
+                    });
+                  }}
+                  className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-400"
+                >
+                  {sttProviders.map((provider) => (
+                    <option key={provider.id} value={provider.id}>
+                      {provider.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex flex-col gap-1 text-xs text-zinc-300">
+                <span>STT Model</span>
+                <input
+                  type="text"
+                  value={sttDraft.model}
+                  onChange={(event) =>
+                    setSttDraft({ ...sttDraft, model: event.target.value })
+                  }
+                  placeholder="whisper-large-v3-turbo"
+                  className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-400"
+                />
+              </label>
+            </div>
+
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4 space-y-3">
+              <div>
+                <h3 className="text-sm font-semibold text-zinc-100">
+                  Spoken Reply TTS
+                </h3>
+                <p className="text-xs text-zinc-400">
+                  {selectedTtsMeta?.description ??
+                    "Defaults to zero-cost offline Piper TTS."}
+                </p>
+              </div>
+              <label className="flex flex-col gap-1 text-xs text-zinc-300">
+                <span>TTS Engine</span>
+                <select
+                  value={ttsDraft.provider}
+                  onChange={(event) => {
+                    const nextProvider = event.target.value as TtsProviderId;
+                    const meta = ttsProviders.find(
+                      (p) => p.id === nextProvider
+                    );
+                    setTtsDraft({
+                      provider: nextProvider,
+                      voice: meta?.defaultVoice ?? "auto",
+                      model: meta?.defaultModel ?? null,
+                    });
+                  }}
+                  className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-400"
+                >
+                  {ttsProviders.map((provider) => (
+                    <option key={provider.id} value={provider.id}>
+                      {provider.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {ttsDraft.provider !== "piper" ? (
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <label className="flex flex-col gap-1 text-xs text-zinc-300">
+                    <span>Voice ID</span>
+                    <input
+                      type="text"
+                      value={ttsDraft.voice}
+                      onChange={(event) =>
+                        setTtsDraft({ ...ttsDraft, voice: event.target.value })
+                      }
+                      placeholder={selectedTtsMeta?.defaultVoice ?? "alloy"}
+                      className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-400"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-xs text-zinc-300">
+                    <span>Model ID</span>
+                    <input
+                      type="text"
+                      value={ttsDraft.model ?? ""}
+                      onChange={(event) =>
+                        setTtsDraft({
+                          ...ttsDraft,
+                          model:
+                            event.target.value.length > 0
+                              ? event.target.value
+                              : null,
+                        })
+                      }
+                      placeholder={selectedTtsMeta?.defaultModel ?? "tts-1"}
+                      className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-400"
+                    />
+                  </label>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        </section>
+
+        <section className="space-y-3">
           <h2 className="text-sm font-semibold text-zinc-200">
             Provider API Keys (macOS Keychain)
           </h2>
 
           <div className="space-y-2.5">
-            {providers.map((provider) => {
+            {apiKeyProviders.map((provider) => {
               const configured = isProviderKeyConfigured(snapshot, provider.id);
               const draft = keyDrafts[provider.id] ?? "";
               return (

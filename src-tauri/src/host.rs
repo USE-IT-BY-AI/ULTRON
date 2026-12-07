@@ -77,12 +77,29 @@ pub trait HudWindowHost: Send + Sync {
     fn is_hud_active(&self) -> bool;
 }
 
+pub trait AudioCaptureController: Send + Sync {
+    fn set_paused(&self, paused: bool) -> Result<(), AudioError>;
+    fn abort_capture(&self);
+}
+
+#[derive(Default)]
+pub struct NoopAudioCaptureController;
+
+impl AudioCaptureController for NoopAudioCaptureController {
+    fn set_paused(&self, _paused: bool) -> Result<(), AudioError> {
+        Ok(())
+    }
+
+    fn abort_capture(&self) {}
+}
+
 pub struct UltronHost {
     sidecar: Mutex<SidecarManager>,
     command_gate: Mutex<()>,
     transport: Arc<dyn IpcTransport>,
     hud: Arc<dyn HudWindowHost>,
     audio_output: Arc<dyn AudioOutputAdapter>,
+    audio_capture: Mutex<Arc<dyn AudioCaptureController>>,
     settings: Option<Arc<ByokSettingsManager>>,
     synced_config_revision: Mutex<Option<u64>>,
     session_sender: Mutex<Option<Arc<dyn IpcSender>>>,
@@ -116,6 +133,7 @@ impl UltronHost {
             transport,
             hud,
             audio_output: Arc::new(NoopAudioOutputAdapter),
+            audio_capture: Mutex::new(Arc::new(NoopAudioCaptureController)),
             settings: None,
             synced_config_revision: Mutex::new(None),
             session_sender: Mutex::new(None),
@@ -137,6 +155,57 @@ impl UltronHost {
     pub fn with_audio_output(mut self, audio_output: Arc<dyn AudioOutputAdapter>) -> Self {
         self.audio_output = audio_output;
         self
+    }
+
+    pub fn set_audio_capture_controller(
+        &self,
+        controller: Arc<dyn AudioCaptureController>,
+    ) -> Result<(), HostError> {
+        let mut guard = self
+            .audio_capture
+            .lock()
+            .map_err(|_| HostError::LockPoisoned)?;
+        *guard = controller;
+        Ok(())
+    }
+
+    fn audio_capture_controller(&self) -> Arc<dyn AudioCaptureController> {
+        self.audio_capture
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| Arc::new(NoopAudioCaptureController))
+    }
+
+    pub fn begin_voice_listening(&self, detail: &str) -> Result<(), HostError> {
+        {
+            let mut flag = self
+                .abort_signal
+                .0
+                .lock()
+                .map_err(|_| HostError::LockPoisoned)?;
+            *flag = false;
+        }
+        self.apply_hud_state_update(UiStateUpdate::new(UltronState::Listening, "", detail))
+    }
+
+    pub fn prewarm_sidecar(&self) -> Result<(), HostError> {
+        let _cmd_guard = self
+            .command_gate
+            .lock()
+            .map_err(|_| HostError::LockPoisoned)?;
+        if self.is_aborted() {
+            return Ok(());
+        }
+        self.ensure_connected()?;
+        self.sync_existing_session()
+    }
+
+    pub fn cancel_voice_listening(&self) -> Result<(), HostError> {
+        let _cmd_guard = self
+            .command_gate
+            .lock()
+            .map_err(|_| HostError::LockPoisoned)?;
+        self.reset_to_resting_state()
     }
 
     pub fn current_state(&self) -> UiStateUpdate {
@@ -371,8 +440,12 @@ impl UltronHost {
 
     pub fn toggle_pause(&self) -> Result<UltronState, HostError> {
         let entering_pause = !self.paused.fetch_xor(true, Ordering::SeqCst);
+        let capture = self.audio_capture_controller();
         if entering_pause {
+            capture.set_paused(true)?;
             self.send_abort_signal()?;
+        } else {
+            capture.set_paused(false)?;
         }
         self.reset_to_resting_state()?;
         Ok(if entering_pause {
@@ -383,6 +456,7 @@ impl UltronHost {
     }
 
     pub fn abort(&self) -> Result<(), HostError> {
+        self.audio_capture_controller().abort_capture();
         self.send_abort_signal()?;
         self.reset_to_resting_state()
     }
@@ -457,6 +531,7 @@ impl UltronHost {
     }
 
     pub fn shutdown(&self) -> Result<(), HostError> {
+        let _ = self.audio_capture_controller().set_paused(true);
         let _ = self.audio_output.stop();
         if let Ok(mut flag) = self.abort_signal.0.lock() {
             *flag = true;
@@ -477,6 +552,10 @@ impl UltronHost {
         let Ok(_cmd_guard) = self.command_gate.try_lock() else {
             return Ok(());
         };
+        self.sync_existing_session()
+    }
+
+    fn sync_existing_session(&self) -> Result<(), HostError> {
         let Some(sender) = self
             .session_sender
             .lock()

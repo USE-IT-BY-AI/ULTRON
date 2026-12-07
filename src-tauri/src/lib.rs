@@ -8,6 +8,7 @@ pub mod safety;
 pub mod settings;
 pub mod sidecar;
 mod tray;
+pub mod voice;
 
 use crate::audio::MacOsAudioOutputAdapter;
 use crate::host::UltronHost;
@@ -19,13 +20,15 @@ use crate::settings::{
 };
 use crate::sidecar::{PythonSidecarLauncher, SidecarManager, SystemClock};
 use crate::tray::setup_tray;
-use std::sync::Arc;
+use crate::voice::VoicePipeline;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{Manager, RunEvent};
 
 struct SharedHostState {
     host: Arc<UltronHost>,
     settings: Arc<ByokSettingsManager>,
+    voice: Mutex<Option<VoicePipeline>>,
 }
 
 #[tauri::command]
@@ -128,9 +131,20 @@ pub fn run() {
                 .with_audio_output(Arc::new(MacOsAudioOutputAdapter::new())),
             );
 
+            let resource_dir = app.path().resource_dir().ok();
+            let voice_pipeline =
+                match VoicePipeline::start_system(host.clone(), resource_dir.as_deref()) {
+                    Ok(pipeline) => Some(pipeline),
+                    Err(err) => {
+                        eprintln!("ULTRON voice pipeline unavailable at launch: {err}");
+                        None
+                    }
+                };
+
             app.manage(SharedHostState {
                 host: host.clone(),
                 settings,
+                voice: Mutex::new(voice_pipeline),
             });
             setup_tray(app, host.clone())?;
 
@@ -160,6 +174,9 @@ pub fn run() {
         }
         RunEvent::Exit => {
             if let Some(state) = app_handle.try_state::<SharedHostState>() {
+                if let Ok(mut voice) = state.voice.lock() {
+                    *voice = None;
+                }
                 let _ = state.host.shutdown();
             }
         }

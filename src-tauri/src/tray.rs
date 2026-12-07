@@ -2,9 +2,11 @@ use crate::host::UltronHost;
 use crate::ipc::UltronState;
 use std::sync::Arc;
 use tauri::image::Image;
-use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::menu::{MenuBuilder, MenuItem, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, WebviewWindowBuilder};
+
+struct TrayPauseItem(MenuItem<tauri::Wry>);
 
 pub fn update_tray_tooltip(app: &AppHandle, state: UltronState) {
     if let Some(tray) = app.tray_by_id("ultron-tray") {
@@ -16,6 +18,14 @@ pub fn update_tray_tooltip(app: &AppHandle, state: UltronState) {
             UltronState::Paused => "ULTRON — Paused",
         };
         let _ = tray.set_tooltip(Some(label));
+    }
+    if let Some(pause_item) = app.try_state::<TrayPauseItem>() {
+        let text = if state == UltronState::Paused {
+            "Resume Listening"
+        } else {
+            "Pause Listening"
+        };
+        let _ = pause_item.0.set_text(text);
     }
 }
 
@@ -70,8 +80,8 @@ pub fn setup_tray(app: &tauri::App, host: Arc<UltronHost>) -> tauri::Result<()> 
     let test_ar = MenuItemBuilder::with_id("test_ar", "Test Command (AR): من صنعك؟").build(app)?;
     let test_stop = MenuItemBuilder::with_id("test_stop", "Test Command: Stop").build(app)?;
     let settings_item = MenuItemBuilder::with_id("settings", "Settings…").build(app)?;
-    let pause_item =
-        MenuItemBuilder::with_id("pause", "Pause / Resume Listening").build(app)?;
+    let pause_item = MenuItemBuilder::with_id("pause", "Pause Listening").build(app)?;
+    app.manage(TrayPauseItem(pause_item.clone()));
     let quit_item = MenuItemBuilder::with_id("quit", "Quit ULTRON").build(app)?;
 
     let menu = MenuBuilder::new(app)

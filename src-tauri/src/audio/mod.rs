@@ -1,3 +1,9 @@
+pub mod capture;
+pub mod mel;
+pub mod onnx;
+pub mod preroll;
+pub mod standby;
+
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
@@ -16,6 +22,10 @@ pub enum AudioError {
     InvalidPcm(String),
     InvalidWav(String),
     Playback(String),
+    Capture(String),
+    Resample(String),
+    Onnx(String),
+    LicenseViolation(String),
     LockPoisoned,
 }
 
@@ -26,6 +36,10 @@ impl fmt::Display for AudioError {
             Self::InvalidPcm(msg) => write!(f, "invalid PCM audio buffer: {msg}"),
             Self::InvalidWav(msg) => write!(f, "invalid WAV audio payload: {msg}"),
             Self::Playback(msg) => write!(f, "audio playback failed: {msg}"),
+            Self::Capture(msg) => write!(f, "audio capture failed: {msg}"),
+            Self::Resample(msg) => write!(f, "audio resampling failed: {msg}"),
+            Self::Onnx(msg) => write!(f, "ONNX audio inference failed: {msg}"),
+            Self::LicenseViolation(msg) => write!(f, "disallowed model license: {msg}"),
             Self::LockPoisoned => write!(f, "audio lock poisoned"),
         }
     }

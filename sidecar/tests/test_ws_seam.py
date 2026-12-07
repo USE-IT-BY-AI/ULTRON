@@ -907,12 +907,17 @@ def _install_fake_piper(
     import app.main as app_main
     from app.speech.piper_tts import PiperLocalTts
     from app.speech.pipeline import SpeechPipeline
+    from app.speech.wav_utils import WavAudioClip
 
     calls: list[dict[str, str]] = []
 
-    def _fake_synth(text: str, voice_name: str, language: str) -> tuple[bytes, int, int]:
-        calls.append({"text": text, "voice_name": voice_name, "language": language})
-        return _make_stub_wav(sample_rate=22_050), 22_050, 1
+    def _fake_synth(text: str, voice_name: str) -> WavAudioClip:
+        calls.append({"text": text, "voice_name": voice_name})
+        return WavAudioClip(
+            wav_bytes=_make_stub_wav(sample_rate=22_050),
+            sample_rate=22_050,
+            channels=1,
+        )
 
     monkeypatch.setattr(
         app_main,
@@ -1030,7 +1035,6 @@ def test_ws_audio_stream_groq_whisper_code_switched_router_and_offline_piper_ar(
     # Verify offline Piper selected Arabic MSA voice ar_JO-kareem-medium
     assert len(piper_calls) == 1
     assert piper_calls[0]["voice_name"] == "ar_JO-kareem-medium"
-    assert piper_calls[0]["language"] == "ar"
 
     audio_reply = next(m for m in messages if m["type"] == "audio.reply")
     assert audio_reply["id"] == "aud-ar-1"
@@ -1416,6 +1420,8 @@ def test_ws_security_abort_cancels_inflight_audio_command(
     from app.speech.piper_tts import PiperLocalTts
     from app.speech.pipeline import SpeechPipeline
 
+    from app.speech.wav_utils import WavAudioClip
+
     monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
 
     class _HangingSttClient:
@@ -1429,7 +1435,9 @@ def test_ws_security_abort_cancels_inflight_audio_command(
         SpeechPipeline(
             stt_client=_HangingSttClient(),  # type: ignore[arg-type]
             piper_tts=PiperLocalTts(
-                synthesizer=lambda t, v, l: (_make_stub_wav(), 22_050, 1)
+                synthesizer=lambda t, v: WavAudioClip(
+                    wav_bytes=_make_stub_wav(), sample_rate=22_050, channels=1
+                )
             ),
         ),
     )
@@ -1521,7 +1529,6 @@ def test_ws_english_dominant_code_switched_prefers_en_despite_arabic_whisper_hin
         llm_stub.close()
 
     assert len(piper_calls) == 1
-    assert piper_calls[0]["language"] == "en"
     assert piper_calls[0]["voice_name"] == "en_US-lessac-medium"
     result = next(m for m in messages if m["type"] == "command.result")
     assert result["language"] == "en"
@@ -1534,10 +1541,11 @@ def test_ws_unexpected_piper_error_does_not_hang_ipc_session(
     import app.main as app_main
     from app.speech.piper_tts import PiperLocalTts
     from app.speech.pipeline import SpeechPipeline
+    from app.speech.wav_utils import WavAudioClip
 
     monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
 
-    def _exploding_synth(text: str, voice_name: str, language: str) -> tuple[bytes, int, int]:
+    def _exploding_synth(text: str, voice_name: str) -> WavAudioClip:
         raise OSError("onnxruntime shared library failed to load")
 
     monkeypatch.setattr(
@@ -1584,6 +1592,98 @@ def test_ws_unexpected_piper_error_does_not_hang_ipc_session(
     assert "Abdelhamid Alm-eldeen" in result["reply"]
     assert messages[-1]["type"] == "ui.state_update"
     assert messages[-1]["state"] == "standby"
+
+
+def test_ws_equal_arabic_english_tie_prefers_arabic_and_localizes_tool_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+    piper_calls = _install_fake_piper(monkeypatch)
+    stt_stub = _StubSpeechHttpServer()
+    llm_stub = _StubLlmServer()
+
+    # Equal word counts (1 Arabic, 1 Latin) with Whisper guessing "english" -> Arabic still wins
+    stt_stub.queue_json(200, {"text": "افتح Safari", "language": "english"})
+    llm_stub.queue_response(
+        200, _chat_tool_call_response("open_application", {"app_name": "Safari"})
+    )
+
+    # French Command with tool call & empty LLM content -> localized French fallback reply
+    stt_stub.queue_json(200, {"text": "Ouvre Safari", "language": "french"})
+    llm_stub.queue_response(
+        200, _chat_tool_call_response("open_application", {"app_name": "Safari"})
+    )
+
+    client = TestClient(app)
+    try:
+        with client.websocket_connect(
+            "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+        ) as ws:
+            ws.send_json(
+                {
+                    "type": "config.sync",
+                    "fast_router": {
+                        "provider": "custom",
+                        "model": "router-fast",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-router",
+                    },
+                    "stt": {
+                        "provider": "groq",
+                        "model": "whisper-large-v3-turbo",
+                        "base_url": stt_stub.base_url,
+                        "api_key": "gsk-stt",
+                    },
+                    "tts": {"provider": "piper", "voice": "auto"},
+                }
+            )
+            assert ws.receive_json() == {"type": "config.synced"}
+
+            payload_b64 = base64.b64encode(_build_pcm16_samples()).decode("ascii")
+            ws.send_json(
+                {"type": "audio.command_stream", "id": "aud-tie-ar", "audio_base64": payload_b64}
+            )
+            ar_msgs = _drain_audio_command(ws)
+
+            ws.send_json(
+                {"type": "audio.command_stream", "id": "aud-fr", "audio_base64": payload_b64}
+            )
+            fr_msgs = _drain_audio_command(ws)
+    finally:
+        stt_stub.close()
+        llm_stub.close()
+
+    ar_result = next(m for m in ar_msgs if m["type"] == "command.result")
+    assert ar_result["language"] == "ar"
+    assert ar_result["reply"] == "جاري تنفيذ الأمر."
+    assert piper_calls[0]["voice_name"] == "ar_JO-kareem-medium"
+
+    fr_result = next(m for m in fr_msgs if m["type"] == "command.result")
+    assert fr_result["language"] == "fr"
+    assert fr_result["reply"] == "Exécution de la commande en cours."
+    assert piper_calls[1]["voice_name"] == "en_US-lessac-medium"
+
+
+def test_piper_local_tts_resolves_voices_dir_and_raises_clear_error_when_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    from app.speech.config import SpeechError
+    from app.speech.piper_tts import PiperLocalTts, resolve_voices_dir
+
+    custom_dir = tmp_path / "voices"
+    custom_dir.mkdir()
+    monkeypatch.setenv("ULTRON_PIPER_VOICES_DIR", str(custom_dir))
+    assert resolve_voices_dir() == custom_dir
+
+    tts = PiperLocalTts(voices_dir=custom_dir)
+    with pytest.raises(SpeechError) as exc_info:
+        asyncio.run(tts.synthesize("Hello ULTRON", language="en"))
+    assert exc_info.value.code == "tts_error"
+    assert "en_US-lessac-medium.onnx" in exc_info.value.detail
 
 
 

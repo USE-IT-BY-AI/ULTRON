@@ -1,18 +1,17 @@
 import asyncio
+import base64
+import binascii
 
 from app.speech.cloud_tts import CloudTtsClient
 from app.speech.config import (
     RuntimeSttConfig,
     RuntimeTtsConfig,
+    SpeechError,
     SynthesizedAudio,
 )
 from app.speech.piper_tts import PiperLocalTts
-from app.speech.stt import (
-    EXPECTED_CHANNELS,
-    EXPECTED_SAMPLE_RATE,
-    BatchWhisperSttClient,
-    TranscriptResult,
-)
+from app.speech.stt import BatchWhisperSttClient, TranscriptResult
+from app.speech.wav_utils import EXPECTED_STT_CHANNELS, EXPECTED_STT_SAMPLE_RATE
 
 
 class SpeechPipeline:
@@ -28,16 +27,26 @@ class SpeechPipeline:
         self._cloud_tts = cloud_tts or CloudTtsClient()
         self._piper = piper_tts or PiperLocalTts()
 
-    async def transcribe_pcm(
+    async def transcribe_encoded_audio(
         self,
-        pcm_s16le: bytes,
+        audio_base64: str,
         config: RuntimeSttConfig,
         *,
-        sample_rate: int = EXPECTED_SAMPLE_RATE,
-        channels: int = EXPECTED_CHANNELS,
+        encoding: str = "pcm_s16le",
+        sample_rate: int = EXPECTED_STT_SAMPLE_RATE,
+        channels: int = EXPECTED_STT_CHANNELS,
     ) -> TranscriptResult:
+        if encoding != "pcm_s16le":
+            raise SpeechError("stt_provider_error", f"Unsupported audio encoding: {encoding}")
+        try:
+            pcm_bytes = base64.b64decode(audio_base64.encode("ascii"), validate=True)
+        except (UnicodeEncodeError, binascii.Error, ValueError) as exc:
+            raise SpeechError(
+                "stt_provider_error", f"Invalid base64 audio payload: {exc}"
+            ) from exc
+
         return await self._stt.transcribe(
-            pcm_s16le,
+            pcm_bytes,
             config,
             sample_rate=sample_rate,
             channels=channels,

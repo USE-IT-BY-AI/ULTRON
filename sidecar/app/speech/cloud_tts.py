@@ -2,18 +2,21 @@ from app.speech.config import (
     RuntimeTtsConfig,
     SpeechError,
     SynthesizedAudio,
-    has_wav_header,
-    post_no_retry,
-    read_wav_metadata,
-    resolve_endpoint_url,
-    sanitize_secret,
 )
-from app.speech.stt import pcm16_to_wav_bytes
+from app.speech.http_utils import post_no_retry, resolve_endpoint_url, sanitize_secret
+from app.speech.wav_utils import has_wav_header, pcm16_to_wav_bytes, read_wav_metadata
 
 _DEFAULT_OPENAI_TTS_URL = "https://api.openai.com/v1/audio/speech"
 _DEFAULT_ELEVENLABS_BASE_URL = "https://api.elevenlabs.io/v1"
 _DEFAULT_ELEVENLABS_VOICE = "21m00Tcm4TlvDq8ikWAM"
 _ELEVENLABS_PCM_SAMPLE_RATE = 22_050
+
+
+def _resolve_cloud_voice(configured_voice: str, fallback_default: str) -> str:
+    trimmed = configured_voice.strip()
+    if trimmed.lower() in {"", "auto", "default"}:
+        return fallback_default
+    return trimmed
 
 
 class CloudTtsClient:
@@ -82,11 +85,7 @@ class CloudTtsClient:
             error_code="tts_error",
             label="OpenAI TTS",
         )
-        voice = (
-            "alloy"
-            if config.voice.lower() in {"", "auto", "default"}
-            else config.voice
-        )
+        voice = _resolve_cloud_voice(config.voice, "alloy")
         model = config.model or "tts-1"
         wav_bytes = await self._post_audio(
             url,
@@ -99,7 +98,9 @@ class CloudTtsClient:
             },
             api_key=config.api_key,
         )
-        sample_rate, channels = read_wav_metadata(wav_bytes)
+        sample_rate, channels = read_wav_metadata(
+            wav_bytes, error_message="Cloud TTS did not return a valid RIFF WAV payload."
+        )
         return SynthesizedAudio(
             wav_bytes=wav_bytes,
             sample_rate=sample_rate,
@@ -118,11 +119,7 @@ class CloudTtsClient:
         config: RuntimeTtsConfig,
     ) -> SynthesizedAudio:
         assert config.api_key is not None
-        voice_id = (
-            _DEFAULT_ELEVENLABS_VOICE
-            if config.voice.lower() in {"", "auto", "default"}
-            else config.voice
-        )
+        voice_id = _resolve_cloud_voice(config.voice, _DEFAULT_ELEVENLABS_VOICE)
         root = resolve_endpoint_url(
             config.base_url,
             _DEFAULT_ELEVENLABS_BASE_URL,
@@ -140,7 +137,9 @@ class CloudTtsClient:
 
         if has_wav_header(raw_audio):
             wav_bytes = raw_audio
-            sample_rate, channels = read_wav_metadata(wav_bytes)
+            sample_rate, channels = read_wav_metadata(
+                wav_bytes, error_message="Cloud TTS did not return a valid RIFF WAV payload."
+            )
         else:
             sample_rate = _ELEVENLABS_PCM_SAMPLE_RATE
             channels = 1

@@ -254,8 +254,6 @@ impl AudioOutputAdapter for MacOsAudioOutputAdapter {
     }
 }
 
-pub struct AudioPipeline;
-
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;

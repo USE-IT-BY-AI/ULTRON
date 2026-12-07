@@ -1,7 +1,6 @@
 import argparse
 import asyncio
 import base64
-import binascii
 from contextlib import suppress
 from dataclasses import dataclass, replace
 import hmac
@@ -197,24 +196,10 @@ class _WsSession:
     async def _execute_audio_command(self, request: _AudioCommandPayload) -> None:
         await self.send_state("listening", transcript="", detail="Transcribing...")
         try:
-            if request.encoding != "pcm_s16le":
-                raise SpeechError(
-                    "stt_provider_error",
-                    f"Unsupported audio encoding: {request.encoding}",
-                )
-            try:
-                pcm_bytes = base64.b64decode(
-                    request.audio_base64.encode("ascii"), validate=True
-                )
-            except (UnicodeEncodeError, binascii.Error, ValueError) as exc:
-                raise SpeechError(
-                    "stt_provider_error",
-                    f"Invalid base64 audio payload: {exc}",
-                ) from exc
-
-            transcript_res = await _speech.transcribe_pcm(
-                pcm_bytes,
+            transcript_res = await _speech.transcribe_encoded_audio(
+                request.audio_base64,
                 self._speech_config.stt,
+                encoding=request.encoding,
                 sample_rate=request.sample_rate,
                 channels=request.channels,
             )

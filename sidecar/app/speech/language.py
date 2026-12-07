@@ -40,11 +40,9 @@ def detect_dominant_language(text: str, stt_language: str | None = None) -> str:
     hinted = normalize_language_code(stt_language)
 
     if arabic_words > 0 and latin_words > 0:
-        if arabic_words > latin_words:
-            return "ar"
-        if latin_words > arabic_words:
-            return "en"
-        return "ar" if hinted == "ar" else "en"
+        # When counts tie (e.g., "افتح Safari"), prefer Arabic since English app/tool nouns
+        # commonly appear inside Arabic Commands even if STT hints "english".
+        return "ar" if arabic_words >= latin_words else "en"
 
     if arabic_words > 0:
         return "ar"

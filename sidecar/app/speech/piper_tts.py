@@ -8,11 +8,12 @@ import wave
 
 from app.speech.config import SpeechError, SynthesizedAudio
 from app.speech.language import normalize_language_code
+from app.speech.wav_utils import WavAudioClip, read_wav_metadata
 
 STARTER_EN_VOICE = "en_US-lessac-medium"
 STARTER_AR_VOICE = "ar_JO-kareem-medium"
 
-PiperSynthesizerFn = Callable[[str, str, str], tuple[bytes, int, int]]
+PiperSynthesizerFn = Callable[[str, str], WavAudioClip]
 
 
 def select_piper_voice(language: str) -> str:
@@ -79,17 +80,23 @@ class PiperLocalTts:
             self._voice_cache[voice_name] = voice
             return voice
 
-    def _synthesize_sync(self, text: str, voice_name: str, language: str) -> tuple[bytes, int, int]:
+    def _synthesize_sync(self, text: str, voice_name: str) -> WavAudioClip:
         if self._synthesizer is not None:
-            return self._synthesizer(text, voice_name, language)
+            return self._synthesizer(text, voice_name)
 
         voice = self._load_voice(voice_name)
         buf = io.BytesIO()
         with wave.open(buf, "wb") as wav_file:
             voice.synthesize_wav(text, wav_file)  # type: ignore[attr-defined]
         wav_bytes = buf.getvalue()
-        with wave.open(io.BytesIO(wav_bytes), "rb") as wav_reader:
-            return wav_bytes, wav_reader.getframerate(), wav_reader.getnchannels()
+        sample_rate, channels = read_wav_metadata(
+            wav_bytes, error_message="Piper synthesis produced invalid WAV output."
+        )
+        return WavAudioClip(
+            wav_bytes=wav_bytes,
+            sample_rate=sample_rate,
+            channels=channels,
+        )
 
     async def synthesize(
         self,
@@ -100,13 +107,11 @@ class PiperLocalTts:
     ) -> SynthesizedAudio:
         normalized_lang = normalize_language_code(language) or "en"
         voice_name = select_piper_voice(normalized_lang)
-        wav_bytes, sample_rate, channels = await asyncio.to_thread(
-            self._synthesize_sync, text, voice_name, normalized_lang
-        )
+        clip = await asyncio.to_thread(self._synthesize_sync, text, voice_name)
         return SynthesizedAudio(
-            wav_bytes=wav_bytes,
-            sample_rate=sample_rate,
-            channels=channels,
+            wav_bytes=clip.wav_bytes,
+            sample_rate=clip.sample_rate,
+            channels=clip.channels,
             language=normalized_lang,
             engine="piper",
             voice_id=voice_name,

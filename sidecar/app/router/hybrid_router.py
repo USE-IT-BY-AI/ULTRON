@@ -14,6 +14,13 @@ CREATOR_REPLY_AR = f"تم تطويري بواسطة المهندس المصري 
 ABORT_REPLY_EN = "Stopped."
 ABORT_REPLY_AR = "تم الإيقاف."
 
+_TOOL_FALLBACK_REPLIES: dict[str, str] = {
+    "ar": "جاري تنفيذ الأمر.",
+    "fr": "Exécution de la commande en cours.",
+    "es": "Ejecutando el comando.",
+    "de": "Befehl wird ausgeführt.",
+}
+
 _ARABIC_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
 _PUNCTUATION_RE = re.compile(r"[^\w\s\u0600-\u06FF]", re.UNICODE)
 
@@ -295,8 +302,8 @@ class HybridRouter:
 
         if decision.kind == "tool_call":
             reply = decision.reply
-            if lang == "ar" and reply.startswith("Routing to "):
-                reply = "جاري تنفيذ الأمر."
+            if reply.startswith("Routing to ") and lang in _TOOL_FALLBACK_REPLIES:
+                reply = _TOOL_FALLBACK_REPLIES[lang]
             return CommandOutcome(
                 handled_by="router",
                 action="tool_call",

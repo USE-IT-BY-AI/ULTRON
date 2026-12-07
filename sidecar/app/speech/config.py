@@ -1,11 +1,7 @@
 from dataclasses import dataclass, field
-import io
-from typing import Literal
-from urllib.parse import urlparse
-import wave
+from typing import Literal, cast
 
-import httpx
-
+SttProviderName = Literal["groq", "openai"]
 TtsProviderName = Literal["piper", "openai_tts", "elevenlabs"]
 
 SUPPORTED_STT_PROVIDERS = frozenset({"groq", "openai"})
@@ -24,80 +20,6 @@ SpeechErrorCode = Literal[
 ]
 
 
-def is_valid_http_url(url: str | None) -> bool:
-    if not url:
-        return False
-    parsed = urlparse(url)
-    return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
-
-
-def resolve_endpoint_url(
-    base_url: str | None,
-    default_url: str,
-    *,
-    suffix: str = "",
-    error_code: SpeechErrorCode,
-    label: str,
-) -> str:
-    if not base_url:
-        return default_url
-    if not is_valid_http_url(base_url):
-        raise SpeechError(error_code, f"Invalid base URL for {label}.")
-    trimmed = base_url.rstrip("/")
-    if suffix and not trimmed.endswith(suffix):
-        return f"{trimmed}{suffix}"
-    return trimmed
-
-
-def has_wav_header(data: bytes) -> bool:
-    return data.startswith(b"RIFF") and b"WAVE" in data[:16]
-
-
-def read_wav_metadata(wav_bytes: bytes) -> tuple[int, int]:
-    if not has_wav_header(wav_bytes):
-        raise SpeechError("tts_error", "Cloud TTS did not return a valid RIFF WAV payload.")
-    try:
-        with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
-            return wav.getframerate(), wav.getnchannels()
-    except wave.Error as exc:
-        raise SpeechError("tts_error", f"Malformed WAV from Cloud TTS: {exc}") from exc
-
-
-async def post_no_retry(
-    url: str,
-    *,
-    headers: dict[str, str],
-    timeout_seconds: float,
-    api_key: str,
-    network_error_code: SpeechErrorCode,
-    json_body: dict[str, object] | None = None,
-    data: dict[str, str] | None = None,
-    files: dict[str, tuple[str, bytes, str]] | None = None,
-) -> httpx.Response:
-    try:
-        async with httpx.AsyncClient(
-            timeout=timeout_seconds,
-            transport=httpx.AsyncHTTPTransport(retries=0),
-        ) as client:
-            return await client.post(
-                url,
-                headers=headers,
-                json=json_body,
-                data=data,
-                files=files,
-            )
-    except (httpx.HTTPError, OSError, TimeoutError) as exc:
-        raise SpeechError(network_error_code, sanitize_secret(str(exc), api_key)) from exc
-
-
-def sanitize_secret(text: str, *secrets: str | None) -> str:
-    cleaned = text
-    for secret in secrets:
-        if secret and secret in cleaned:
-            cleaned = cleaned.replace(secret, "[REDACTED]")
-    return cleaned
-
-
 def _clean_optional_str(raw: object) -> str | None:
     if not isinstance(raw, str):
         return None
@@ -107,7 +29,7 @@ def _clean_optional_str(raw: object) -> str | None:
 
 @dataclass(frozen=True)
 class RuntimeSttConfig:
-    provider: str = "groq"
+    provider: SttProviderName | str = "groq"
     model: str = DEFAULT_STT_MODEL
     base_url: str | None = None
     api_key: str | None = None
@@ -123,7 +45,12 @@ class RuntimeSttConfig:
     def from_payload(cls, raw: object) -> "RuntimeSttConfig":
         if not isinstance(raw, dict):
             return cls()
-        provider = str(raw.get("provider", "groq") or "groq").strip().lower()
+        raw_provider = str(raw.get("provider", "groq") or "groq").strip().lower()
+        provider: SttProviderName | str = (
+            cast(SttProviderName, raw_provider)
+            if raw_provider in SUPPORTED_STT_PROVIDERS
+            else raw_provider
+        )
         model = str(raw.get("model", DEFAULT_STT_MODEL) or DEFAULT_STT_MODEL).strip()
         return cls(
             provider=provider,
@@ -135,7 +62,7 @@ class RuntimeSttConfig:
 
 @dataclass(frozen=True)
 class RuntimeTtsConfig:
-    provider: str = "piper"
+    provider: TtsProviderName | str = "piper"
     voice: str = "auto"
     model: str | None = None
     base_url: str | None = None
@@ -152,7 +79,12 @@ class RuntimeTtsConfig:
     def from_payload(cls, raw: object) -> "RuntimeTtsConfig":
         if not isinstance(raw, dict):
             return cls()
-        provider = str(raw.get("provider", "piper") or "piper").strip().lower()
+        raw_provider = str(raw.get("provider", "piper") or "piper").strip().lower()
+        provider: TtsProviderName | str = (
+            cast(TtsProviderName, raw_provider)
+            if raw_provider in SUPPORTED_TTS_PROVIDERS
+            else raw_provider
+        )
         voice = str(raw.get("voice", "auto") or "auto").strip()
         return cls(
             provider=provider,

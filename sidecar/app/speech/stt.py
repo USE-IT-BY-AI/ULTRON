@@ -1,49 +1,22 @@
 from dataclasses import dataclass
-import io
-import wave
 
 from app.speech.config import (
     RuntimeSttConfig,
     SpeechError,
     SUPPORTED_STT_PROVIDERS,
-    post_no_retry,
-    resolve_endpoint_url,
-    sanitize_secret,
 )
+from app.speech.http_utils import post_no_retry, resolve_endpoint_url, sanitize_secret
 from app.speech.language import normalize_language_code
-
-EXPECTED_SAMPLE_RATE = 16_000
-EXPECTED_CHANNELS = 1
+from app.speech.wav_utils import (
+    EXPECTED_STT_CHANNELS,
+    EXPECTED_STT_SAMPLE_RATE,
+    pcm16_to_wav_bytes,
+)
 
 _DEFAULT_STT_ENDPOINTS: dict[str, str] = {
     "groq": "https://api.groq.com/openai/v1/audio/transcriptions",
     "openai": "https://api.openai.com/v1/audio/transcriptions",
 }
-
-
-def pcm16_to_wav_bytes(
-    pcm_s16le: bytes,
-    *,
-    sample_rate: int = EXPECTED_SAMPLE_RATE,
-    channels: int = EXPECTED_CHANNELS,
-) -> bytes:
-    if not pcm_s16le:
-        raise SpeechError("stt_empty_audio", "Audio command stream is empty.")
-    if len(pcm_s16le) % 2 != 0:
-        raise SpeechError(
-            "stt_provider_error",
-            "PCM16 audio buffer length must be a multiple of 2 bytes.",
-        )
-    if sample_rate <= 0 or channels not in (1, 2):
-        raise SpeechError("stt_provider_error", "Invalid WAV parameters.")
-
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wav:
-        wav.setnchannels(channels)
-        wav.setsampwidth(2)
-        wav.setframerate(sample_rate)
-        wav.writeframes(pcm_s16le)
-    return buf.getvalue()
 
 
 @dataclass(frozen=True)
@@ -74,10 +47,10 @@ class BatchWhisperSttClient:
         pcm_s16le: bytes,
         config: RuntimeSttConfig,
         *,
-        sample_rate: int = EXPECTED_SAMPLE_RATE,
-        channels: int = EXPECTED_CHANNELS,
+        sample_rate: int = EXPECTED_STT_SAMPLE_RATE,
+        channels: int = EXPECTED_STT_CHANNELS,
     ) -> TranscriptResult:
-        if sample_rate != EXPECTED_SAMPLE_RATE or channels != EXPECTED_CHANNELS:
+        if sample_rate != EXPECTED_STT_SAMPLE_RATE or channels != EXPECTED_STT_CHANNELS:
             raise SpeechError(
                 "stt_provider_error",
                 f"Expected 16 kHz mono audio, got {sample_rate} Hz / {channels} ch.",

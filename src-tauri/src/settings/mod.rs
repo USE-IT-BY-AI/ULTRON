@@ -38,6 +38,122 @@ impl ProviderId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiKeyProvider {
+    Openrouter,
+    Gemini,
+    Openai,
+    Claude,
+    Groq,
+    Custom,
+    Elevenlabs,
+}
+
+impl ApiKeyProvider {
+    pub const ALL: [Self; 7] = [
+        Self::Openrouter,
+        Self::Gemini,
+        Self::Openai,
+        Self::Claude,
+        Self::Groq,
+        Self::Custom,
+        Self::Elevenlabs,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Openrouter => "openrouter",
+            Self::Gemini => "gemini",
+            Self::Openai => "openai",
+            Self::Claude => "claude",
+            Self::Groq => "groq",
+            Self::Custom => "custom",
+            Self::Elevenlabs => "elevenlabs",
+        }
+    }
+}
+
+impl From<ProviderId> for ApiKeyProvider {
+    fn from(provider: ProviderId) -> Self {
+        match provider {
+            ProviderId::Openrouter => Self::Openrouter,
+            ProviderId::Gemini => Self::Gemini,
+            ProviderId::Openai => Self::Openai,
+            ProviderId::Claude => Self::Claude,
+            ProviderId::Groq => Self::Groq,
+            ProviderId::Custom => Self::Custom,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SttProviderId {
+    Groq,
+    Openai,
+}
+
+impl SttProviderId {
+    pub fn as_key_provider(self) -> ApiKeyProvider {
+        match self {
+            Self::Groq => ApiKeyProvider::Groq,
+            Self::Openai => ApiKeyProvider::Openai,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SttConfig {
+    pub provider: SttProviderId,
+    pub model: String,
+}
+
+impl Default for SttConfig {
+    fn default() -> Self {
+        Self {
+            provider: SttProviderId::Groq,
+            model: "whisper-large-v3-turbo".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TtsProviderId {
+    Piper,
+    OpenaiTts,
+    Elevenlabs,
+}
+
+impl TtsProviderId {
+    pub fn as_key_provider(self) -> Option<ApiKeyProvider> {
+        match self {
+            Self::Piper => None,
+            Self::OpenaiTts => Some(ApiKeyProvider::Openai),
+            Self::Elevenlabs => Some(ApiKeyProvider::Elevenlabs),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TtsConfig {
+    pub provider: TtsProviderId,
+    pub voice: String,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+impl Default for TtsConfig {
+    fn default() -> Self {
+        Self {
+            provider: TtsProviderId::Piper,
+            voice: "auto".to_string(),
+            model: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlmSlotConfig {
     pub provider: ProviderId,
@@ -51,6 +167,10 @@ struct ByokPersistedSettings {
     version: u32,
     fast_router: LlmSlotConfig,
     vision_computer_use: LlmSlotConfig,
+    #[serde(default)]
+    stt: SttConfig,
+    #[serde(default)]
+    tts: TtsConfig,
 }
 
 impl Default for ByokPersistedSettings {
@@ -67,6 +187,8 @@ impl Default for ByokPersistedSettings {
                 model: "anthropic/claude-sonnet-4".to_string(),
                 base_url: None,
             },
+            stt: SttConfig::default(),
+            tts: TtsConfig::default(),
         }
     }
 }
@@ -75,7 +197,13 @@ impl Default for ByokPersistedSettings {
 pub struct ByokSettingsSnapshot {
     pub fast_router: LlmSlotConfig,
     pub vision_computer_use: LlmSlotConfig,
-    pub configured_providers: Vec<ProviderId>,
+    pub stt: SttConfig,
+    pub tts: TtsConfig,
+    pub configured_providers: Vec<ApiKeyProvider>,
+}
+
+fn redacted_secret(secret: &Option<String>) -> Option<&'static str> {
+    secret.as_ref().map(|_| "[REDACTED]")
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,22 +222,65 @@ impl fmt::Debug for RuntimeSlotConfig {
             .field("provider", &self.provider)
             .field("model", &self.model)
             .field("base_url", &self.base_url)
-            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_key", &redacted_secret(&self.api_key))
             .finish()
     }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuntimeLlmConfig {
-    pub fast_router: RuntimeSlotConfig,
-    pub vision_computer_use: RuntimeSlotConfig,
+pub struct RuntimeSttConfig {
+    pub provider: SttProviderId,
+    pub model: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
 }
 
-impl fmt::Debug for RuntimeLlmConfig {
+impl fmt::Debug for RuntimeSttConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RuntimeLlmConfig")
+        f.debug_struct("RuntimeSttConfig")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("api_key", &redacted_secret(&self.api_key))
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeTtsConfig {
+    pub provider: TtsProviderId,
+    pub voice: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
+impl fmt::Debug for RuntimeTtsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuntimeTtsConfig")
+            .field("provider", &self.provider)
+            .field("voice", &self.voice)
+            .field("model", &self.model)
+            .field("api_key", &redacted_secret(&self.api_key))
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeConfig {
+    pub fast_router: RuntimeSlotConfig,
+    pub vision_computer_use: RuntimeSlotConfig,
+    pub stt: RuntimeSttConfig,
+    pub tts: RuntimeTtsConfig,
+}
+
+impl fmt::Debug for RuntimeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuntimeConfig")
             .field("fast_router", &self.fast_router)
             .field("vision_computer_use", &self.vision_computer_use)
+            .field("stt", &self.stt)
+            .field("tts", &self.tts)
             .finish()
     }
 }
@@ -204,6 +375,47 @@ fn normalize_and_validate_slot(slot: LlmSlotConfig) -> Result<LlmSlotConfig, Set
     })
 }
 
+fn normalize_and_validate_stt(stt: SttConfig) -> Result<SttConfig, SettingsError> {
+    let model = stt.model.trim().to_string();
+    if model.is_empty() {
+        return Err(SettingsError::Validation(
+            "STT model ID cannot be empty".to_string(),
+        ));
+    }
+    Ok(SttConfig {
+        provider: stt.provider,
+        model,
+    })
+}
+
+fn normalize_and_validate_tts(tts: TtsConfig) -> Result<TtsConfig, SettingsError> {
+    let voice = tts.voice.trim().to_string();
+    let normalized_voice = if voice.is_empty() {
+        if tts.provider == TtsProviderId::Piper {
+            "auto".to_string()
+        } else {
+            return Err(SettingsError::Validation(
+                "Cloud TTS voice ID cannot be empty".to_string(),
+            ));
+        }
+    } else {
+        voice
+    };
+    let model = if tts.provider == TtsProviderId::Piper {
+        None
+    } else {
+        tts.model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+    };
+
+    Ok(TtsConfig {
+        provider: tts.provider,
+        voice: normalized_voice,
+        model,
+    })
+}
+
 fn write_json_atomic(path: &Path, json: &str) -> Result<(), SettingsError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -239,6 +451,8 @@ impl ByokSettingsManager {
                 version: parsed.version,
                 fast_router: normalize_and_validate_slot(parsed.fast_router)?,
                 vision_computer_use: normalize_and_validate_slot(parsed.vision_computer_use)?,
+                stt: normalize_and_validate_stt(parsed.stt)?,
+                tts: normalize_and_validate_tts(parsed.tts)?,
             }
         } else {
             ByokPersistedSettings::default()
@@ -254,7 +468,7 @@ impl ByokSettingsManager {
 
     fn build_snapshot(&self, settings: &ByokPersistedSettings) -> Result<ByokSettingsSnapshot, SettingsError> {
         let mut configured_providers = Vec::new();
-        for provider in ProviderId::ALL {
+        for provider in ApiKeyProvider::ALL {
             if self.keychain.has_api_key(provider.as_str())? {
                 configured_providers.push(provider);
             }
@@ -262,8 +476,23 @@ impl ByokSettingsManager {
         Ok(ByokSettingsSnapshot {
             fast_router: settings.fast_router.clone(),
             vision_computer_use: settings.vision_computer_use.clone(),
+            stt: settings.stt.clone(),
+            tts: settings.tts.clone(),
             configured_providers,
         })
+    }
+
+    fn persist_and_snapshot(
+        &self,
+        guard: &mut ByokPersistedSettings,
+        next: ByokPersistedSettings,
+    ) -> Result<ByokSettingsSnapshot, SettingsError> {
+        let serialized = serde_json::to_string_pretty(&next)
+            .map_err(|e| SettingsError::Serialization(e.to_string()))?;
+        write_json_atomic(&self.config_path, &serialized)?;
+        *guard = next;
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        self.build_snapshot(guard)
     }
 
     pub fn get_snapshot(&self) -> Result<ByokSettingsSnapshot, SettingsError> {
@@ -284,37 +513,55 @@ impl ByokSettingsManager {
             version: guard.version,
             fast_router: normalized_fast,
             vision_computer_use: normalized_vision,
+            stt: guard.stt.clone(),
+            tts: guard.tts.clone(),
         };
-        let serialized = serde_json::to_string_pretty(&next)
-            .map_err(|e| SettingsError::Serialization(e.to_string()))?;
-        write_json_atomic(&self.config_path, &serialized)?;
-        *guard = next;
-        self.revision.fetch_add(1, Ordering::SeqCst);
-        self.build_snapshot(&guard)
+        self.persist_and_snapshot(&mut guard, next)
+    }
+
+    pub fn update_speech(
+        &self,
+        stt: SttConfig,
+        tts: TtsConfig,
+    ) -> Result<ByokSettingsSnapshot, SettingsError> {
+        let normalized_stt = normalize_and_validate_stt(stt)?;
+        let normalized_tts = normalize_and_validate_tts(tts)?;
+
+        let mut guard = self.state.lock().map_err(|_| SettingsError::LockPoisoned)?;
+        let next = ByokPersistedSettings {
+            version: guard.version,
+            fast_router: guard.fast_router.clone(),
+            vision_computer_use: guard.vision_computer_use.clone(),
+            stt: normalized_stt,
+            tts: normalized_tts,
+        };
+        self.persist_and_snapshot(&mut guard, next)
     }
 
     pub fn set_provider_api_key(
         &self,
-        provider: ProviderId,
+        provider: impl Into<ApiKeyProvider>,
         api_key: &str,
     ) -> Result<ByokSettingsSnapshot, SettingsError> {
+        let key_provider = provider.into();
         let guard = self.state.lock().map_err(|_| SettingsError::LockPoisoned)?;
-        self.keychain.set_api_key(provider.as_str(), api_key)?;
+        self.keychain.set_api_key(key_provider.as_str(), api_key)?;
         self.revision.fetch_add(1, Ordering::SeqCst);
         self.build_snapshot(&guard)
     }
 
     pub fn remove_provider_api_key(
         &self,
-        provider: ProviderId,
+        provider: impl Into<ApiKeyProvider>,
     ) -> Result<ByokSettingsSnapshot, SettingsError> {
+        let key_provider = provider.into();
         let guard = self.state.lock().map_err(|_| SettingsError::LockPoisoned)?;
-        self.keychain.remove_api_key(provider.as_str())?;
+        self.keychain.remove_api_key(key_provider.as_str())?;
         self.revision.fetch_add(1, Ordering::SeqCst);
         self.build_snapshot(&guard)
     }
 
-    pub fn resolve_runtime_config(&self) -> Result<(u64, RuntimeLlmConfig), SettingsError> {
+    pub fn resolve_runtime_config(&self) -> Result<(u64, RuntimeConfig), SettingsError> {
         let guard = self.state.lock().map_err(|_| SettingsError::LockPoisoned)?;
         let rev = self.revision.load(Ordering::SeqCst);
         let fast_key = self
@@ -323,9 +570,16 @@ impl ByokSettingsManager {
         let vision_key = self
             .keychain
             .get_api_key(guard.vision_computer_use.provider.as_str())?;
+        let stt_key = self
+            .keychain
+            .get_api_key(guard.stt.provider.as_key_provider().as_str())?;
+        let tts_key = match guard.tts.provider.as_key_provider() {
+            Some(key_provider) => self.keychain.get_api_key(key_provider.as_str())?,
+            None => None,
+        };
         Ok((
             rev,
-            RuntimeLlmConfig {
+            RuntimeConfig {
                 fast_router: RuntimeSlotConfig {
                     provider: guard.fast_router.provider,
                     model: guard.fast_router.model.clone(),
@@ -337,6 +591,17 @@ impl ByokSettingsManager {
                     model: guard.vision_computer_use.model.clone(),
                     base_url: guard.vision_computer_use.base_url.clone(),
                     api_key: vision_key,
+                },
+                stt: RuntimeSttConfig {
+                    provider: guard.stt.provider,
+                    model: guard.stt.model.clone(),
+                    api_key: stt_key,
+                },
+                tts: RuntimeTtsConfig {
+                    provider: guard.tts.provider,
+                    voice: guard.tts.voice.clone(),
+                    model: guard.tts.model.clone(),
+                    api_key: tts_key,
                 },
             },
         ))
@@ -378,7 +643,7 @@ mod tests {
         let config_path = dir.join("byok_settings.json");
         let (mgr, keychain) = new_test_manager(config_path);
 
-        for provider in ProviderId::ALL {
+        for provider in ApiKeyProvider::ALL {
             let secret = format!("sk-initial-{}", provider.as_str());
             let snap = mgr
                 .set_provider_api_key(provider, &secret)
@@ -398,7 +663,7 @@ mod tests {
         let updated_snap = mgr
             .set_provider_api_key(ProviderId::Openai, "  sk-rotated-openai  ")
             .expect("rotate api key");
-        assert!(updated_snap.configured_providers.contains(&ProviderId::Openai));
+        assert!(updated_snap.configured_providers.contains(&ApiKeyProvider::Openai));
         assert_eq!(
             keychain.get_api_key("openai").unwrap().as_deref(),
             Some("sk-rotated-openai")
@@ -406,10 +671,12 @@ mod tests {
 
         // Remove key
         let removed_snap = mgr
-            .remove_provider_api_key(ProviderId::Groq)
-            .expect("remove groq key");
-        assert!(!removed_snap.configured_providers.contains(&ProviderId::Groq));
-        assert_eq!(keychain.get_api_key("groq").unwrap(), None);
+            .remove_provider_api_key(ApiKeyProvider::Elevenlabs)
+            .expect("remove elevenlabs key");
+        assert!(!removed_snap
+            .configured_providers
+            .contains(&ApiKeyProvider::Elevenlabs));
+        assert_eq!(keychain.get_api_key("elevenlabs").unwrap(), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -470,8 +737,12 @@ mod tests {
         let reloaded_snap = reloaded.get_snapshot().expect("snapshot after reload");
         assert_eq!(reloaded_snap.fast_router, fast_slot);
         assert_eq!(reloaded_snap.vision_computer_use, vision_slot);
-        assert!(reloaded_snap.configured_providers.contains(&ProviderId::Groq));
-        assert!(reloaded_snap.configured_providers.contains(&ProviderId::Custom));
+        assert!(reloaded_snap
+            .configured_providers
+            .contains(&ApiKeyProvider::Groq));
+        assert!(reloaded_snap
+            .configured_providers
+            .contains(&ApiKeyProvider::Custom));
 
         let (_rev, runtime) = reloaded.resolve_runtime_config().expect("resolve runtime");
         assert_eq!(runtime.fast_router.api_key.as_deref(), Some(fast_secret));
@@ -532,8 +803,95 @@ mod tests {
     }
 
     #[test]
+    fn speech_settings_persist_without_keys_and_load_legacy_json() {
+        let dir = unique_temp_dir("speech-persist");
+        let config_path = dir.join("byok_settings.json");
+
+        // Legacy Issue #15 JSON without `stt` or `tts` keys loads cleanly with offline Piper default
+        std::fs::write(
+            &config_path,
+            r#"{
+  "version": 1,
+  "fast_router": { "provider": "openrouter", "model": "google/gemini-2.5-flash", "base_url": null },
+  "vision_computer_use": { "provider": "openrouter", "model": "anthropic/claude-sonnet-4", "base_url": null }
+}"#,
+        )
+        .unwrap();
+
+        let adapter = Arc::new(InMemoryKeychainAdapter::new());
+        let mgr = ByokSettingsManager::load_or_default(
+            config_path.clone(),
+            KeychainStore::new(adapter.clone()),
+        )
+        .expect("load legacy json");
+        let initial = mgr.get_snapshot().expect("snapshot");
+        assert_eq!(initial.stt.provider, SttProviderId::Groq);
+        assert_eq!(initial.stt.model, "whisper-large-v3-turbo");
+        assert_eq!(initial.tts.provider, TtsProviderId::Piper);
+        assert_eq!(initial.tts.voice, "auto");
+
+        // Configure STT (OpenAI Whisper) + Cloud TTS (ElevenLabs) and Keychain keys
+        let stt_secret = "sk-openai-stt-and-tts";
+        let el_secret = "el-secret-key-123";
+        mgr.set_provider_api_key(ApiKeyProvider::Openai, stt_secret)
+            .expect("set openai key");
+        mgr.set_provider_api_key(ApiKeyProvider::Elevenlabs, el_secret)
+            .expect("set elevenlabs key");
+
+        let next_stt = SttConfig {
+            provider: SttProviderId::Openai,
+            model: "whisper-large-v3-turbo".to_string(),
+        };
+        let next_tts = TtsConfig {
+            provider: TtsProviderId::Elevenlabs,
+            voice: "voice-123".to_string(),
+            model: Some("eleven_multilingual_v2".to_string()),
+        };
+        let updated = mgr
+            .update_speech(next_stt.clone(), next_tts.clone())
+            .expect("update speech");
+        assert_eq!(updated.stt, next_stt);
+        assert_eq!(updated.tts, next_tts);
+
+        let raw = std::fs::read_to_string(&config_path).unwrap();
+        assert!(!raw.contains(stt_secret));
+        assert!(!raw.contains(el_secret));
+        assert!(!raw.contains("api_key"));
+
+        // Invalid speech inputs rejected
+        assert!(matches!(
+            mgr.update_speech(
+                SttConfig {
+                    provider: SttProviderId::Groq,
+                    model: "  ".to_string(),
+                },
+                TtsConfig::default(),
+            ),
+            Err(SettingsError::Validation(_))
+        ));
+        assert!(matches!(
+            mgr.update_speech(
+                SttConfig::default(),
+                TtsConfig {
+                    provider: TtsProviderId::OpenaiTts,
+                    voice: "  ".to_string(),
+                    model: Some("tts-1".to_string()),
+                },
+            ),
+            Err(SettingsError::Validation(_))
+        ));
+
+        // Runtime config resolves STT + TTS keys separately from Keychain
+        let (_rev, runtime) = mgr.resolve_runtime_config().expect("resolve runtime");
+        assert_eq!(runtime.stt.api_key.as_deref(), Some(stt_secret));
+        assert_eq!(runtime.tts.api_key.as_deref(), Some(el_secret));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn runtime_config_debug_redacts_api_keys() {
-        let cfg = RuntimeLlmConfig {
+        let cfg = RuntimeConfig {
             fast_router: RuntimeSlotConfig {
                 provider: ProviderId::Openai,
                 model: "gpt-4o-mini".to_string(),
@@ -546,11 +904,24 @@ mod tests {
                 base_url: None,
                 api_key: Some("sk-ant-super-secret-vision-456".to_string()),
             },
+            stt: RuntimeSttConfig {
+                provider: SttProviderId::Groq,
+                model: "whisper-large-v3-turbo".to_string(),
+                api_key: Some("gsk-super-secret-stt-789".to_string()),
+            },
+            tts: RuntimeTtsConfig {
+                provider: TtsProviderId::Elevenlabs,
+                voice: "voice-1".to_string(),
+                model: Some("eleven_multilingual_v2".to_string()),
+                api_key: Some("el-super-secret-tts-000".to_string()),
+            },
         };
 
         let formatted = format!("{cfg:?}");
         assert!(formatted.contains("[REDACTED]"));
         assert!(!formatted.contains("sk-super-secret-fast-123"));
         assert!(!formatted.contains("sk-ant-super-secret-vision-456"));
+        assert!(!formatted.contains("gsk-super-secret-stt-789"));
+        assert!(!formatted.contains("el-super-secret-tts-000"));
     }
 }

@@ -1,10 +1,10 @@
 from dataclasses import dataclass
 import json
 from typing import Literal
-from urllib.parse import urlparse
 
 import httpx
 
+from app.speech.http_utils import is_valid_http_url, sanitize_secret
 from app.tools.registry import ToolRegistry
 
 ProviderName = Literal[
@@ -143,24 +143,11 @@ def resolve_litellm_model(provider: str, model: str) -> str:
     return clean_model if clean_model.startswith(prefix) else f"{prefix}{clean_model}"
 
 
-def _is_valid_http_url(url: str | None) -> bool:
-    if not url:
-        return False
-    parsed = urlparse(url)
-    return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
-
-
-def _sanitize_secret(text: str, api_key: str | None) -> str:
-    if api_key and api_key in text:
-        return text.replace(api_key, "[REDACTED]")
-    return text
-
-
 def _validate_fast_slot(slot: RuntimeSlotConfig | None) -> tuple[str, str]:
     if slot is None or not slot.model or slot.provider not in SUPPORTED_PROVIDERS:
         raise BrainError("not_configured", "Fast/Router slot is not configured.")
 
-    if slot.base_url is not None and not _is_valid_http_url(slot.base_url):
+    if slot.base_url is not None and not is_valid_http_url(slot.base_url):
         raise BrainError("not_configured", "Invalid base URL for Fast/Router slot.")
 
     if slot.provider == "custom" and not slot.base_url:
@@ -180,7 +167,7 @@ def _validate_fast_slot(slot: RuntimeSlotConfig | None) -> tuple[str, str]:
 def _classify_exception(exc: Exception, api_key: str | None) -> BrainError:
     status_code = getattr(exc, "status_code", None)
     exc_name = type(exc).__name__
-    detail = _sanitize_secret(str(exc), api_key)
+    detail = sanitize_secret(str(exc), api_key)
 
     if status_code in (401, 403) or exc_name in {
         "AuthenticationError",

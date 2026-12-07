@@ -1,4 +1,4 @@
-use crate::settings::RuntimeSlotConfig;
+use crate::settings::{RuntimeSlotConfig, RuntimeSttConfig, RuntimeTtsConfig, TtsProviderId};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -94,18 +94,58 @@ pub struct CommandResult {
     pub slot_used: Option<String>,
     #[serde(default)]
     pub error_code: Option<String>,
+    #[serde(default)]
+    pub transcript: Option<String>,
+    #[serde(default)]
+    pub tts_engine: Option<String>,
+    #[serde(default)]
+    pub tts_fallback_used: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioEncoding {
+    #[serde(rename = "pcm_s16le")]
+    PcmS16le,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioReplyPayload {
+    pub id: String,
+    pub audio_base64: String,
+    pub mime_type: String,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub language: String,
+    pub engine: TtsProviderId,
+    #[serde(default)]
+    pub fallback_used: bool,
+    #[serde(default)]
+    pub voice_id: String,
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type")]
 pub enum IpcOutbound {
     #[serde(rename = "config.sync")]
     ConfigSync {
-        fast_router: RuntimeSlotConfig,
-        vision_computer_use: RuntimeSlotConfig,
+        fast_router: Box<RuntimeSlotConfig>,
+        vision_computer_use: Box<RuntimeSlotConfig>,
+        stt: Box<RuntimeSttConfig>,
+        tts: Box<RuntimeTtsConfig>,
     },
     #[serde(rename = "command.execute")]
     CommandExecute { id: String, text: String },
+    #[serde(rename = "audio.command_stream")]
+    AudioCommandStream {
+        id: String,
+        audio_base64: String,
+        encoding: AudioEncoding,
+        sample_rate: u32,
+        channels: u8,
+        voiceprint_score: f32,
+    },
     #[serde(rename = "security.abort")]
     SecurityAbort { id: String, reason: String },
 }
@@ -114,6 +154,7 @@ pub enum IpcOutbound {
 pub enum IpcInbound {
     ConfigSynced,
     UiStateUpdate(UiStateUpdate),
+    AudioReply(AudioReplyPayload),
     CommandResult(CommandResult),
 }
 
@@ -130,6 +171,8 @@ enum TaggedInbound {
         #[serde(default)]
         detail: String,
     },
+    #[serde(rename = "audio.reply")]
+    AudioReply(AudioReplyPayload),
     #[serde(rename = "command.result")]
     CommandResult(CommandResult),
 }
@@ -239,6 +282,14 @@ impl IpcTransport for TungsteniteIpcTransport {
                                     break;
                                 }
                             }
+                            Ok(TaggedInbound::AudioReply(audio)) => {
+                                if inbound_tx
+                                    .send(Ok(Some(IpcInbound::AudioReply(audio))))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
                             Ok(TaggedInbound::CommandResult(res)) => {
                                 if inbound_tx
                                     .send(Ok(Some(IpcInbound::CommandResult(res))))
@@ -321,7 +372,7 @@ mod tests {
         let mut en_reply = String::new();
         for _ in 0..5 {
             match receiver.recv().expect("recv message") {
-                Some(IpcInbound::ConfigSynced) => {}
+                Some(IpcInbound::ConfigSynced) | Some(IpcInbound::AudioReply(_)) => {}
                 Some(IpcInbound::UiStateUpdate(update)) => seen_states.push(update.state),
                 Some(IpcInbound::CommandResult(res)) => en_reply = res.reply,
                 None => panic!("unexpected EOF"),

@@ -197,4 +197,58 @@ export async function runHudTests(): Promise<void> {
     ["listening:", "acting:Abdelhamid Alm-eldeen"],
     "snapshot seeds initial state and buffered live events replay after without overwrite"
   );
+
+  // 6. Spoken audio HUD flow: listening (Transcribing...) -> code-switched transcript while thinking -> acting -> standby
+  let speechHud = createInitialHudState();
+  speechHud = applyUiStateUpdate(speechHud, {
+    type: "ui.state_update",
+    state: "listening",
+    transcript: "",
+    detail: "Transcribing...",
+  });
+  assertEqual(
+    speechHud.visible,
+    true,
+    "listening transcribing state shows HUD"
+  );
+  assertEqual(
+    speechHud.detail,
+    "Transcribing...",
+    "shows transcribing indicator"
+  );
+
+  speechHud = applyUiStateUpdate(speechHud, {
+    type: "ui.state_update",
+    state: "thinking",
+    transcript: "افتح Safari وشوف الـ calendar",
+    detail: "Routing command...",
+  });
+  assertEqual(speechHud.status, "thinking", "transitions to thinking");
+  assertEqual(
+    speechHud.transcript,
+    "افتح Safari وشوف الـ calendar",
+    "displays code-switched Arabic/English transcript while Router runs"
+  );
+
+  speechHud = applyUiStateUpdate(speechHud, {
+    type: "ui.state_update",
+    state: "acting",
+    transcript: "افتح Safari وشوف الـ calendar",
+    detail: "تم تنفيذ الأمر.",
+  });
+  assertEqual(
+    speechHud.status,
+    "acting",
+    "transitions to acting with spoken reply"
+  );
+
+  speechHud = applyUiStateUpdate(speechHud, {
+    type: "ui.state_update",
+    state: "standby",
+  });
+  assertEqual(
+    speechHud.visible,
+    false,
+    "hides HUD once spoken playback completes"
+  );
 }

@@ -799,5 +799,905 @@ def test_ws_routes_all_six_providers_via_litellm_core(
     assert result["reply"] == "Done."
 
 
+def _build_pcm16_samples(count: int = 320) -> bytes:
+    return b"".join(int(i % 120).to_bytes(2, "little", signed=True) for i in range(count))
+
+
+def _make_stub_wav(sample_rate: int = 22_050, frames: bytes = b"\x00\x00\x10\x00") -> bytes:
+    import io
+    import wave
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(frames)
+    return buf.getvalue()
+
+
+def _parse_multipart_form(content_type: str, raw_body: bytes) -> dict[str, bytes]:
+    from email.parser import BytesParser
+    from email.policy import default
+
+    header = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("ascii")
+    msg = BytesParser(policy=default).parsebytes(header + raw_body)
+    parts: dict[str, bytes] = {}
+    for part in msg.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        if isinstance(name, str):
+            payload = part.get_payload(decode=True)
+            if isinstance(payload, bytes):
+                parts[name] = payload
+    return parts
+
+
+class _StubSpeechHttpServer:
+    def __init__(self) -> None:
+        self.requests: list[dict[str, object]] = []
+        self._responses: list[tuple[int, str, bytes]] = []
+        self._lock = threading.Lock()
+        parent = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                content_type = self.headers.get("Content-Type", "")
+                multipart_parts = (
+                    _parse_multipart_form(content_type, raw)
+                    if "multipart/form-data" in content_type.lower()
+                    else {}
+                )
+                with parent._lock:
+                    parent.requests.append(
+                        {
+                            "path": self.path,
+                            "auth": self.headers.get("Authorization", ""),
+                            "xi_api_key": self.headers.get("xi-api-key", ""),
+                            "content_type": content_type,
+                            "raw_body": raw,
+                            "multipart": multipart_parts,
+                        }
+                    )
+                    if parent._responses:
+                        status_code, resp_ctype, resp_bytes = parent._responses.pop(0)
+                    else:
+                        status_code, resp_ctype, resp_bytes = (
+                            500,
+                            "application/json",
+                            b'{"error":"no response queued"}',
+                        )
+
+                self.send_response(status_code)
+                self.send_header("Content-Type", resp_ctype)
+                self.send_header("Content-Length", str(len(resp_bytes)))
+                self.end_headers()
+                self.wfile.write(resp_bytes)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.port = self._server.server_port
+        self.base_url = f"http://127.0.0.1:{self.port}/v1"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def queue_json(self, status_code: int, payload: dict[str, object]) -> None:
+        with self._lock:
+            self._responses.append(
+                (status_code, "application/json", json.dumps(payload).encode("utf-8"))
+            )
+
+    def queue_bytes(
+        self, status_code: int, content_type: str, data: bytes
+    ) -> None:
+        with self._lock:
+            self._responses.append((status_code, content_type, data))
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
+def _install_fake_piper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[dict[str, str]]:
+    import app.main as app_main
+    from app.speech.piper_tts import PiperLocalTts
+    from app.speech.pipeline import SpeechPipeline
+    from app.speech.wav_utils import WavAudioClip
+
+    calls: list[dict[str, str]] = []
+
+    def _fake_synth(text: str, voice_name: str) -> WavAudioClip:
+        calls.append({"text": text, "voice_name": voice_name})
+        return WavAudioClip(
+            wav_bytes=_make_stub_wav(sample_rate=22_050),
+            sample_rate=22_050,
+            channels=1,
+        )
+
+    monkeypatch.setattr(
+        app_main,
+        "_speech",
+        SpeechPipeline(piper_tts=PiperLocalTts(synthesizer=_fake_synth)),
+    )
+    return calls
+
+
+def _drain_audio_command(ws: object) -> list[dict[str, object]]:
+    messages: list[dict[str, object]] = []
+    while True:
+        msg = ws.receive_json()  # type: ignore[attr-defined]
+        messages.append(msg)
+        if msg.get("type") == "ui.state_update" and msg.get("state") == "standby":
+            return messages
+
+
+def test_ws_audio_stream_groq_whisper_code_switched_router_and_offline_piper_ar(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+    import io
+    import wave
+
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+    piper_calls = _install_fake_piper(monkeypatch)
+    stt_stub = _StubSpeechHttpServer()
+    llm_stub = _StubLlmServer()
+
+    code_switched = "افتح Safari وشوف الـ calendar"
+    stt_stub.queue_json(200, {"text": code_switched, "language": "arabic"})
+    llm_stub.queue_response(
+        200,
+        _chat_tool_call_response("open_application", {"app_name": "Safari"}),
+    )
+
+    pcm_bytes = _build_pcm16_samples(640)
+    client = TestClient(app)
+    try:
+        with client.websocket_connect(
+            "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+        ) as ws:
+            ws.send_json(
+                {
+                    "type": "config.sync",
+                    "fast_router": {
+                        "provider": "custom",
+                        "model": "router-fast-v1",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-router-secret",
+                    },
+                    "vision_computer_use": {
+                        "provider": "openai",
+                        "model": "gpt-4o",
+                        "base_url": None,
+                        "api_key": "sk-vision",
+                    },
+                    "stt": {
+                        "provider": "groq",
+                        "model": "whisper-large-v3-turbo",
+                        "base_url": stt_stub.base_url,
+                        "api_key": "gsk-stt-secret",
+                    },
+                    "tts": {
+                        "provider": "piper",
+                        "voice": "auto",
+                    },
+                }
+            )
+            assert ws.receive_json() == {"type": "config.synced"}
+
+            ws.send_json(
+                {
+                    "type": "audio.command_stream",
+                    "id": "aud-ar-1",
+                    "audio_base64": base64.b64encode(pcm_bytes).decode("ascii"),
+                    "encoding": "pcm_s16le",
+                    "sample_rate": 16000,
+                    "channels": 1,
+                    "voiceprint_score": 0.91,
+                }
+            )
+            messages = _drain_audio_command(ws)
+    finally:
+        stt_stub.close()
+        llm_stub.close()
+
+    # Verify Groq Whisper request & multilingual/code-switching multipart payload
+    assert len(stt_stub.requests) == 1
+    stt_req = stt_stub.requests[0]
+    assert stt_req["auth"] == "Bearer gsk-stt-secret"
+    assert stt_req["path"] == "/v1/audio/transcriptions"
+    multipart = stt_req["multipart"]
+    assert isinstance(multipart, dict)
+    assert multipart["model"] == b"whisper-large-v3-turbo"
+    assert multipart["response_format"] == b"verbose_json"
+    assert "language" not in multipart
+    with wave.open(io.BytesIO(multipart["file"]), "rb") as uploaded_wav:
+        assert uploaded_wav.getframerate() == 16000
+        assert uploaded_wav.getnchannels() == 1
+        assert uploaded_wav.getsampwidth() == 2
+        assert uploaded_wav.readframes(len(pcm_bytes) // 2) == pcm_bytes
+
+    # Verify HUD streams transcript & active thinking state while Router runs
+    state_updates = [m for m in messages if m["type"] == "ui.state_update"]
+    assert [s["state"] for s in state_updates] == [
+        "listening",
+        "thinking",
+        "acting",
+        "standby",
+    ]
+    assert state_updates[1]["transcript"] == code_switched
+
+    # Verify offline Piper selected Arabic MSA voice ar_JO-kareem-medium
+    assert len(piper_calls) == 1
+    assert piper_calls[0]["voice_name"] == "ar_JO-kareem-medium"
+
+    audio_reply = next(m for m in messages if m["type"] == "audio.reply")
+    assert audio_reply["id"] == "aud-ar-1"
+    assert audio_reply["engine"] == "piper"
+    assert audio_reply["voice_id"] == "ar_JO-kareem-medium"
+    assert audio_reply["fallback_used"] is False
+    decoded_wav = base64.b64decode(audio_reply["audio_base64"])
+    assert decoded_wav.startswith(b"RIFF")
+    assert b"WAVE" in decoded_wav[:16]
+
+    result = next(m for m in messages if m["type"] == "command.result")
+    assert result["id"] == "aud-ar-1"
+    assert result["transcript"] == code_switched
+    assert result["handled_by"] == "router"
+    assert result["tool_name"] == "open_application"
+    assert result["tts_engine"] == "piper"
+    assert result["tts_fallback_used"] is False
+
+
+def test_ws_audio_stream_openai_whisper_english_fast_path_and_piper_en(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+    piper_calls = _install_fake_piper(monkeypatch)
+    stt_stub = _StubSpeechHttpServer()
+    stt_stub.queue_json(200, {"text": "Who created you?", "language": "english"})
+
+    client = TestClient(app)
+    try:
+        with client.websocket_connect(
+            "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+        ) as ws:
+            ws.send_json(
+                {
+                    "type": "config.sync",
+                    "stt": {
+                        "provider": "openai",
+                        "model": "whisper-large-v3-turbo",
+                        "base_url": stt_stub.base_url,
+                        "api_key": "sk-openai-stt-secret",
+                    },
+                    "tts": {"provider": "piper", "voice": "auto"},
+                }
+            )
+            assert ws.receive_json() == {"type": "config.synced"}
+
+            ws.send_json(
+                {
+                    "type": "audio.command_stream",
+                    "id": "aud-en-fp",
+                    "audio_base64": base64.b64encode(_build_pcm16_samples()).decode("ascii"),
+                    "encoding": "pcm_s16le",
+                    "sample_rate": 16000,
+                    "channels": 1,
+                }
+            )
+            messages = _drain_audio_command(ws)
+    finally:
+        stt_stub.close()
+
+    assert len(piper_calls) == 1
+    assert piper_calls[0]["voice_name"] == "en_US-lessac-medium"
+    assert "Abdelhamid Alm-eldeen" in piper_calls[0]["text"]
+
+    result = next(m for m in messages if m["type"] == "command.result")
+    assert result["handled_by"] == "fast_path"
+    assert result["action"] == "creator_attribution"
+    assert result["language"] == "en"
+    assert result["tts_engine"] == "piper"
+
+
+@pytest.mark.parametrize("cloud_provider", ["openai_tts", "elevenlabs"])
+def test_ws_optional_cloud_tts_succeeds_and_falls_back_to_piper_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    cloud_provider: str,
+) -> None:
+    import base64
+
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+    piper_calls = _install_fake_piper(monkeypatch)
+    stt_stub = _StubSpeechHttpServer()
+    tts_stub = _StubSpeechHttpServer()
+    llm_stub = _StubLlmServer()
+
+    # Command 1: Cloud TTS succeeds
+    stt_stub.queue_json(200, {"text": "What is my schedule?", "language": "english"})
+    llm_stub.queue_response(200, _chat_text_response("You have one meeting at 10 AM."))
+    if cloud_provider == "openai_tts":
+        tts_stub.queue_bytes(200, "audio/wav", _make_stub_wav(24_000))
+    else:
+        tts_stub.queue_bytes(200, "application/octet-stream", _build_pcm16_samples(220))
+
+    # Command 2: Cloud TTS returns 503 -> zero retries, falls back to offline Piper
+    stt_stub.queue_json(200, {"text": "Read my messages", "language": "english"})
+    llm_stub.queue_response(200, _chat_text_response("No unread messages."))
+    tts_stub.queue_json(503, {"error": "upstream unavailable"})
+
+    client = TestClient(app)
+    try:
+        with client.websocket_connect(
+            "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+        ) as ws:
+            ws.send_json(
+                {
+                    "type": "config.sync",
+                    "fast_router": {
+                        "provider": "custom",
+                        "model": "router-fast",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-router",
+                    },
+                    "vision_computer_use": {
+                        "provider": "openai",
+                        "model": "gpt-4o",
+                        "base_url": None,
+                        "api_key": "sk-vision",
+                    },
+                    "stt": {
+                        "provider": "groq",
+                        "model": "whisper-large-v3-turbo",
+                        "base_url": stt_stub.base_url,
+                        "api_key": "gsk-stt",
+                    },
+                    "tts": {
+                        "provider": cloud_provider,
+                        "voice": "nova" if cloud_provider == "openai_tts" else "voice123",
+                        "model": "tts-1" if cloud_provider == "openai_tts" else "eleven_multilingual_v2",
+                        "base_url": tts_stub.base_url,
+                        "api_key": f"sk-{cloud_provider}-secret",
+                    },
+                }
+            )
+            assert ws.receive_json() == {"type": "config.synced"}
+
+            payload_b64 = base64.b64encode(_build_pcm16_samples()).decode("ascii")
+            ws.send_json(
+                {
+                    "type": "audio.command_stream",
+                    "id": "aud-cloud-ok",
+                    "audio_base64": payload_b64,
+                }
+            )
+            ok_msgs = _drain_audio_command(ws)
+
+            ws.send_json(
+                {
+                    "type": "audio.command_stream",
+                    "id": "aud-cloud-fallback",
+                    "audio_base64": payload_b64,
+                }
+            )
+            fb_msgs = _drain_audio_command(ws)
+    finally:
+        stt_stub.close()
+        tts_stub.close()
+        llm_stub.close()
+
+    # Exact 2 Cloud TTS hits total (1 ok + 1 failed with 0 retries)
+    assert len(tts_stub.requests) == 2
+    if cloud_provider == "elevenlabs":
+        assert tts_stub.requests[0]["xi_api_key"] == f"sk-{cloud_provider}-secret"
+    else:
+        assert tts_stub.requests[0]["auth"] == f"Bearer sk-{cloud_provider}-secret"
+
+    ok_audio = next(m for m in ok_msgs if m["type"] == "audio.reply")
+    assert ok_audio["engine"] == cloud_provider
+    assert ok_audio["fallback_used"] is False
+    assert base64.b64decode(ok_audio["audio_base64"]).startswith(b"RIFF")
+
+    fb_audio = next(m for m in fb_msgs if m["type"] == "audio.reply")
+    assert fb_audio["engine"] == "piper"
+    assert fb_audio["fallback_used"] is True
+    assert len(piper_calls) == 1
+    assert piper_calls[0]["voice_name"] == "en_US-lessac-medium"
+
+    fb_result = next(m for m in fb_msgs if m["type"] == "command.result")
+    assert fb_result["tts_engine"] == "piper"
+    assert fb_result["tts_fallback_used"] is True
+
+
+def test_ws_cloud_tts_offline_port_falls_back_to_local_piper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+    piper_calls = _install_fake_piper(monkeypatch)
+    stt_stub = _StubSpeechHttpServer()
+    llm_stub = _StubLlmServer()
+
+    stt_stub.queue_json(200, {"text": "أهلا", "language": "arabic"})
+    llm_stub.queue_response(200, _chat_text_response("مرحبًا بك."))
+
+    client = TestClient(app)
+    try:
+        with client.websocket_connect(
+            "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+        ) as ws:
+            ws.send_json(
+                {
+                    "type": "config.sync",
+                    "fast_router": {
+                        "provider": "custom",
+                        "model": "router-fast",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-router",
+                    },
+                    "vision_computer_use": {
+                        "provider": "openai",
+                        "model": "gpt-4o",
+                        "base_url": None,
+                        "api_key": "sk-vision",
+                    },
+                    "stt": {
+                        "provider": "groq",
+                        "model": "whisper-large-v3-turbo",
+                        "base_url": stt_stub.base_url,
+                        "api_key": "gsk-stt",
+                    },
+                    "tts": {
+                        "provider": "openai_tts",
+                        "voice": "alloy",
+                        "base_url": _closed_localhost_url(),
+                        "api_key": "sk-openai-offline",
+                    },
+                }
+            )
+            assert ws.receive_json() == {"type": "config.synced"}
+
+            ws.send_json(
+                {
+                    "type": "audio.command_stream",
+                    "id": "aud-offline-tts",
+                    "audio_base64": base64.b64encode(_build_pcm16_samples()).decode("ascii"),
+                }
+            )
+            messages = _drain_audio_command(ws)
+    finally:
+        stt_stub.close()
+        llm_stub.close()
+
+    audio_reply = next(m for m in messages if m["type"] == "audio.reply")
+    assert audio_reply["engine"] == "piper"
+    assert audio_reply["fallback_used"] is True
+    assert audio_reply["voice_id"] == "ar_JO-kareem-medium"
+    assert len(piper_calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("status_or_offline", "expected_code"),
+    [
+        ("missing_key", "stt_not_configured"),
+        (401, "stt_auth_failed"),
+        (429, "stt_rate_limited"),
+        (503, "stt_network_error"),
+        ("closed_port", "stt_network_error"),
+    ],
+)
+def test_ws_cloud_stt_failures_speak_via_local_piper_without_retry_or_replay(
+    monkeypatch: pytest.MonkeyPatch,
+    status_or_offline: int | str,
+    expected_code: str,
+) -> None:
+    import base64
+
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+    piper_calls = _install_fake_piper(monkeypatch)
+    stt_stub = _StubSpeechHttpServer()
+    llm_stub = _StubLlmServer()
+
+    secret_key = "gsk-must-not-leak-stt-key"
+    if isinstance(status_or_offline, int):
+        stt_stub.queue_json(
+            status_or_offline,
+            {"error": {"message": f"failed with key {secret_key}"}},
+        )
+
+    client = TestClient(app)
+    try:
+        with client.websocket_connect(
+            "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+        ) as ws:
+            ws.send_json(
+                {
+                    "type": "config.sync",
+                    "fast_router": {
+                        "provider": "custom",
+                        "model": "router-fast",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-router",
+                    },
+                    "stt": {
+                        "provider": "groq",
+                        "model": "whisper-large-v3-turbo",
+                        "base_url": (
+                            _closed_localhost_url()
+                            if status_or_offline == "closed_port"
+                            else stt_stub.base_url
+                        ),
+                        "api_key": None if status_or_offline == "missing_key" else secret_key,
+                    },
+                    "tts": {"provider": "piper", "voice": "auto"},
+                }
+            )
+            assert ws.receive_json() == {"type": "config.synced"}
+
+            audio_b64 = base64.b64encode(_build_pcm16_samples()).decode("ascii")
+            ws.send_json(
+                {"type": "audio.command_stream", "id": "aud-err", "audio_base64": audio_b64}
+            )
+            err_msgs = _drain_audio_command(ws)
+
+            # Recover STT config and issue a NEW command: verify failed command is never replayed
+            stt_stub.queue_json(200, {"text": "Who created you?", "language": "english"})
+            ws.send_json(
+                {
+                    "type": "config.sync",
+                    "fast_router": {
+                        "provider": "custom",
+                        "model": "router-fast",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-router",
+                    },
+                    "stt": {
+                        "provider": "groq",
+                        "model": "whisper-large-v3-turbo",
+                        "base_url": stt_stub.base_url,
+                        "api_key": secret_key,
+                    },
+                    "tts": {"provider": "piper", "voice": "auto"},
+                }
+            )
+            assert ws.receive_json() == {"type": "config.synced"}
+            ws.send_json(
+                {"type": "audio.command_stream", "id": "aud-next", "audio_base64": audio_b64}
+            )
+            next_msgs = _drain_audio_command(ws)
+    finally:
+        stt_stub.close()
+        llm_stub.close()
+
+    # Router never called for failed STT nor for Fast-Path second command
+    assert len(llm_stub.requests) == 0
+    if isinstance(status_or_offline, int):
+        # 1 failed request + 1 recovered request = zero retries
+        assert len(stt_stub.requests) == 2
+    else:
+        assert len(stt_stub.requests) == 1
+
+    err_result = next(m for m in err_msgs if m["type"] == "command.result")
+    assert err_result["handled_by"] == "error"
+    assert err_result["action"] == "stt_error"
+    assert err_result["error_code"] == expected_code
+    assert err_result["tts_engine"] == "piper"
+    assert secret_key not in err_result["reply"]
+
+    err_audio = next(m for m in err_msgs if m["type"] == "audio.reply")
+    assert err_audio["engine"] == "piper"
+    assert len(piper_calls) == 2
+
+    next_result = next(m for m in next_msgs if m["type"] == "command.result")
+    assert next_result["id"] == "aud-next"
+    assert next_result["action"] == "creator_attribution"
+
+
+def test_piper_tashkeel_diacritizer_restores_arabic_diacritics() -> None:
+    import re
+    from piper_tts.tashkeel import TashkeelDiacritizer
+
+    diacritizer = TashkeelDiacritizer()
+    diacritized = diacritizer("تم فتح التطبيق بنجاح", taskeen_threshold=0.8)
+    assert re.search(r"[\u064B-\u065F]", diacritized) is not None
+
+
+def test_ws_security_abort_cancels_inflight_audio_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import base64
+    import app.main as app_main
+    from app.speech.piper_tts import PiperLocalTts
+    from app.speech.pipeline import SpeechPipeline
+
+    from app.speech.wav_utils import WavAudioClip
+
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+
+    class _HangingSttClient:
+        async def transcribe(self, *args: object, **kwargs: object) -> object:
+            await asyncio.sleep(30)
+            raise AssertionError("should be cancelled")
+
+    monkeypatch.setattr(
+        app_main,
+        "_speech",
+        SpeechPipeline(
+            stt_client=_HangingSttClient(),  # type: ignore[arg-type]
+            piper_tts=PiperLocalTts(
+                synthesizer=lambda t, v: WavAudioClip(
+                    wav_bytes=_make_stub_wav(), sample_rate=22_050, channels=1
+                )
+            ),
+        ),
+    )
+
+    client = TestClient(app)
+    with client.websocket_connect(
+        "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+    ) as ws:
+        ws.send_json(
+            {
+                "type": "audio.command_stream",
+                "id": "aud-abort",
+                "audio_base64": base64.b64encode(_build_pcm16_samples()).decode("ascii"),
+            }
+        )
+        # Receive initial listening update
+        first_msg = ws.receive_json()
+        assert first_msg == {
+            "type": "ui.state_update",
+            "state": "listening",
+            "transcript": "",
+            "detail": "Transcribing...",
+        }
+
+        ws.send_json({"type": "security.abort", "id": "abort-aud-1", "reason": "kill_switch"})
+        standby_msg = ws.receive_json()
+        abort_result = ws.receive_json()
+        assert standby_msg["type"] == "ui.state_update"
+        assert standby_msg["state"] == "standby"
+        assert abort_result["type"] == "command.result"
+        assert abort_result["id"] == "abort-aud-1"
+        assert abort_result["aborted"] is True
+
+
+def test_ws_english_dominant_code_switched_prefers_en_despite_arabic_whisper_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+    piper_calls = _install_fake_piper(monkeypatch)
+    stt_stub = _StubSpeechHttpServer()
+    llm_stub = _StubLlmServer()
+
+    stt_stub.queue_json(
+        200,
+        {
+            "text": "Open Safari and check my calendar من فضلك",
+            "language": "arabic",
+        },
+    )
+    llm_stub.queue_response(200, _chat_text_response("Opening Safari now."))
+
+    client = TestClient(app)
+    try:
+        with client.websocket_connect(
+            "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+        ) as ws:
+            ws.send_json(
+                {
+                    "type": "config.sync",
+                    "fast_router": {
+                        "provider": "custom",
+                        "model": "router-fast",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-router",
+                    },
+                    "stt": {
+                        "provider": "groq",
+                        "model": "whisper-large-v3-turbo",
+                        "base_url": stt_stub.base_url,
+                        "api_key": "gsk-stt",
+                    },
+                    "tts": {"provider": "piper", "voice": "auto"},
+                }
+            )
+            assert ws.receive_json() == {"type": "config.synced"}
+
+            ws.send_json(
+                {
+                    "type": "audio.command_stream",
+                    "id": "aud-en-dom",
+                    "audio_base64": base64.b64encode(_build_pcm16_samples()).decode("ascii"),
+                }
+            )
+            messages = _drain_audio_command(ws)
+    finally:
+        stt_stub.close()
+        llm_stub.close()
+
+    assert len(piper_calls) == 1
+    assert piper_calls[0]["voice_name"] == "en_US-lessac-medium"
+    result = next(m for m in messages if m["type"] == "command.result")
+    assert result["language"] == "en"
+
+
+def test_ws_unexpected_piper_error_does_not_hang_ipc_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+    import app.main as app_main
+    from app.speech.piper_tts import PiperLocalTts
+    from app.speech.pipeline import SpeechPipeline
+    from app.speech.wav_utils import WavAudioClip
+
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+
+    def _exploding_synth(text: str, voice_name: str) -> WavAudioClip:
+        raise OSError("onnxruntime shared library failed to load")
+
+    monkeypatch.setattr(
+        app_main,
+        "_speech",
+        SpeechPipeline(piper_tts=PiperLocalTts(synthesizer=_exploding_synth)),
+    )
+    stt_stub = _StubSpeechHttpServer()
+    stt_stub.queue_json(200, {"text": "Who created you?", "language": "english"})
+
+    client = TestClient(app)
+    try:
+        with client.websocket_connect(
+            "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+        ) as ws:
+            ws.send_json(
+                {
+                    "type": "config.sync",
+                    "stt": {
+                        "provider": "groq",
+                        "model": "whisper-large-v3-turbo",
+                        "base_url": stt_stub.base_url,
+                        "api_key": "gsk-stt",
+                    },
+                    "tts": {"provider": "piper", "voice": "auto"},
+                }
+            )
+            assert ws.receive_json() == {"type": "config.synced"}
+
+            ws.send_json(
+                {
+                    "type": "audio.command_stream",
+                    "id": "aud-piper-err",
+                    "audio_base64": base64.b64encode(_build_pcm16_samples()).decode("ascii"),
+                }
+            )
+            messages = _drain_audio_command(ws)
+    finally:
+        stt_stub.close()
+
+    assert not any(m["type"] == "audio.reply" for m in messages)
+    result = next(m for m in messages if m["type"] == "command.result")
+    assert result["id"] == "aud-piper-err"
+    assert "Abdelhamid Alm-eldeen" in result["reply"]
+    assert messages[-1]["type"] == "ui.state_update"
+    assert messages[-1]["state"] == "standby"
+
+
+def test_ws_arabic_with_multiword_english_app_prefers_arabic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+    piper_calls = _install_fake_piper(monkeypatch)
+    stt_stub = _StubSpeechHttpServer()
+    llm_stub = _StubLlmServer()
+
+    # 1) Equal Arabic/Latin words ("افتح Safari") with Whisper guessing "english"
+    stt_stub.queue_json(200, {"text": "افتح Safari", "language": "english"})
+    llm_stub.queue_response(
+        200, _chat_tool_call_response("open_application", {"app_name": "Safari"})
+    )
+
+    # 2) Multi-word English app name in an Arabic Command ("افتح Visual Studio Code")
+    stt_stub.queue_json(
+        200, {"text": "افتح Visual Studio Code", "language": "english"}
+    )
+    llm_stub.queue_response(
+        200,
+        _chat_tool_call_response(
+            "open_application", {"app_name": "Visual Studio Code"}
+        ),
+    )
+
+    client = TestClient(app)
+    try:
+        with client.websocket_connect(
+            "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+        ) as ws:
+            ws.send_json(
+                {
+                    "type": "config.sync",
+                    "fast_router": {
+                        "provider": "custom",
+                        "model": "router-fast",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-router",
+                    },
+                    "stt": {
+                        "provider": "groq",
+                        "model": "whisper-large-v3-turbo",
+                        "base_url": stt_stub.base_url,
+                        "api_key": "gsk-stt",
+                    },
+                    "tts": {"provider": "piper", "voice": "auto"},
+                }
+            )
+            assert ws.receive_json() == {"type": "config.synced"}
+
+            payload_b64 = base64.b64encode(_build_pcm16_samples()).decode("ascii")
+            ws.send_json(
+                {"type": "audio.command_stream", "id": "aud-tie-ar", "audio_base64": payload_b64}
+            )
+            tie_msgs = _drain_audio_command(ws)
+
+            ws.send_json(
+                {"type": "audio.command_stream", "id": "aud-vscode-ar", "audio_base64": payload_b64}
+            )
+            vscode_msgs = _drain_audio_command(ws)
+    finally:
+        stt_stub.close()
+        llm_stub.close()
+
+    tie_result = next(m for m in tie_msgs if m["type"] == "command.result")
+    assert tie_result["language"] == "ar"
+    assert tie_result["reply"] == "جاري تنفيذ الأمر."
+    assert piper_calls[0]["voice_name"] == "ar_JO-kareem-medium"
+
+    vscode_result = next(m for m in vscode_msgs if m["type"] == "command.result")
+    assert vscode_result["language"] == "ar"
+    assert vscode_result["reply"] == "جاري تنفيذ الأمر."
+    assert piper_calls[1]["voice_name"] == "ar_JO-kareem-medium"
+
+
+def test_piper_local_tts_resolves_voices_dir_and_raises_clear_error_when_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    from app.speech.config import SpeechError
+    from app.speech.piper_tts import PiperLocalTts, resolve_voices_dir
+
+    custom_dir = tmp_path / "voices"
+    custom_dir.mkdir()
+    monkeypatch.setenv("ULTRON_PIPER_VOICES_DIR", str(custom_dir))
+    assert resolve_voices_dir() == custom_dir
+
+    tts = PiperLocalTts(voices_dir=custom_dir)
+    with pytest.raises(SpeechError) as exc_info:
+        asyncio.run(tts.synthesize("Hello ULTRON", language="en"))
+    assert exc_info.value.code == "tts_error"
+    assert "en_US-lessac-medium" in exc_info.value.detail
+
+    # Having .onnx without .onnx.json must also raise SpeechError instead of FileNotFoundError
+    (custom_dir / "en_US-lessac-medium.onnx").write_bytes(b"not-a-model")
+    with pytest.raises(SpeechError) as missing_cfg_exc:
+        asyncio.run(tts.synthesize("Hello ULTRON", language="en"))
+    assert missing_cfg_exc.value.code == "tts_error"
+
+
+
+
 
 

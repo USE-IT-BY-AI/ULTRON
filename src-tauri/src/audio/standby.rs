@@ -1,7 +1,8 @@
 use super::capture::{AudioInputAdapter, AudioInputStream, MonoResampler16k};
 use super::mel::OWW_CHUNK_SAMPLES;
-use super::onnx::{VadDetector, WakeWordDetector, VAD_FRAME_SAMPLES};
 use super::preroll::{f32_to_i16_pcm, PreRollRingBuffer, DEFAULT_PREROLL_SAMPLES};
+use super::vad::{VadDetector, VAD_FRAME_SAMPLES};
+use super::wakeword::WakeWordDetector;
 use super::{AudioError, PostVadAudioBuffer};
 use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::{HeapCons, HeapRb};
@@ -17,11 +18,31 @@ pub enum CommandTrigger {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscardReason {
+    TooShort,
+    NoSpeechTimeout,
+    InvalidBuffer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StandbyListeningMode {
     Standby,
     CapturingWakeCommand,
     CapturingPushToTalk,
     Paused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestingMode {
+    Standby,
+    Paused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapturePhase {
+    Idle,
+    CapturingWakeCommand,
+    CapturingPushToTalk,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -34,8 +55,9 @@ pub enum StandbyAudioEvent {
         buffer: PostVadAudioBuffer,
         trigger: CommandTrigger,
     },
-    CaptureDiscardedTooShort {
+    CaptureDiscarded {
         trigger: CommandTrigger,
+        reason: DiscardReason,
     },
 }
 
@@ -50,6 +72,7 @@ pub struct StandbyAudioConfig {
     pub no_speech_timeout_frames: usize,
     pub min_command_samples: usize,
     pub max_command_samples: usize,
+    pub wake_word_available: bool,
 }
 
 impl Default for StandbyAudioConfig {
@@ -64,6 +87,7 @@ impl Default for StandbyAudioConfig {
             no_speech_timeout_frames: 125,       // ~4.0 s if no command follows wake word
             min_command_samples: 3_200,          // 200 ms
             max_command_samples: 15 * 16_000,    // 15 s
+            wake_word_available: true,
         }
     }
 }
@@ -72,8 +96,8 @@ pub struct StandbyAudioMachine {
     config: StandbyAudioConfig,
     vad: Box<dyn VadDetector>,
     wake_word: Box<dyn WakeWordDetector>,
-    mode: StandbyListeningMode,
-    paused: bool,
+    resting: RestingMode,
+    phase: CapturePhase,
     pre_roll: PreRollRingBuffer,
     vad_pending: Vec<f32>,
     wakeword_pending: Vec<f32>,
@@ -92,12 +116,17 @@ impl StandbyAudioMachine {
         wake_word: Box<dyn WakeWordDetector>,
     ) -> Self {
         let pre_roll = PreRollRingBuffer::new(config.pre_roll_samples);
+        let resting = if config.wake_word_available {
+            RestingMode::Standby
+        } else {
+            RestingMode::Paused
+        };
         Self {
             config,
             vad,
             wake_word,
-            mode: StandbyListeningMode::Standby,
-            paused: false,
+            resting,
+            phase: CapturePhase::Idle,
             pre_roll,
             vad_pending: Vec::with_capacity(VAD_FRAME_SAMPLES * 2),
             wakeword_pending: Vec::with_capacity(OWW_CHUNK_SAMPLES * 4),
@@ -111,28 +140,31 @@ impl StandbyAudioMachine {
     }
 
     pub fn mode(&self) -> StandbyListeningMode {
-        self.mode
+        match self.phase {
+            CapturePhase::CapturingWakeCommand => StandbyListeningMode::CapturingWakeCommand,
+            CapturePhase::CapturingPushToTalk => StandbyListeningMode::CapturingPushToTalk,
+            CapturePhase::Idle => match self.resting {
+                RestingMode::Standby => StandbyListeningMode::Standby,
+                RestingMode::Paused => StandbyListeningMode::Paused,
+            },
+        }
     }
 
     pub fn is_paused(&self) -> bool {
-        self.paused
+        self.resting == RestingMode::Paused
+    }
+
+    pub fn wake_word_available(&self) -> bool {
+        self.config.wake_word_available
     }
 
     pub fn pre_roll_len(&self) -> usize {
         self.pre_roll.len()
     }
 
-    fn resting_mode(&self) -> StandbyListeningMode {
-        if self.paused {
-            StandbyListeningMode::Paused
-        } else {
-            StandbyListeningMode::Standby
-        }
-    }
-
-    fn transition_to_resting_mode(&mut self) {
+    fn return_to_resting(&mut self) {
         self.reset_detectors();
-        self.mode = self.resting_mode();
+        self.phase = CapturePhase::Idle;
     }
 
     fn append_bounded_command_samples(&mut self, samples: &[f32]) {
@@ -146,42 +178,52 @@ impl StandbyAudioMachine {
         }
     }
 
-    pub fn set_paused(&mut self, paused: bool) {
-        self.paused = paused;
-        self.transition_to_resting_mode();
+    pub fn set_paused(&mut self, paused: bool) -> Result<(), AudioError> {
+        if !paused && !self.config.wake_word_available {
+            return Err(AudioError::Capture(
+                "Wake Word models are unavailable; use Push-to-Talk".to_string(),
+            ));
+        }
+        self.resting = if paused {
+            RestingMode::Paused
+        } else {
+            RestingMode::Standby
+        };
+        self.return_to_resting();
+        Ok(())
     }
 
     pub fn begin_push_to_talk(&mut self) -> Vec<StandbyAudioEvent> {
-        if self.mode == StandbyListeningMode::CapturingPushToTalk {
+        if self.phase == CapturePhase::CapturingPushToTalk {
             return Vec::new();
         }
         self.reset_detectors();
-        self.mode = StandbyListeningMode::CapturingPushToTalk;
+        self.phase = CapturePhase::CapturingPushToTalk;
         vec![StandbyAudioEvent::PushToTalkStarted]
     }
 
     pub fn end_push_to_talk(&mut self) -> Vec<StandbyAudioEvent> {
-        if self.mode != StandbyListeningMode::CapturingPushToTalk {
+        if self.phase != CapturePhase::CapturingPushToTalk {
             return Vec::new();
         }
         let event = self.finalize_command(CommandTrigger::PushToTalk);
-        self.transition_to_resting_mode();
+        self.return_to_resting();
         vec![event]
     }
 
     pub fn abort_active_capture(&mut self) {
-        self.transition_to_resting_mode();
+        self.return_to_resting();
     }
 
     pub fn push_16khz_samples(
         &mut self,
         samples: &[f32],
     ) -> Result<Vec<StandbyAudioEvent>, AudioError> {
-        if samples.is_empty() || self.mode == StandbyListeningMode::Paused {
+        if samples.is_empty() || self.mode() == StandbyListeningMode::Paused {
             return Ok(Vec::new());
         }
 
-        if self.mode == StandbyListeningMode::CapturingPushToTalk {
+        if self.phase == CapturePhase::CapturingPushToTalk {
             self.append_bounded_command_samples(samples);
             return Ok(Vec::new());
         }
@@ -191,7 +233,7 @@ impl StandbyAudioMachine {
 
         while self.vad_pending.len() >= VAD_FRAME_SAMPLES {
             let frame: Vec<f32> = self.vad_pending.drain(..VAD_FRAME_SAMPLES).collect();
-            match self.mode {
+            match self.mode() {
                 StandbyListeningMode::Standby => {
                     self.process_standby_frame(&frame, &mut events)?;
                 }
@@ -251,7 +293,7 @@ impl StandbyAudioMachine {
                 self.silence_frames_in_command = 0;
                 self.frames_before_command_speech = 0;
                 self.wake_word.reset();
-                self.mode = StandbyListeningMode::CapturingWakeCommand;
+                self.phase = CapturePhase::CapturingWakeCommand;
                 break;
             }
         }
@@ -283,13 +325,14 @@ impl StandbyAudioMachine {
             && self.silence_frames_in_command >= self.config.end_of_speech_silence_frames;
 
         if timed_out_waiting_for_command {
-            events.push(StandbyAudioEvent::CaptureDiscardedTooShort {
+            events.push(StandbyAudioEvent::CaptureDiscarded {
                 trigger: CommandTrigger::WakeWord,
+                reason: DiscardReason::NoSpeechTimeout,
             });
-            self.transition_to_resting_mode();
+            self.return_to_resting();
         } else if reached_max || reached_eos {
             events.push(self.finalize_command(CommandTrigger::WakeWord));
-            self.transition_to_resting_mode();
+            self.return_to_resting();
         }
 
         Ok(())
@@ -298,13 +341,24 @@ impl StandbyAudioMachine {
     fn finalize_command(&mut self, trigger: CommandTrigger) -> StandbyAudioEvent {
         let raw = std::mem::take(&mut self.command_samples);
         if raw.len() < self.config.min_command_samples {
-            return StandbyAudioEvent::CaptureDiscardedTooShort { trigger };
+            return StandbyAudioEvent::CaptureDiscarded {
+                trigger,
+                reason: DiscardReason::TooShort,
+            };
         }
         let pcm_i16 = f32_to_i16_pcm(&raw);
-        // Voiceprint score verification is introduced in #18; Push-to-Talk always bypasses it.
-        match PostVadAudioBuffer::from_i16_mono_16khz(&pcm_i16, 1.0) {
+        // Push-to-Talk is explicitly Voiceprint-exempt (ADR-0001); Wake Word commands start at
+        // unverified 0.0 until WeSpeaker CAM++ scoring is wired in #18.
+        let voiceprint_score = match trigger {
+            CommandTrigger::PushToTalk => 1.0,
+            CommandTrigger::WakeWord => 0.0,
+        };
+        match PostVadAudioBuffer::from_i16_mono_16khz(&pcm_i16, voiceprint_score) {
             Ok(buffer) => StandbyAudioEvent::CommandCaptured { buffer, trigger },
-            Err(_) => StandbyAudioEvent::CaptureDiscardedTooShort { trigger },
+            Err(_) => StandbyAudioEvent::CaptureDiscarded {
+                trigger,
+                reason: DiscardReason::InvalidBuffer,
+            },
         }
     }
 
@@ -446,15 +500,12 @@ impl StandbyAudioRuntime {
 
     pub fn set_paused(&self, paused: bool) -> Result<(), AudioError> {
         let mut guard = self.shared.lock().map_err(|_| AudioError::LockPoisoned)?;
+        guard.machine.set_paused(paused)?;
         if paused {
             // Drop the hardware input stream immediately to extinguish the macOS orange mic dot.
             guard.active_stream = None;
-            guard.machine.set_paused(true);
-        } else {
-            guard.machine.set_paused(false);
-            if guard.active_stream.is_none() {
-                guard.active_stream = Some(Self::open_audio_stream(&*self.adapter)?);
-            }
+        } else if guard.active_stream.is_none() {
+            guard.active_stream = Some(Self::open_audio_stream(&*self.adapter)?);
         }
         Ok(())
     }
@@ -525,6 +576,7 @@ impl Drop for StandbyAudioRuntime {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::FakeAudioInputAdapter;
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -620,7 +672,7 @@ mod tests {
         assert_eq!(machine.mode(), StandbyListeningMode::CapturingWakeCommand);
 
         // 2.5 Brief pause shorter than EOS silence threshold must NOT end capture
-        let brief_pause = vec![0.0f32; 1_536]; // 3 frames < end_of_speech_silence_frames (4)
+        let brief_pause = vec![0.0f32; 1_536];
         assert!(machine
             .push_16khz_samples(&brief_pause)
             .expect("brief pause")
@@ -640,10 +692,10 @@ mod tests {
                 e,
                 StandbyAudioEvent::CommandCaptured {
                     trigger: CommandTrigger::WakeWord,
-                    ..
-                }
+                    buffer,
+                } if buffer.voiceprint_score == 0.0
             )),
-            "expected CommandCaptured(WakeWord), got {eos_events:?}"
+            "expected CommandCaptured(WakeWord) with unverified score 0.0, got {eos_events:?}"
         );
     }
 
@@ -680,8 +732,9 @@ mod tests {
             .expect("silence timeout");
         assert!(silence.iter().any(|e| matches!(
             e,
-            StandbyAudioEvent::CaptureDiscardedTooShort {
-                trigger: CommandTrigger::WakeWord
+            StandbyAudioEvent::CaptureDiscarded {
+                trigger: CommandTrigger::WakeWord,
+                reason: DiscardReason::NoSpeechTimeout,
             }
         )));
         assert_eq!(machine.mode(), StandbyListeningMode::Standby);
@@ -689,49 +742,7 @@ mod tests {
 
     #[test]
     fn paused_runtime_releases_mic_stream_and_allows_push_to_talk_capture() {
-        struct FakeStream {
-            active_count: Arc<AtomicUsize>,
-        }
-        impl AudioInputStream for FakeStream {}
-        impl Drop for FakeStream {
-            fn drop(&mut self) {
-                self.active_count.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
-
-        struct FakeAudioAdapter {
-            active_count: Arc<AtomicUsize>,
-            open_count: Arc<AtomicUsize>,
-            sink: Mutex<Option<super::super::capture::AudioSampleSink>>,
-        }
-        impl AudioInputAdapter for FakeAudioAdapter {
-            fn open_input_stream(
-                &self,
-                on_interleaved_f32: super::super::capture::AudioSampleSink,
-            ) -> Result<(super::super::capture::AudioInputFormat, Box<dyn AudioInputStream>), AudioError>
-            {
-                self.open_count.fetch_add(1, Ordering::SeqCst);
-                self.active_count.fetch_add(1, Ordering::SeqCst);
-                *self.sink.lock().unwrap() = Some(on_interleaved_f32);
-                Ok((
-                    super::super::capture::AudioInputFormat {
-                        sample_rate: 16_000,
-                        channels: 1,
-                    },
-                    Box::new(FakeStream {
-                        active_count: self.active_count.clone(),
-                    }),
-                ))
-            }
-        }
-
-        let active_count = Arc::new(AtomicUsize::new(0));
-        let open_count = Arc::new(AtomicUsize::new(0));
-        let adapter = Arc::new(FakeAudioAdapter {
-            active_count: active_count.clone(),
-            open_count: open_count.clone(),
-            sink: Mutex::new(None),
-        });
+        let adapter = Arc::new(FakeAudioInputAdapter::new());
 
         let machine = StandbyAudioMachine::new(
             StandbyAudioConfig {
@@ -760,34 +771,54 @@ mod tests {
         )
         .expect("start standby runtime");
 
-        assert_eq!(active_count.load(Ordering::SeqCst), 1);
+        assert_eq!(adapter.active_streams(), 1);
 
         // Pausing tears down mic stream completely
         runtime.set_paused(true).expect("pause runtime");
-        assert_eq!(active_count.load(Ordering::SeqCst), 0);
+        assert_eq!(adapter.active_streams(), 0);
 
         // Push-to-Talk while paused temporarily opens stream, captures, then releases mic again
         runtime.begin_push_to_talk().expect("begin PTT while paused");
-        assert_eq!(active_count.load(Ordering::SeqCst), 1);
-        {
-            let mut guard = adapter.sink.lock().unwrap();
-            let sink = guard.as_mut().expect("active PTT sink");
-            sink(&vec![0.25f32; 1_024]);
-        }
+        assert_eq!(adapter.active_streams(), 1);
+        adapter.push_samples(&vec![0.25f32; 1_024]);
         runtime.end_push_to_talk().expect("end PTT while paused");
-        assert_eq!(active_count.load(Ordering::SeqCst), 0);
+        assert_eq!(adapter.active_streams(), 0);
 
         let events = captured.lock().unwrap().clone();
         assert!(events.iter().any(|e| matches!(
             e,
             StandbyAudioEvent::CommandCaptured {
                 trigger: CommandTrigger::PushToTalk,
-                ..
-            }
+                buffer,
+            } if buffer.voiceprint_score == 1.0
         )));
 
         // Resuming from Paused reopens the continuous Standby microphone stream
         runtime.set_paused(false).expect("resume standby");
-        assert_eq!(active_count.load(Ordering::SeqCst), 1);
+        assert_eq!(adapter.active_streams(), 1);
+    }
+
+    #[test]
+    fn runtime_refuses_resume_when_wake_word_models_unavailable() {
+        let adapter = Arc::new(FakeAudioInputAdapter::new());
+        let machine = StandbyAudioMachine::new(
+            StandbyAudioConfig {
+                wake_word_available: false,
+                min_command_samples: 512,
+                ..Default::default()
+            },
+            Box::new(super::super::vad::NoopVadDetector),
+            Box::new(super::super::wakeword::NoopWakeWordDetector),
+        );
+
+        let runtime = StandbyAudioRuntime::start(adapter.clone(), machine, |_| {})
+            .expect("start PTT-only runtime");
+        assert_eq!(adapter.active_streams(), 0);
+
+        let err = runtime
+            .set_paused(false)
+            .expect_err("cannot resume Standby without Wake Word models");
+        assert!(matches!(err, AudioError::Capture(_)));
+        assert_eq!(adapter.active_streams(), 0);
     }
 }

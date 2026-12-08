@@ -8,24 +8,29 @@ use tauri::{AppHandle, Manager, WebviewWindowBuilder};
 
 struct TrayPauseItem(MenuItem<tauri::Wry>);
 
+fn tray_labels(state: UltronState) -> (&'static str, &'static str) {
+    let tooltip = match state {
+        UltronState::Standby => "ULTRON — Standby",
+        UltronState::Listening => "ULTRON — Listening",
+        UltronState::Thinking => "ULTRON — Thinking",
+        UltronState::Acting => "ULTRON — Acting",
+        UltronState::Paused => "ULTRON — Paused",
+    };
+    let pause_text = if state == UltronState::Paused {
+        "Resume Listening"
+    } else {
+        "Pause Listening"
+    };
+    (tooltip, pause_text)
+}
+
 pub fn update_tray_tooltip(app: &AppHandle, state: UltronState) {
+    let (tooltip, pause_text) = tray_labels(state);
     if let Some(tray) = app.tray_by_id("ultron-tray") {
-        let label = match state {
-            UltronState::Standby => "ULTRON — Standby",
-            UltronState::Listening => "ULTRON — Listening",
-            UltronState::Thinking => "ULTRON — Thinking",
-            UltronState::Acting => "ULTRON — Acting",
-            UltronState::Paused => "ULTRON — Paused",
-        };
-        let _ = tray.set_tooltip(Some(label));
+        let _ = tray.set_tooltip(Some(tooltip));
     }
     if let Some(pause_item) = app.try_state::<TrayPauseItem>() {
-        let text = if state == UltronState::Paused {
-            "Resume Listening"
-        } else {
-            "Pause Listening"
-        };
-        let _ = pause_item.0.set_text(text);
+        let _ = pause_item.0.set_text(pause_text);
     }
 }
 
@@ -75,17 +80,7 @@ fn open_settings_window(app: &AppHandle) -> tauri::Result<()> {
 }
 
 pub fn setup_tray(app: &tauri::App, host: Arc<UltronHost>) -> tauri::Result<()> {
-    let initial_state = host.current_state().state;
-    let initial_pause_text = if initial_state == UltronState::Paused {
-        "Resume Listening"
-    } else {
-        "Pause Listening"
-    };
-    let initial_tooltip = if initial_state == UltronState::Paused {
-        "ULTRON — Paused"
-    } else {
-        "ULTRON — Standby"
-    };
+    let (initial_tooltip, initial_pause_text) = tray_labels(host.current_state().state);
 
     let test_en =
         MenuItemBuilder::with_id("test_en", "Test Command (EN): Who created you?").build(app)?;

@@ -1,8 +1,10 @@
 pub mod capture;
 pub mod mel;
-pub mod onnx;
+pub mod ort_support;
 pub mod preroll;
 pub mod standby;
+pub mod vad;
+pub mod wakeword;
 
 use std::fmt;
 use std::fs;
@@ -270,11 +272,67 @@ impl AudioOutputAdapter for MacOsAudioOutputAdapter {
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use super::capture::{AudioInputAdapter, AudioInputFormat, AudioInputStream, AudioSampleSink};
     use super::*;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
-        Condvar,
+        Arc, Condvar,
     };
+
+    struct FakeInputStreamHandle {
+        active_count: Arc<AtomicUsize>,
+    }
+
+    impl AudioInputStream for FakeInputStreamHandle {}
+
+    impl Drop for FakeInputStreamHandle {
+        fn drop(&mut self) {
+            self.active_count.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) struct FakeAudioInputAdapter {
+        active_count: Arc<AtomicUsize>,
+        sink: Mutex<Option<AudioSampleSink>>,
+    }
+
+    impl FakeAudioInputAdapter {
+        pub(crate) fn new() -> Self {
+            Self {
+                active_count: Arc::new(AtomicUsize::new(0)),
+                sink: Mutex::new(None),
+            }
+        }
+
+        pub(crate) fn active_streams(&self) -> usize {
+            self.active_count.load(Ordering::SeqCst)
+        }
+
+        pub(crate) fn push_samples(&self, samples: &[f32]) {
+            if let Some(sink) = self.sink.lock().unwrap().as_mut() {
+                sink(samples);
+            }
+        }
+    }
+
+    impl AudioInputAdapter for FakeAudioInputAdapter {
+        fn open_input_stream(
+            &self,
+            on_interleaved_f32: AudioSampleSink,
+        ) -> Result<(AudioInputFormat, Box<dyn AudioInputStream>), AudioError> {
+            self.active_count.fetch_add(1, Ordering::SeqCst);
+            *self.sink.lock().unwrap() = Some(on_interleaved_f32);
+            Ok((
+                AudioInputFormat {
+                    sample_rate: COMMAND_SAMPLE_RATE_HZ,
+                    channels: u16::from(COMMAND_CHANNELS),
+                },
+                Box::new(FakeInputStreamHandle {
+                    active_count: self.active_count.clone(),
+                }),
+            ))
+        }
+    }
 
     pub(crate) struct RecordingAudioOutputAdapter {
         clips: Mutex<Vec<Vec<u8>>>,

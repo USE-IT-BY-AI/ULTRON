@@ -17,14 +17,6 @@ impl PreRollRingBuffer {
         }
     }
 
-    pub fn two_seconds_16khz() -> Self {
-        Self::new(DEFAULT_PREROLL_SAMPLES)
-    }
-
-    pub fn capacity(&self) -> usize {
-        self.capacity
-    }
-
     pub fn len(&self) -> usize {
         self.samples.len()
     }
@@ -88,7 +80,6 @@ mod tests {
     #[test]
     fn preroll_retains_latest_two_seconds_in_chronological_order() {
         let mut preroll = PreRollRingBuffer::new(5);
-        assert_eq!(preroll.capacity(), 5);
         assert!(preroll.is_empty());
 
         preroll.push(&[0.1, 0.2, 0.3]);
@@ -101,8 +92,6 @@ mod tests {
 
         preroll.clear();
         assert!(preroll.is_empty());
-
-        let default_buf = PreRollRingBuffer::two_seconds_16khz();
-        assert_eq!(default_buf.capacity(), 32_000);
+        assert_eq!(DEFAULT_PREROLL_SAMPLES, 32_000);
     }
 }

@@ -1,5 +1,6 @@
 use super::ptt::{
-    HidEventCallback, HidEventSource, HidInputAdapter, HidKeyEvent, HidListenerHandle, SafetyError,
+    HidEventCallback, HidEventSource, HidInputAdapter, HidKeyEvent, HidKeyUsage, HidListenerHandle,
+    SafetyError,
 };
 use core_foundation_sys::array::{kCFTypeArrayCallBacks, CFArrayCreate, CFArrayRef};
 use core_foundation_sys::base::{kCFAllocatorDefault, CFAllocatorRef, CFRelease, CFTypeRef};
@@ -132,8 +133,7 @@ unsafe extern "C" fn hid_input_value_callback(
 
     let callback = &*(context as *const HidEventCallback);
     callback(HidKeyEvent {
-        usage_page,
-        usage,
+        key: HidKeyUsage { usage_page, usage },
         pressed,
         source: HidEventSource::PhysicalHid,
     });

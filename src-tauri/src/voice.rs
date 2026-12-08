@@ -1,11 +1,10 @@
 use crate::audio::capture::{AudioInputAdapter, CpalAudioInputAdapter};
-use crate::audio::onnx::{
-    NoopVadDetector, NoopWakeWordDetector, OpenWakeWordDetector, SileroVadV5, StandbyModelPaths,
-    VadDetector, WakeWordDetector,
-};
+use crate::audio::ort_support::StandbyModelPaths;
 use crate::audio::standby::{
     StandbyAudioConfig, StandbyAudioEvent, StandbyAudioMachine, StandbyAudioRuntime,
 };
+use crate::audio::vad::{NoopVadDetector, SileroVadV5, VadDetector};
+use crate::audio::wakeword::{NoopWakeWordDetector, OpenWakeWordDetector, WakeWordDetector};
 use crate::audio::{AudioError, PostVadAudioBuffer};
 use crate::host::{NoopAudioCaptureController, UltronHost};
 #[cfg(target_os = "macos")]
@@ -56,7 +55,7 @@ pub struct VoicePipelineOptions {
 }
 
 enum VoiceDispatchJob {
-    PrewarmSidecar,
+    BeginListeningAndPrewarm(&'static str),
     IssueAudioCommand(PostVadAudioBuffer),
     CancelListening,
     Shutdown,
@@ -84,8 +83,8 @@ impl VoicePipeline {
             .spawn(move || {
                 while let Ok(job) = job_rx.recv() {
                     match job {
-                        VoiceDispatchJob::PrewarmSidecar => {
-                            let _ = dispatch_host.prewarm_sidecar();
+                        VoiceDispatchJob::BeginListeningAndPrewarm(detail) => {
+                            let _ = dispatch_host.begin_voice_listening_and_prewarm(detail);
                         }
                         VoiceDispatchJob::IssueAudioCommand(buffer) => {
                             let _ = dispatch_host.issue_audio_command(buffer);
@@ -99,13 +98,10 @@ impl VoicePipeline {
             })
             .map_err(|e| AudioError::Capture(format!("failed to spawn voice dispatch thread: {e}")))?;
 
-        let mut machine = StandbyAudioMachine::new(
-            options.audio_config,
-            options.vad,
-            options.wake_word,
-        );
+        let mut machine =
+            StandbyAudioMachine::new(options.audio_config, options.vad, options.wake_word);
         if options.start_paused {
-            machine.set_paused(true);
+            let _ = machine.set_paused(true);
         }
 
         let event_host = host.clone();
@@ -115,17 +111,21 @@ impl VoicePipeline {
             machine,
             move |event| match event {
                 StandbyAudioEvent::WakeWordDetected { .. } => {
-                    let _ = event_host.begin_voice_listening("Listening...");
-                    let _ = event_tx.send(VoiceDispatchJob::PrewarmSidecar);
+                    let _ = event_host.interrupt_if_command_active();
+                    let _ = event_tx.send(VoiceDispatchJob::BeginListeningAndPrewarm(
+                        "Listening...",
+                    ));
                 }
                 StandbyAudioEvent::PushToTalkStarted => {
-                    let _ = event_host.begin_voice_listening("Push-to-Talk...");
-                    let _ = event_tx.send(VoiceDispatchJob::PrewarmSidecar);
+                    let _ = event_host.interrupt_if_command_active();
+                    let _ = event_tx.send(VoiceDispatchJob::BeginListeningAndPrewarm(
+                        "Push-to-Talk...",
+                    ));
                 }
                 StandbyAudioEvent::CommandCaptured { buffer, .. } => {
                     let _ = event_tx.send(VoiceDispatchJob::IssueAudioCommand(buffer));
                 }
-                StandbyAudioEvent::CaptureDiscardedTooShort { .. } => {
+                StandbyAudioEvent::CaptureDiscarded { .. } => {
                     let _ = event_tx.send(VoiceDispatchJob::CancelListening);
                 }
             },
@@ -175,7 +175,7 @@ impl VoicePipeline {
         host: Arc<UltronHost>,
         resource_dir: Option<&Path>,
     ) -> Result<Self, VoiceError> {
-        let (vad, wake_word, start_paused): (
+        let (vad, wake_word, models_present): (
             Box<dyn VadDetector>,
             Box<dyn WakeWordDetector>,
             bool,
@@ -185,13 +185,18 @@ impl VoicePipeline {
                 &paths.speech_embedding,
                 &paths.wakeword_classifier,
             )?;
-            (Box::new(vad), Box::new(wake), false)
+            (Box::new(vad), Box::new(wake), true)
         } else {
             eprintln!(
                 "ULTRON standby ONNX models not found in assets/models; starting in Paused (Push-to-Talk-only) mode so the microphone stays released until Wake Word models are installed."
             );
-            (Box::new(NoopVadDetector), Box::new(NoopWakeWordDetector), true)
+            (Box::new(NoopVadDetector), Box::new(NoopWakeWordDetector), false)
         };
+
+        // ADR-0001: Wake Word requires enrolled Voiceprint verification (wired in #18).
+        // Until enrollment & CAM++ verification exist, Wake Word stays paused so only
+        // Push-to-Talk captures commands.
+        let start_paused = true;
 
         let audio_adapter = Arc::new(CpalAudioInputAdapter);
         #[cfg(target_os = "macos")]
@@ -209,7 +214,10 @@ impl VoicePipeline {
             VoicePipelineOptions {
                 vad,
                 wake_word,
-                audio_config: StandbyAudioConfig::default(),
+                audio_config: StandbyAudioConfig {
+                    wake_word_available: models_present,
+                    ..Default::default()
+                },
                 ptt_hotkey: PushToTalkHotkey::default(),
                 start_paused,
             },
@@ -236,18 +244,22 @@ impl Drop for VoicePipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::capture::{AudioInputFormat, AudioInputStream, AudioSampleSink};
-    use crate::audio::onnx::{VadDetector, WakeWordDetector};
+    use crate::audio::test_support::{FakeAudioInputAdapter, RecordingAudioOutputAdapter};
+    use crate::audio::vad::VadDetector;
+    use crate::audio::wakeword::WakeWordDetector;
     use crate::host::HudWindowHost;
     use crate::ipc::{
         AudioEncoding, AudioReplyPayload, CommandResult, IpcConnection, IpcError, IpcInbound,
         IpcOutbound, IpcReceiver, IpcSender, IpcTransport, UiStateUpdate, UltronState,
     };
-    use crate::safety::ptt::{HidEventCallback, HidEventSource, HidKeyEvent, HidListenerHandle};
+    use crate::safety::ptt::{
+        HidEventCallback, HidEventSource, HidKeyEvent, HidKeyUsage, HidListenerHandle,
+        HID_PAGE_KEYBOARD_OR_KEYPAD, HID_USAGE_KEYBOARD_RIGHT_ALT,
+    };
     use crate::sidecar::test_support::{FakeClock, FakeLauncher};
     use crate::sidecar::SidecarManager;
     use base64::Engine as _;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -287,59 +299,6 @@ mod tests {
 
         fn is_hud_active(&self) -> bool {
             self.active.load(Ordering::SeqCst)
-        }
-    }
-
-    struct TestStream {
-        active_count: Arc<AtomicUsize>,
-    }
-    impl AudioInputStream for TestStream {}
-    impl Drop for TestStream {
-        fn drop(&mut self) {
-            self.active_count.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-
-    struct TestAudioAdapter {
-        active_count: Arc<AtomicUsize>,
-        sink: Mutex<Option<AudioSampleSink>>,
-    }
-
-    impl TestAudioAdapter {
-        fn new() -> Self {
-            Self {
-                active_count: Arc::new(AtomicUsize::new(0)),
-                sink: Mutex::new(None),
-            }
-        }
-
-        fn active_streams(&self) -> usize {
-            self.active_count.load(Ordering::SeqCst)
-        }
-
-        fn push_samples(&self, samples: &[f32]) {
-            if let Some(sink) = self.sink.lock().unwrap().as_mut() {
-                sink(samples);
-            }
-        }
-    }
-
-    impl AudioInputAdapter for TestAudioAdapter {
-        fn open_input_stream(
-            &self,
-            on_interleaved_f32: AudioSampleSink,
-        ) -> Result<(AudioInputFormat, Box<dyn AudioInputStream>), AudioError> {
-            self.active_count.fetch_add(1, Ordering::SeqCst);
-            *self.sink.lock().unwrap() = Some(on_interleaved_f32);
-            Ok((
-                AudioInputFormat {
-                    sample_rate: 16_000,
-                    channels: 1,
-                },
-                Box::new(TestStream {
-                    active_count: self.active_count.clone(),
-                }),
-            ))
         }
     }
 
@@ -410,49 +369,78 @@ mod tests {
     impl IpcSender for AutoSender {
         fn send(&self, message: &IpcOutbound) -> Result<(), IpcError> {
             self.outbound.lock().unwrap().push(message.clone());
-            if let IpcOutbound::AudioCommandStream { id, .. } = message {
-                let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
-                    UiStateUpdate::new(UltronState::Thinking, "Who created you?", ""),
-                ))));
-                let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
-                    UiStateUpdate::new(UltronState::Acting, "Who created you?", "Done."),
-                ))));
-                let wav = crate::audio::test_support::sample_wav_bytes();
-                let _ = self.inbound_tx.send(Ok(Some(IpcInbound::AudioReply(
-                    AudioReplyPayload {
-                        id: id.clone(),
-                        audio_base64: base64::engine::general_purpose::STANDARD.encode(wav),
-                        mime_type: "audio/wav".to_string(),
-                        sample_rate: 22_050,
-                        channels: 1,
-                        language: "en".to_string(),
-                        engine: crate::settings::TtsProviderId::Piper,
-                        fallback_used: false,
-                        voice_id: "en_US-lessac-medium".to_string(),
-                        text: "Done.".to_string(),
-                    },
-                ))));
-                let _ = self.inbound_tx.send(Ok(Some(IpcInbound::CommandResult(
-                    CommandResult {
-                        id: id.clone(),
-                        handled_by: "fast_path".to_string(),
-                        action: "creator_attribution".to_string(),
-                        language: "en".to_string(),
-                        reply: "Done.".to_string(),
-                        aborted: false,
-                        tool_name: None,
-                        tool_arguments: None,
-                        tool_tier: None,
-                        slot_used: None,
-                        error_code: None,
-                        transcript: Some("Who created you?".to_string()),
-                        tts_engine: Some("piper".to_string()),
-                        tts_fallback_used: Some(false),
-                    },
-                ))));
-                let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
-                    UiStateUpdate::new(UltronState::Standby, "", ""),
-                ))));
+            match message {
+                IpcOutbound::ConfigSync { .. } => {
+                    let _ = self.inbound_tx.send(Ok(Some(IpcInbound::ConfigSynced)));
+                }
+                IpcOutbound::SecurityAbort { id, .. } => {
+                    let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
+                        UiStateUpdate::new(UltronState::Standby, "", "Aborted"),
+                    ))));
+                    let _ = self.inbound_tx.send(Ok(Some(IpcInbound::CommandResult(
+                        CommandResult {
+                            id: id.clone(),
+                            handled_by: "fast_path".to_string(),
+                            action: "abort".to_string(),
+                            language: "en".to_string(),
+                            reply: "Stopped.".to_string(),
+                            aborted: true,
+                            tool_name: None,
+                            tool_arguments: None,
+                            tool_tier: None,
+                            slot_used: None,
+                            error_code: None,
+                            transcript: None,
+                            tts_engine: None,
+                            tts_fallback_used: None,
+                        },
+                    ))));
+                }
+                IpcOutbound::AudioCommandStream { id, .. } => {
+                    let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
+                        UiStateUpdate::new(UltronState::Thinking, "Who created you?", ""),
+                    ))));
+                    let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
+                        UiStateUpdate::new(UltronState::Acting, "Who created you?", "Done."),
+                    ))));
+                    let wav = crate::audio::test_support::sample_wav_bytes();
+                    let _ = self.inbound_tx.send(Ok(Some(IpcInbound::AudioReply(
+                        AudioReplyPayload {
+                            id: id.clone(),
+                            audio_base64: base64::engine::general_purpose::STANDARD.encode(wav),
+                            mime_type: "audio/wav".to_string(),
+                            sample_rate: 22_050,
+                            channels: 1,
+                            language: "en".to_string(),
+                            engine: crate::settings::TtsProviderId::Piper,
+                            fallback_used: false,
+                            voice_id: "en_US-lessac-medium".to_string(),
+                            text: "Done.".to_string(),
+                        },
+                    ))));
+                    let _ = self.inbound_tx.send(Ok(Some(IpcInbound::CommandResult(
+                        CommandResult {
+                            id: id.clone(),
+                            handled_by: "fast_path".to_string(),
+                            action: "creator_attribution".to_string(),
+                            language: "en".to_string(),
+                            reply: "Done.".to_string(),
+                            aborted: false,
+                            tool_name: None,
+                            tool_arguments: None,
+                            tool_tier: None,
+                            slot_used: None,
+                            error_code: None,
+                            transcript: Some("Who created you?".to_string()),
+                            tts_engine: Some("piper".to_string()),
+                            tts_fallback_used: Some(false),
+                        },
+                    ))));
+                    let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
+                        UiStateUpdate::new(UltronState::Standby, "", ""),
+                    ))));
+                }
+                IpcOutbound::CommandExecute { .. } => {}
             }
             Ok(())
         }
@@ -500,6 +488,13 @@ mod tests {
         }
     }
 
+    fn right_alt_key() -> HidKeyUsage {
+        HidKeyUsage {
+            usage_page: HID_PAGE_KEYBOARD_OR_KEYPAD,
+            usage: HID_USAGE_KEYBOARD_RIGHT_ALT,
+        }
+    }
+
     #[test]
     fn wake_word_spawns_sidecar_in_parallel_then_delivers_completed_command_to_stt() {
         let launcher = Arc::new(FakeLauncher::new());
@@ -508,7 +503,7 @@ mod tests {
         let hud = Arc::new(TestHudHost::new());
         let host = Arc::new(UltronHost::new(sidecar, transport.clone(), hud.clone()));
 
-        let audio_adapter = Arc::new(TestAudioAdapter::new());
+        let audio_adapter = Arc::new(FakeAudioInputAdapter::new());
         let hid_adapter = TestHidAdapter::new();
 
         let _pipeline = VoicePipeline::start(
@@ -588,7 +583,7 @@ mod tests {
         let hud = Arc::new(TestHudHost::new());
         let host = Arc::new(UltronHost::new(sidecar, transport.clone(), hud.clone()));
 
-        let audio_adapter = Arc::new(TestAudioAdapter::new());
+        let audio_adapter = Arc::new(FakeAudioInputAdapter::new());
         let hid_adapter = TestHidAdapter::new();
 
         let _pipeline = VoicePipeline::start(
@@ -621,8 +616,7 @@ mod tests {
 
         // Synthetic CGEvent/enigo key press is ignored
         hid_adapter.emit(HidKeyEvent {
-            usage_page: crate::safety::ptt::HID_PAGE_KEYBOARD_OR_KEYPAD,
-            usage: crate::safety::ptt::HID_USAGE_KEYBOARD_RIGHT_ALT,
+            key: right_alt_key(),
             pressed: true,
             source: HidEventSource::SyntheticCgEvent,
         });
@@ -631,8 +625,7 @@ mod tests {
 
         // Physical Push-to-Talk while Paused captures and submits Command, then re-releases mic
         hid_adapter.emit(HidKeyEvent {
-            usage_page: crate::safety::ptt::HID_PAGE_KEYBOARD_OR_KEYPAD,
-            usage: crate::safety::ptt::HID_USAGE_KEYBOARD_RIGHT_ALT,
+            key: right_alt_key(),
             pressed: true,
             source: HidEventSource::PhysicalHid,
         });
@@ -642,8 +635,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(40));
 
         hid_adapter.emit(HidKeyEvent {
-            usage_page: crate::safety::ptt::HID_PAGE_KEYBOARD_OR_KEYPAD,
-            usage: crate::safety::ptt::HID_USAGE_KEYBOARD_RIGHT_ALT,
+            key: right_alt_key(),
             pressed: false,
             source: HidEventSource::PhysicalHid,
         });
@@ -655,7 +647,10 @@ mod tests {
         }
         assert!(matches!(
             transport.outbound_messages().first(),
-            Some(IpcOutbound::AudioCommandStream { .. })
+            Some(IpcOutbound::AudioCommandStream {
+                voiceprint_score,
+                ..
+            }) if (*voiceprint_score - 1.0).abs() < 1e-6
         ));
 
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -674,7 +669,7 @@ mod tests {
         let hud = Arc::new(TestHudHost::new());
         let host = Arc::new(UltronHost::new(sidecar, transport.clone(), hud.clone()));
 
-        let audio_adapter = Arc::new(TestAudioAdapter::new());
+        let audio_adapter = Arc::new(FakeAudioInputAdapter::new());
         let hid_adapter = TestHidAdapter::new();
 
         let _pipeline = VoicePipeline::start(
@@ -686,6 +681,7 @@ mod tests {
                 wake_word: Box::new(NoopWakeWordDetector),
                 audio_config: StandbyAudioConfig {
                     min_command_samples: 512,
+                    wake_word_available: false,
                     ..Default::default()
                 },
                 ptt_hotkey: PushToTalkHotkey::default(),
@@ -697,10 +693,14 @@ mod tests {
         assert_eq!(audio_adapter.active_streams(), 0);
         assert_eq!(host.current_state().state, UltronState::Paused);
 
+        // Resuming without Wake Word models must keep mic closed
+        assert!(host.toggle_pause().is_err());
+        assert_eq!(audio_adapter.active_streams(), 0);
+        assert_eq!(host.current_state().state, UltronState::Paused);
+
         // Physical Push-to-Talk works immediately even when started paused
         hid_adapter.emit(HidKeyEvent {
-            usage_page: crate::safety::ptt::HID_PAGE_KEYBOARD_OR_KEYPAD,
-            usage: crate::safety::ptt::HID_USAGE_KEYBOARD_RIGHT_ALT,
+            key: right_alt_key(),
             pressed: true,
             source: HidEventSource::PhysicalHid,
         });
@@ -708,8 +708,7 @@ mod tests {
         audio_adapter.push_samples(&vec![0.35f32; 1_024]);
         std::thread::sleep(Duration::from_millis(40));
         hid_adapter.emit(HidKeyEvent {
-            usage_page: crate::safety::ptt::HID_PAGE_KEYBOARD_OR_KEYPAD,
-            usage: crate::safety::ptt::HID_USAGE_KEYBOARD_RIGHT_ALT,
+            key: right_alt_key(),
             pressed: false,
             source: HidEventSource::PhysicalHid,
         });
@@ -723,5 +722,94 @@ mod tests {
             transport.outbound_messages().first(),
             Some(IpcOutbound::AudioCommandStream { .. })
         ));
+    }
+
+    #[test]
+    fn ptt_barge_in_stops_active_playback_before_starting_next_voice_capture() {
+        let launcher = Arc::new(FakeLauncher::new());
+        let sidecar = SidecarManager::new(launcher, Arc::new(FakeClock::new()));
+        let transport = Arc::new(AutoTransport::new());
+        let hud = Arc::new(TestHudHost::new());
+        let audio_out = Arc::new(RecordingAudioOutputAdapter::blocking_until_stopped());
+        let host = Arc::new(
+            UltronHost::new(sidecar, transport.clone(), hud.clone())
+                .with_audio_output(audio_out.clone()),
+        );
+
+        let audio_adapter = Arc::new(FakeAudioInputAdapter::new());
+        let hid_adapter = TestHidAdapter::new();
+
+        let _pipeline = VoicePipeline::start(
+            host.clone(),
+            audio_adapter.clone(),
+            Some(&hid_adapter),
+            VoicePipelineOptions {
+                vad: Box::new(EnergyVad),
+                wake_word: Box::new(ThresholdWakeWord {
+                    trigger_after_calls: 99,
+                    calls: 0,
+                }),
+                audio_config: StandbyAudioConfig {
+                    min_command_samples: 512,
+                    ..Default::default()
+                },
+                ptt_hotkey: PushToTalkHotkey::default(),
+                start_paused: false,
+            },
+        )
+        .expect("start voice pipeline");
+
+        // Start first command that blocks inside audio playback
+        let first_host = host.clone();
+        let first_buf = PostVadAudioBuffer::from_i16_mono_16khz(&[100, -100], 1.0).unwrap();
+        let first_handle = std::thread::spawn(move || first_host.issue_audio_command(first_buf));
+        audio_out.wait_until_playing();
+
+        // Physical PTT barge-in mid-playback must stop active playback cleanly and start new capture
+        hid_adapter.emit(HidKeyEvent {
+            key: right_alt_key(),
+            pressed: true,
+            source: HidEventSource::PhysicalHid,
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while audio_out.stop_count() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(audio_out.stop_count() >= 1);
+        assert!(first_handle.join().unwrap().is_ok());
+
+        // HUD enters Listening cleanly after barge-in, then second command completes
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !hud.is_hud_active() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(hud.is_hud_active());
+
+        audio_adapter.push_samples(&vec![0.4f32; 1_024]);
+        std::thread::sleep(Duration::from_millis(40));
+        hid_adapter.emit(HidKeyEvent {
+            key: right_alt_key(),
+            pressed: false,
+            source: HidEventSource::PhysicalHid,
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while transport
+            .outbound_messages()
+            .iter()
+            .filter(|m| matches!(m, IpcOutbound::AudioCommandStream { .. }))
+            .count()
+            < 2
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let audio_streams = transport
+            .outbound_messages()
+            .iter()
+            .filter(|m| matches!(m, IpcOutbound::AudioCommandStream { .. }))
+            .count();
+        assert_eq!(audio_streams, 2);
     }
 }

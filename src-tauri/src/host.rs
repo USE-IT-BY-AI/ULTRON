@@ -178,7 +178,19 @@ impl UltronHost {
             .unwrap_or_else(|_| Arc::new(NoopAudioCaptureController))
     }
 
-    pub fn begin_voice_listening(&self, detail: &str) -> Result<(), HostError> {
+    pub fn interrupt_if_command_active(&self) -> Result<(), HostError> {
+        let _ = self.audio_output.stop();
+        if self.command_gate.try_lock().is_ok() {
+            return Ok(());
+        }
+        self.send_abort_signal()
+    }
+
+    pub fn begin_voice_listening_and_prewarm(&self, detail: &str) -> Result<(), HostError> {
+        let _cmd_guard = self
+            .command_gate
+            .lock()
+            .map_err(|_| HostError::LockPoisoned)?;
         {
             let mut flag = self
                 .abort_signal
@@ -187,17 +199,7 @@ impl UltronHost {
                 .map_err(|_| HostError::LockPoisoned)?;
             *flag = false;
         }
-        self.apply_hud_state_update(UiStateUpdate::new(UltronState::Listening, "", detail))
-    }
-
-    pub fn prewarm_sidecar(&self) -> Result<(), HostError> {
-        let _cmd_guard = self
-            .command_gate
-            .lock()
-            .map_err(|_| HostError::LockPoisoned)?;
-        if self.is_aborted() {
-            return Ok(());
-        }
+        self.apply_hud_state_update(UiStateUpdate::new(UltronState::Listening, "", detail))?;
         self.ensure_connected()?;
         self.sync_existing_session()
     }

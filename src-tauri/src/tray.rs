@@ -2,20 +2,35 @@ use crate::host::UltronHost;
 use crate::ipc::UltronState;
 use std::sync::Arc;
 use tauri::image::Image;
-use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::menu::{MenuBuilder, MenuItem, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, WebviewWindowBuilder};
 
+struct TrayPauseItem(MenuItem<tauri::Wry>);
+
+fn tray_labels(state: UltronState) -> (&'static str, &'static str) {
+    let tooltip = match state {
+        UltronState::Standby => "ULTRON — Standby",
+        UltronState::Listening => "ULTRON — Listening",
+        UltronState::Thinking => "ULTRON — Thinking",
+        UltronState::Acting => "ULTRON — Acting",
+        UltronState::Paused => "ULTRON — Paused",
+    };
+    let pause_text = if state == UltronState::Paused {
+        "Resume Listening"
+    } else {
+        "Pause Listening"
+    };
+    (tooltip, pause_text)
+}
+
 pub fn update_tray_tooltip(app: &AppHandle, state: UltronState) {
+    let (tooltip, pause_text) = tray_labels(state);
     if let Some(tray) = app.tray_by_id("ultron-tray") {
-        let label = match state {
-            UltronState::Standby => "ULTRON — Standby",
-            UltronState::Listening => "ULTRON — Listening",
-            UltronState::Thinking => "ULTRON — Thinking",
-            UltronState::Acting => "ULTRON — Acting",
-            UltronState::Paused => "ULTRON — Paused",
-        };
-        let _ = tray.set_tooltip(Some(label));
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
+    if let Some(pause_item) = app.try_state::<TrayPauseItem>() {
+        let _ = pause_item.0.set_text(pause_text);
     }
 }
 
@@ -65,13 +80,15 @@ fn open_settings_window(app: &AppHandle) -> tauri::Result<()> {
 }
 
 pub fn setup_tray(app: &tauri::App, host: Arc<UltronHost>) -> tauri::Result<()> {
+    let (initial_tooltip, initial_pause_text) = tray_labels(host.current_state().state);
+
     let test_en =
         MenuItemBuilder::with_id("test_en", "Test Command (EN): Who created you?").build(app)?;
     let test_ar = MenuItemBuilder::with_id("test_ar", "Test Command (AR): من صنعك؟").build(app)?;
     let test_stop = MenuItemBuilder::with_id("test_stop", "Test Command: Stop").build(app)?;
     let settings_item = MenuItemBuilder::with_id("settings", "Settings…").build(app)?;
-    let pause_item =
-        MenuItemBuilder::with_id("pause", "Pause / Resume Listening").build(app)?;
+    let pause_item = MenuItemBuilder::with_id("pause", initial_pause_text).build(app)?;
+    app.manage(TrayPauseItem(pause_item.clone()));
     let quit_item = MenuItemBuilder::with_id("quit", "Quit ULTRON").build(app)?;
 
     let menu = MenuBuilder::new(app)
@@ -87,7 +104,7 @@ pub fn setup_tray(app: &tauri::App, host: Arc<UltronHost>) -> tauri::Result<()> 
 
     TrayIconBuilder::with_id("ultron-tray")
         .icon_templated(default_tray_icon())
-        .tooltip("ULTRON — Standby")
+        .tooltip(initial_tooltip)
         .menu(&menu)
         .on_menu_event(move |app, event| match event.id().as_ref() {
             "test_en" => spawn_command_from_tray(host.clone(), "Who created you?"),

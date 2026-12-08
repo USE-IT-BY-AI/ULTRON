@@ -14,25 +14,41 @@ const WIN_LENGTH: usize = 400;
 const HOP_LENGTH: usize = 160;
 const NUM_SPEC_BINS: usize = N_FFT / 2 + 1;
 const SAMPLE_RATE_HZ: f32 = 16_000.0;
+const MEL_F_MIN_HZ: f32 = 60.0;
+const MEL_F_MAX_HZ: f32 = 3_800.0;
 
-fn hz_to_mel(hz: f32) -> f32 {
-    2595.0 * (1.0 + hz / 700.0).log10()
+fn hz_to_slaney_mel(hz: f32) -> f32 {
+    const F_SP: f32 = 200.0 / 3.0;
+    const MIN_LOG_HZ: f32 = 1000.0;
+    const MIN_LOG_MEL: f32 = MIN_LOG_HZ / F_SP;
+    let log_step = 6.4_f32.ln() / 27.0;
+    if hz >= MIN_LOG_HZ {
+        MIN_LOG_MEL + (hz / MIN_LOG_HZ).ln() / log_step
+    } else {
+        hz / F_SP
+    }
 }
 
-fn mel_to_hz(mel: f32) -> f32 {
-    700.0 * (10.0f32.powf(mel / 2595.0) - 1.0)
+fn slaney_mel_to_hz(mel: f32) -> f32 {
+    const F_SP: f32 = 200.0 / 3.0;
+    const MIN_LOG_HZ: f32 = 1000.0;
+    const MIN_LOG_MEL: f32 = MIN_LOG_HZ / F_SP;
+    let log_step = 6.4_f32.ln() / 27.0;
+    if mel >= MIN_LOG_MEL {
+        MIN_LOG_HZ * (log_step * (mel - MIN_LOG_MEL)).exp()
+    } else {
+        F_SP * mel
+    }
 }
 
 fn build_mel_filterbank() -> Vec<f32> {
-    let f_min = 0.0f32;
-    let f_max = SAMPLE_RATE_HZ / 2.0;
-    let mel_min = hz_to_mel(f_min);
-    let mel_max = hz_to_mel(f_max);
+    let mel_min = hz_to_slaney_mel(MEL_F_MIN_HZ);
+    let mel_max = hz_to_slaney_mel(MEL_F_MAX_HZ);
 
     let mut mel_points = Vec::with_capacity(OWW_MEL_BINS + 2);
     for i in 0..(OWW_MEL_BINS + 2) {
         let frac = i as f32 / (OWW_MEL_BINS + 1) as f32;
-        mel_points.push(mel_to_hz(mel_min + frac * (mel_max - mel_min)));
+        mel_points.push(slaney_mel_to_hz(mel_min + frac * (mel_max - mel_min)));
     }
 
     let mut fft_freqs = Vec::with_capacity(NUM_SPEC_BINS);
@@ -45,6 +61,7 @@ fn build_mel_filterbank() -> Vec<f32> {
         let f_left = mel_points[m];
         let f_center = mel_points[m + 1];
         let f_right = mel_points[m + 2];
+        let slaney_norm = 2.0 / (f_right - f_left).max(1e-6);
 
         for (k, &freq) in fft_freqs.iter().enumerate() {
             let weight = if freq > f_left && freq <= f_center {
@@ -54,7 +71,7 @@ fn build_mel_filterbank() -> Vec<f32> {
             } else {
                 0.0
             };
-            fb[m * NUM_SPEC_BINS + k] = weight;
+            fb[m * NUM_SPEC_BINS + k] = weight * slaney_norm;
         }
     }
     fb
@@ -90,7 +107,7 @@ impl PureRustMelSpectrogram {
 
         Ok(Self {
             overlap: [0.0; OWW_OVERLAP_SAMPLES],
-            rolling_mel: vec![0.0; OWW_MEL_WINDOW_FRAMES * OWW_MEL_BINS],
+            rolling_mel: vec![-8.0; OWW_MEL_WINDOW_FRAMES * OWW_MEL_BINS],
             fft,
             hann_window: build_hann_window(),
             mel_filterbank: build_mel_filterbank(),
@@ -104,12 +121,12 @@ impl PureRustMelSpectrogram {
 
     pub fn reset(&mut self) {
         self.overlap.fill(0.0);
-        self.rolling_mel.fill(0.0);
+        self.rolling_mel.fill(-8.0);
     }
 
     /// Processes 1280 normalized 16 kHz samples (`[-1.0, 1.0]`), scales to OpenWakeWord's
-    /// 16-bit PCM range (`[-32768.0, 32767.0]`), updates the rolling `76x32` mel buffer,
-    /// and returns the flattened `[76, 32]` slice.
+    /// 16-bit PCM range (`[-32768.0, 32767.0]`), computes 32 Slaney log-mel bins over `60..3800 Hz`,
+    /// applies OpenWakeWord's `db / 10.0 + 2.0` transform, and updates the rolling `76x32` buffer.
     pub fn push_normalized_1280(&mut self, samples: &[f32]) -> Result<&[f32], AudioError> {
         if samples.len() != OWW_CHUNK_SAMPLES {
             return Err(AudioError::InvalidPcm(format!(
@@ -155,9 +172,9 @@ impl PureRustMelSpectrogram {
                     .zip(self.power_bins.iter())
                     .map(|(&w, &p)| w * p)
                     .sum();
-                let log_mel = mel_energy.max(1e-10).log10();
-                // OpenWakeWord melspec_transform: spec / 10.0 + 2.0
-                *out_val = log_mel / 10.0 + 2.0;
+                let db = 10.0 * mel_energy.max(1e-10).log10();
+                // OpenWakeWord melspec_transform: spec_db / 10.0 + 2.0
+                *out_val = db / 10.0 + 2.0;
             }
         }
 
@@ -174,23 +191,32 @@ impl PureRustMelSpectrogram {
 mod tests {
     use super::*;
 
+    fn sine_chunk(freq_hz: f32, amp: f32) -> Vec<f32> {
+        (0..OWW_CHUNK_SAMPLES)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                (2.0 * std::f32::consts::PI * freq_hz * t).sin() * amp
+            })
+            .collect()
+    }
+
     #[test]
     fn pure_rust_mel_produces_76x32_openwakeword_features_with_energy_discrimination() {
         let mut mel = PureRustMelSpectrogram::new().expect("create mel extractor");
 
-        // Silence produces uniform low log-mel baseline (-10.0 / 10.0 + 2.0 = 1.0)
+        // Silence produces OpenWakeWord's -8.0 baseline (10*log10(1e-10)/10 + 2.0 = -8.0)
         let silence = vec![0.0f32; OWW_CHUNK_SAMPLES];
         let silent_out = mel.push_normalized_1280(&silence).expect("silence chunk");
         assert_eq!(silent_out.len(), OWW_MEL_WINDOW_FRAMES * OWW_MEL_BINS);
         let silent_last_frame = silent_out[(OWW_MEL_WINDOW_FRAMES - 1) * OWW_MEL_BINS..].to_vec();
+        assert!(
+            silent_last_frame.iter().all(|&v| (v - (-8.0)).abs() < 1e-4),
+            "expected -8.0 OpenWakeWord silence floor, got {silent_last_frame:?}"
+        );
 
-        // 1 kHz tone at moderate amplitude raises middle mel bins significantly above silence
-        let mut tone = Vec::with_capacity(OWW_CHUNK_SAMPLES);
-        for i in 0..OWW_CHUNK_SAMPLES {
-            let t = i as f32 / 16_000.0;
-            tone.push((2.0 * std::f32::consts::PI * 1_000.0 * t).sin() * 0.25);
-        }
-        let tone_out = mel.push_normalized_1280(&tone).expect("tone chunk");
+        // 1 kHz tone (inside 60..=3800 Hz Slaney band) raises middle mel bins significantly
+        let tone_1k = sine_chunk(1_000.0, 0.25);
+        let tone_out = mel.push_normalized_1280(&tone_1k).expect("1kHz chunk");
         assert_eq!(tone_out.len(), OWW_MEL_WINDOW_FRAMES * OWW_MEL_BINS);
         let tone_last_frame = &tone_out[(OWW_MEL_WINDOW_FRAMES - 1) * OWW_MEL_BINS..];
 
@@ -203,10 +229,24 @@ mod tests {
             .copied()
             .fold(f32::NEG_INFINITY, f32::max);
         assert!(
-            tone_max > silent_max + 0.5,
-            "1 kHz tone peak ({tone_max}) should exceed silence ({silent_max})"
+            tone_max > silent_max + 8.0,
+            "1 kHz tone peak ({tone_max}) should far exceed silence ({silent_max})"
         );
         assert!(tone_out.iter().all(|v| v.is_finite()));
+
+        // 6 kHz tone (above 3800 Hz cutoff) stays muted compared to 1 kHz
+        mel.reset();
+        let tone_6k = sine_chunk(6_000.0, 0.25);
+        let high_out = mel.push_normalized_1280(&tone_6k).expect("6kHz chunk");
+        let high_last_frame = &high_out[(OWW_MEL_WINDOW_FRAMES - 1) * OWW_MEL_BINS..];
+        let high_max = high_last_frame
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            tone_max > high_max + 5.0,
+            "in-band 1 kHz ({tone_max}) should exceed out-of-band 6 kHz ({high_max})"
+        );
 
         // Rejects wrong chunk size
         assert!(mel.push_normalized_1280(&[0.0; 100]).is_err());

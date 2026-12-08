@@ -122,14 +122,33 @@ impl StandbyAudioMachine {
         self.pre_roll.len()
     }
 
-    pub fn set_paused(&mut self, paused: bool) {
-        self.paused = paused;
-        self.reset_detectors();
-        self.mode = if paused {
+    fn resting_mode(&self) -> StandbyListeningMode {
+        if self.paused {
             StandbyListeningMode::Paused
         } else {
             StandbyListeningMode::Standby
-        };
+        }
+    }
+
+    fn transition_to_resting_mode(&mut self) {
+        self.reset_detectors();
+        self.mode = self.resting_mode();
+    }
+
+    fn append_bounded_command_samples(&mut self, samples: &[f32]) {
+        let remaining = self
+            .config
+            .max_command_samples
+            .saturating_sub(self.command_samples.len());
+        if remaining > 0 {
+            let take = remaining.min(samples.len());
+            self.command_samples.extend_from_slice(&samples[..take]);
+        }
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        self.transition_to_resting_mode();
     }
 
     pub fn begin_push_to_talk(&mut self) -> Vec<StandbyAudioEvent> {
@@ -146,22 +165,12 @@ impl StandbyAudioMachine {
             return Vec::new();
         }
         let event = self.finalize_command(CommandTrigger::PushToTalk);
-        self.reset_detectors();
-        self.mode = if self.paused {
-            StandbyListeningMode::Paused
-        } else {
-            StandbyListeningMode::Standby
-        };
+        self.transition_to_resting_mode();
         vec![event]
     }
 
     pub fn abort_active_capture(&mut self) {
-        self.reset_detectors();
-        self.mode = if self.paused {
-            StandbyListeningMode::Paused
-        } else {
-            StandbyListeningMode::Standby
-        };
+        self.transition_to_resting_mode();
     }
 
     pub fn push_16khz_samples(
@@ -173,14 +182,7 @@ impl StandbyAudioMachine {
         }
 
         if self.mode == StandbyListeningMode::CapturingPushToTalk {
-            let remaining = self
-                .config
-                .max_command_samples
-                .saturating_sub(self.command_samples.len());
-            if remaining > 0 {
-                let take = remaining.min(samples.len());
-                self.command_samples.extend_from_slice(&samples[..take]);
-            }
+            self.append_bounded_command_samples(samples);
             return Ok(Vec::new());
         }
 
@@ -262,14 +264,7 @@ impl StandbyAudioMachine {
         frame: &[f32],
         events: &mut Vec<StandbyAudioEvent>,
     ) -> Result<(), AudioError> {
-        let remaining = self
-            .config
-            .max_command_samples
-            .saturating_sub(self.command_samples.len());
-        if remaining > 0 {
-            let take = remaining.min(frame.len());
-            self.command_samples.extend_from_slice(&frame[..take]);
-        }
+        self.append_bounded_command_samples(frame);
 
         let prob = self.vad.speech_probability(frame)?;
         if prob >= self.config.vad_threshold {
@@ -291,20 +286,10 @@ impl StandbyAudioMachine {
             events.push(StandbyAudioEvent::CaptureDiscardedTooShort {
                 trigger: CommandTrigger::WakeWord,
             });
-            self.reset_detectors();
-            self.mode = if self.paused {
-                StandbyListeningMode::Paused
-            } else {
-                StandbyListeningMode::Standby
-            };
+            self.transition_to_resting_mode();
         } else if reached_max || reached_eos {
             events.push(self.finalize_command(CommandTrigger::WakeWord));
-            self.reset_detectors();
-            self.mode = if self.paused {
-                StandbyListeningMode::Paused
-            } else {
-                StandbyListeningMode::Standby
-            };
+            self.transition_to_resting_mode();
         }
 
         Ok(())

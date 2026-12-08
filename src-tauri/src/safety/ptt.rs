@@ -1,6 +1,7 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub const HID_PAGE_KEYBOARD_OR_KEYPAD: u32 = 0x07;
 pub const HID_USAGE_KEYBOARD_RIGHT_ALT: u32 = 0xE6;
@@ -31,6 +32,12 @@ pub enum HidEventSource {
     SyntheticCgEvent,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HidKeyUsage {
+    pub usage_page: u32,
+    pub usage: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HidKeyEvent {
     pub usage_page: u32,
@@ -39,18 +46,39 @@ pub struct HidKeyEvent {
     pub source: HidEventSource,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl HidKeyEvent {
+    pub fn key_usage(self) -> HidKeyUsage {
+        HidKeyUsage {
+            usage_page: self.usage_page,
+            usage: self.usage,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushToTalkHotkey {
-    pub usage_page: u32,
-    pub usage: u32,
+    pub keys: Vec<HidKeyUsage>,
+}
+
+impl PushToTalkHotkey {
+    pub fn single(usage_page: u32, usage: u32) -> Self {
+        Self {
+            keys: vec![HidKeyUsage { usage_page, usage }],
+        }
+    }
+
+    pub fn combo(keys: Vec<HidKeyUsage>) -> Self {
+        if keys.is_empty() {
+            Self::default()
+        } else {
+            Self { keys }
+        }
+    }
 }
 
 impl Default for PushToTalkHotkey {
     fn default() -> Self {
-        Self {
-            usage_page: HID_PAGE_KEYBOARD_OR_KEYPAD,
-            usage: HID_USAGE_KEYBOARD_RIGHT_ALT,
-        }
+        Self::single(HID_PAGE_KEYBOARD_OR_KEYPAD, HID_USAGE_KEYBOARD_RIGHT_ALT)
     }
 }
 
@@ -78,6 +106,7 @@ pub struct PushToTalkMonitor {
 
 struct PushToTalkState {
     hotkey: PushToTalkHotkey,
+    held_keys: Mutex<HashSet<HidKeyUsage>>,
     pressed: AtomicBool,
     rejected_synthetic_count: AtomicUsize,
 }
@@ -88,11 +117,21 @@ impl PushToTalkState {
             self.rejected_synthetic_count.fetch_add(1, Ordering::SeqCst);
             return None;
         }
-        if event.usage_page != self.hotkey.usage_page || event.usage != self.hotkey.usage {
-            return None;
-        }
 
-        if event.pressed {
+        let key = event.key_usage();
+        let all_held = {
+            let Ok(mut held) = self.held_keys.lock() else {
+                return None;
+            };
+            if event.pressed {
+                held.insert(key);
+            } else {
+                held.remove(&key);
+            }
+            self.hotkey.keys.iter().all(|k| held.contains(k))
+        };
+
+        if all_held {
             if !self.pressed.swap(true, Ordering::SeqCst) {
                 return Some(PushToTalkEvent::Pressed);
             }
@@ -111,6 +150,7 @@ impl PushToTalkMonitor {
     ) -> Result<Self, SafetyError> {
         let state = Arc::new(PushToTalkState {
             hotkey,
+            held_keys: Mutex::new(HashSet::new()),
             pressed: AtomicBool::new(false),
             rejected_synthetic_count: AtomicUsize::new(0),
         });
@@ -138,7 +178,6 @@ impl PushToTalkMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
     struct FakeHidHandle;
     impl HidListenerHandle for FakeHidHandle {}
@@ -226,6 +265,70 @@ mod tests {
         adapter.emit(HidKeyEvent {
             usage_page: HID_PAGE_KEYBOARD_OR_KEYPAD,
             usage: HID_USAGE_KEYBOARD_RIGHT_ALT,
+            pressed: false,
+            source: HidEventSource::PhysicalHid,
+        });
+        assert!(!monitor.is_pressed());
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![PushToTalkEvent::Pressed, PushToTalkEvent::Released]
+        );
+    }
+
+    #[test]
+    fn ptt_supports_physical_key_combinations_and_releases_when_any_key_lifted() {
+        let adapter = FakeHidAdapter::new();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = events.clone();
+
+        let combo = PushToTalkHotkey::combo(vec![
+            HidKeyUsage {
+                usage_page: HID_PAGE_KEYBOARD_OR_KEYPAD,
+                usage: 0xE4, // Right Control
+            },
+            HidKeyUsage {
+                usage_page: HID_PAGE_KEYBOARD_OR_KEYPAD,
+                usage: 0x2C, // Space
+            },
+        ]);
+
+        let monitor = PushToTalkMonitor::start(&adapter, combo, move |ev| {
+            events_cb.lock().unwrap().push(ev);
+        })
+        .expect("start combo PTT monitor");
+
+        // Pressing only first key does not activate PTT
+        adapter.emit(HidKeyEvent {
+            usage_page: HID_PAGE_KEYBOARD_OR_KEYPAD,
+            usage: 0xE4,
+            pressed: true,
+            source: HidEventSource::PhysicalHid,
+        });
+        assert!(!monitor.is_pressed());
+        assert!(events.lock().unwrap().is_empty());
+
+        // Synthetic second key must NOT complete the physical chord
+        adapter.emit(HidKeyEvent {
+            usage_page: HID_PAGE_KEYBOARD_OR_KEYPAD,
+            usage: 0x2C,
+            pressed: true,
+            source: HidEventSource::SyntheticCgEvent,
+        });
+        assert!(!monitor.is_pressed());
+        assert_eq!(monitor.rejected_synthetic_count(), 1);
+
+        // Physical second key activates Pressed; lifting either emits Released
+        adapter.emit(HidKeyEvent {
+            usage_page: HID_PAGE_KEYBOARD_OR_KEYPAD,
+            usage: 0x2C,
+            pressed: true,
+            source: HidEventSource::PhysicalHid,
+        });
+        assert!(monitor.is_pressed());
+
+        adapter.emit(HidKeyEvent {
+            usage_page: HID_PAGE_KEYBOARD_OR_KEYPAD,
+            usage: 0x2C,
             pressed: false,
             source: HidEventSource::PhysicalHid,
         });

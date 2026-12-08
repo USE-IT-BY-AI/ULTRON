@@ -96,6 +96,7 @@ impl AudioCaptureController for NoopAudioCaptureController {
 pub struct UltronHost {
     sidecar: Mutex<SidecarManager>,
     command_gate: Mutex<()>,
+    pause_gate: Mutex<()>,
     transport: Arc<dyn IpcTransport>,
     hud: Arc<dyn HudWindowHost>,
     audio_output: Arc<dyn AudioOutputAdapter>,
@@ -130,6 +131,7 @@ impl UltronHost {
         Self {
             sidecar: Mutex::new(sidecar),
             command_gate: Mutex::new(()),
+            pause_gate: Mutex::new(()),
             transport,
             hud,
             audio_output: Arc::new(NoopAudioOutputAdapter),
@@ -205,6 +207,15 @@ impl UltronHost {
             .command_gate
             .lock()
             .map_err(|_| HostError::LockPoisoned)?;
+        self.reset_to_resting_state()
+    }
+
+    pub fn set_initial_paused(&self, paused: bool) -> Result<(), HostError> {
+        let _pause_guard = self
+            .pause_gate
+            .lock()
+            .map_err(|_| HostError::LockPoisoned)?;
+        self.paused.store(paused, Ordering::SeqCst);
         self.reset_to_resting_state()
     }
 
@@ -439,13 +450,16 @@ impl UltronHost {
     }
 
     pub fn toggle_pause(&self) -> Result<UltronState, HostError> {
-        let entering_pause = !self.paused.fetch_xor(true, Ordering::SeqCst);
+        let _pause_guard = self
+            .pause_gate
+            .lock()
+            .map_err(|_| HostError::LockPoisoned)?;
+        let entering_pause = !self.paused.load(Ordering::SeqCst);
         let capture = self.audio_capture_controller();
+        capture.set_paused(entering_pause)?;
+        self.paused.store(entering_pause, Ordering::SeqCst);
         if entering_pause {
-            capture.set_paused(true)?;
             self.send_abort_signal()?;
-        } else {
-            capture.set_paused(false)?;
         }
         self.reset_to_resting_state()?;
         Ok(if entering_pause {
@@ -1825,5 +1839,47 @@ mod tests {
         assert!(res.reply.contains("Abdelhamid Alm-eldeen"));
         assert!(!hud.is_hud_active());
         assert_eq!(host.current_state().state, UltronState::Standby);
+    }
+
+    #[test]
+    fn toggle_pause_preserves_paused_state_when_resuming_mic_fails() {
+        struct ResumeFailingCaptureController {
+            paused: AtomicBool,
+        }
+
+        impl AudioCaptureController for ResumeFailingCaptureController {
+            fn set_paused(&self, paused: bool) -> Result<(), AudioError> {
+                if !paused {
+                    return Err(AudioError::Capture("microphone unavailable".to_string()));
+                }
+                self.paused.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn abort_capture(&self) {}
+        }
+
+        let launcher = Arc::new(FakeLauncher::new());
+        let sidecar = SidecarManager::new(launcher, Arc::new(FakeClock::new()));
+        let hud = Arc::new(FakeHudHost::new());
+        let host = UltronHost::new(sidecar, Arc::new(FakeTransport::auto()), hud);
+        let controller = Arc::new(ResumeFailingCaptureController {
+            paused: AtomicBool::new(false),
+        });
+        host.set_audio_capture_controller(controller.clone())
+            .expect("attach capture controller");
+
+        assert_eq!(host.toggle_pause().expect("pause succeeds"), UltronState::Paused);
+        assert!(controller.paused.load(Ordering::SeqCst));
+
+        let err = host
+            .toggle_pause()
+            .expect_err("resume failure must propagate error");
+        assert!(matches!(err, HostError::Audio(AudioError::Capture(_))));
+        assert_eq!(
+            host.current_state().state,
+            UltronState::Paused,
+            "host paused state must not desync when reopening mic fails"
+        );
     }
 }

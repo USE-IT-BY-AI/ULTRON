@@ -47,6 +47,14 @@ impl From<SafetyError> for VoiceError {
     }
 }
 
+pub struct VoicePipelineOptions {
+    pub vad: Box<dyn VadDetector>,
+    pub wake_word: Box<dyn WakeWordDetector>,
+    pub audio_config: StandbyAudioConfig,
+    pub ptt_hotkey: PushToTalkHotkey,
+    pub start_paused: bool,
+}
+
 enum VoiceDispatchJob {
     PrewarmSidecar,
     IssueAudioCommand(PostVadAudioBuffer),
@@ -66,11 +74,8 @@ impl VoicePipeline {
     pub fn start(
         host: Arc<UltronHost>,
         audio_adapter: Arc<dyn AudioInputAdapter>,
-        vad: Box<dyn VadDetector>,
-        wake_word: Box<dyn WakeWordDetector>,
-        audio_config: StandbyAudioConfig,
         hid_adapter: Option<&dyn HidInputAdapter>,
-        ptt_hotkey: PushToTalkHotkey,
+        options: VoicePipelineOptions,
     ) -> Result<Self, VoiceError> {
         let (job_tx, job_rx) = mpsc::channel::<VoiceDispatchJob>();
         let dispatch_host = host.clone();
@@ -94,7 +99,15 @@ impl VoicePipeline {
             })
             .map_err(|e| AudioError::Capture(format!("failed to spawn voice dispatch thread: {e}")))?;
 
-        let machine = StandbyAudioMachine::new(audio_config, vad, wake_word);
+        let mut machine = StandbyAudioMachine::new(
+            options.audio_config,
+            options.vad,
+            options.wake_word,
+        );
+        if options.start_paused {
+            machine.set_paused(true);
+        }
+
         let event_host = host.clone();
         let event_tx = job_tx.clone();
         let audio_runtime = Arc::new(StandbyAudioRuntime::start(
@@ -119,11 +132,14 @@ impl VoicePipeline {
         )?);
 
         let _ = host.set_audio_capture_controller(audio_runtime.clone());
+        if options.start_paused {
+            let _ = host.set_initial_paused(true);
+        }
 
         let ptt_monitor = match hid_adapter {
             Some(adapter) => {
                 let ptt_runtime = audio_runtime.clone();
-                match PushToTalkMonitor::start(adapter, ptt_hotkey, move |ptt_event| {
+                match PushToTalkMonitor::start(adapter, options.ptt_hotkey, move |ptt_event| {
                     match ptt_event {
                         PushToTalkEvent::Pressed => {
                             let _ = ptt_runtime.begin_push_to_talk();
@@ -159,20 +175,23 @@ impl VoicePipeline {
         host: Arc<UltronHost>,
         resource_dir: Option<&Path>,
     ) -> Result<Self, VoiceError> {
-        let (vad, wake_word): (Box<dyn VadDetector>, Box<dyn WakeWordDetector>) =
-            if let Some(paths) = StandbyModelPaths::discover(resource_dir) {
-                let vad = SileroVadV5::from_file(&paths.silero_vad)?;
-                let wake = OpenWakeWordDetector::from_files(
-                    &paths.speech_embedding,
-                    &paths.wakeword_classifier,
-                )?;
-                (Box::new(vad), Box::new(wake))
-            } else {
-                eprintln!(
-                    "ULTRON standby ONNX models not found in assets/models; Wake Word disabled until models are installed (Push-to-Talk remains active)."
-                );
-                (Box::new(NoopVadDetector), Box::new(NoopWakeWordDetector))
-            };
+        let (vad, wake_word, start_paused): (
+            Box<dyn VadDetector>,
+            Box<dyn WakeWordDetector>,
+            bool,
+        ) = if let Some(paths) = StandbyModelPaths::discover(resource_dir) {
+            let vad = SileroVadV5::from_file(&paths.silero_vad)?;
+            let wake = OpenWakeWordDetector::from_files(
+                &paths.speech_embedding,
+                &paths.wakeword_classifier,
+            )?;
+            (Box::new(vad), Box::new(wake), false)
+        } else {
+            eprintln!(
+                "ULTRON standby ONNX models not found in assets/models; starting in Paused (Push-to-Talk-only) mode so the microphone stays released until Wake Word models are installed."
+            );
+            (Box::new(NoopVadDetector), Box::new(NoopWakeWordDetector), true)
+        };
 
         let audio_adapter = Arc::new(CpalAudioInputAdapter);
         #[cfg(target_os = "macos")]
@@ -186,11 +205,14 @@ impl VoicePipeline {
         Self::start(
             host,
             audio_adapter,
-            vad,
-            wake_word,
-            StandbyAudioConfig::default(),
             hid_opt,
-            PushToTalkHotkey::default(),
+            VoicePipelineOptions {
+                vad,
+                wake_word,
+                audio_config: StandbyAudioConfig::default(),
+                ptt_hotkey: PushToTalkHotkey::default(),
+                start_paused,
+            },
         )
     }
 }
@@ -492,21 +514,24 @@ mod tests {
         let _pipeline = VoicePipeline::start(
             host.clone(),
             audio_adapter.clone(),
-            Box::new(EnergyVad),
-            Box::new(ThresholdWakeWord {
-                trigger_after_calls: 2,
-                calls: 0,
-            }),
-            StandbyAudioConfig {
-                pre_roll_samples: 2_560,
-                wake_command_preroll_samples: 512,
-                vad_hangover_frames: 2,
-                end_of_speech_silence_frames: 3,
-                min_command_samples: 512,
-                ..Default::default()
-            },
             Some(&hid_adapter),
-            PushToTalkHotkey::default(),
+            VoicePipelineOptions {
+                vad: Box::new(EnergyVad),
+                wake_word: Box::new(ThresholdWakeWord {
+                    trigger_after_calls: 2,
+                    calls: 0,
+                }),
+                audio_config: StandbyAudioConfig {
+                    pre_roll_samples: 2_560,
+                    wake_command_preroll_samples: 512,
+                    vad_hangover_frames: 2,
+                    end_of_speech_silence_frames: 3,
+                    min_command_samples: 512,
+                    ..Default::default()
+                },
+                ptt_hotkey: PushToTalkHotkey::default(),
+                start_paused: false,
+            },
         )
         .expect("start voice pipeline");
 
@@ -569,17 +594,20 @@ mod tests {
         let _pipeline = VoicePipeline::start(
             host.clone(),
             audio_adapter.clone(),
-            Box::new(EnergyVad),
-            Box::new(ThresholdWakeWord {
-                trigger_after_calls: 99,
-                calls: 0,
-            }),
-            StandbyAudioConfig {
-                min_command_samples: 512,
-                ..Default::default()
-            },
             Some(&hid_adapter),
-            PushToTalkHotkey::default(),
+            VoicePipelineOptions {
+                vad: Box::new(EnergyVad),
+                wake_word: Box::new(ThresholdWakeWord {
+                    trigger_after_calls: 99,
+                    calls: 0,
+                }),
+                audio_config: StandbyAudioConfig {
+                    min_command_samples: 512,
+                    ..Default::default()
+                },
+                ptt_hotkey: PushToTalkHotkey::default(),
+                start_paused: false,
+            },
         )
         .expect("start voice pipeline");
 
@@ -636,5 +664,64 @@ mod tests {
         }
         assert_eq!(host.current_state().state, UltronState::Paused);
         assert_eq!(audio_adapter.active_streams(), 0);
+    }
+
+    #[test]
+    fn start_paused_keeps_microphone_released_until_physical_push_to_talk() {
+        let launcher = Arc::new(FakeLauncher::new());
+        let sidecar = SidecarManager::new(launcher, Arc::new(FakeClock::new()));
+        let transport = Arc::new(AutoTransport::new());
+        let hud = Arc::new(TestHudHost::new());
+        let host = Arc::new(UltronHost::new(sidecar, transport.clone(), hud.clone()));
+
+        let audio_adapter = Arc::new(TestAudioAdapter::new());
+        let hid_adapter = TestHidAdapter::new();
+
+        let _pipeline = VoicePipeline::start(
+            host.clone(),
+            audio_adapter.clone(),
+            Some(&hid_adapter),
+            VoicePipelineOptions {
+                vad: Box::new(NoopVadDetector),
+                wake_word: Box::new(NoopWakeWordDetector),
+                audio_config: StandbyAudioConfig {
+                    min_command_samples: 512,
+                    ..Default::default()
+                },
+                ptt_hotkey: PushToTalkHotkey::default(),
+                start_paused: true,
+            },
+        )
+        .expect("start paused PTT-only pipeline");
+
+        assert_eq!(audio_adapter.active_streams(), 0);
+        assert_eq!(host.current_state().state, UltronState::Paused);
+
+        // Physical Push-to-Talk works immediately even when started paused
+        hid_adapter.emit(HidKeyEvent {
+            usage_page: crate::safety::ptt::HID_PAGE_KEYBOARD_OR_KEYPAD,
+            usage: crate::safety::ptt::HID_USAGE_KEYBOARD_RIGHT_ALT,
+            pressed: true,
+            source: HidEventSource::PhysicalHid,
+        });
+        assert_eq!(audio_adapter.active_streams(), 1);
+        audio_adapter.push_samples(&vec![0.35f32; 1_024]);
+        std::thread::sleep(Duration::from_millis(40));
+        hid_adapter.emit(HidKeyEvent {
+            usage_page: crate::safety::ptt::HID_PAGE_KEYBOARD_OR_KEYPAD,
+            usage: crate::safety::ptt::HID_USAGE_KEYBOARD_RIGHT_ALT,
+            pressed: false,
+            source: HidEventSource::PhysicalHid,
+        });
+        assert_eq!(audio_adapter.active_streams(), 0);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while transport.outbound_messages().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(
+            transport.outbound_messages().first(),
+            Some(IpcOutbound::AudioCommandStream { .. })
+        ));
     }
 }

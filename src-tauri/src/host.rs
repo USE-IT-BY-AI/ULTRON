@@ -186,19 +186,22 @@ impl UltronHost {
         self.send_abort_signal()
     }
 
+    fn clear_abort_flag(&self) -> Result<(), HostError> {
+        let mut flag = self
+            .abort_signal
+            .0
+            .lock()
+            .map_err(|_| HostError::LockPoisoned)?;
+        *flag = false;
+        Ok(())
+    }
+
     pub fn begin_voice_listening_and_prewarm(&self, detail: &str) -> Result<(), HostError> {
         let _cmd_guard = self
             .command_gate
             .lock()
             .map_err(|_| HostError::LockPoisoned)?;
-        {
-            let mut flag = self
-                .abort_signal
-                .0
-                .lock()
-                .map_err(|_| HostError::LockPoisoned)?;
-            *flag = false;
-        }
+        self.clear_abort_flag()?;
         self.apply_hud_state_update(UiStateUpdate::new(UltronState::Listening, "", detail))?;
         self.ensure_connected()?;
         self.sync_existing_session()
@@ -268,14 +271,7 @@ impl UltronHost {
                 .lock()
                 .map_err(|_| HostError::LockPoisoned)?;
 
-            {
-                let mut flag = self
-                    .abort_signal
-                    .0
-                    .lock()
-                    .map_err(|_| HostError::LockPoisoned)?;
-                *flag = false;
-            }
+            self.clear_abort_flag()?;
 
             self.ensure_connected()?;
 

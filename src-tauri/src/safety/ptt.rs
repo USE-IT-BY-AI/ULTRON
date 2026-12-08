@@ -91,8 +91,7 @@ pub trait HidInputAdapter: Send + Sync {
 }
 
 pub struct PushToTalkMonitor {
-    _state: Arc<PushToTalkState>,
-    _handle: Option<Box<dyn HidListenerHandle>>,
+    _handle: Box<dyn HidListenerHandle>,
 }
 
 struct PushToTalkState {
@@ -147,10 +146,7 @@ impl PushToTalkMonitor {
                 on_ptt(ptt_ev);
             }
         }))?;
-        Ok(Self {
-            _state: state,
-            _handle: Some(handle),
-        })
+        Ok(Self { _handle: handle })
     }
 }
 

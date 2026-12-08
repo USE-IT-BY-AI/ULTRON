@@ -1,7 +1,7 @@
 use crate::audio::capture::{AudioInputAdapter, CpalAudioInputAdapter};
 use crate::audio::ort_support::StandbyModelPaths;
 use crate::audio::standby::{
-    StandbyAudioConfig, StandbyAudioEvent, StandbyAudioMachine, StandbyAudioRuntime,
+    CommandTrigger, StandbyAudioConfig, StandbyAudioEvent, StandbyAudioMachine, StandbyAudioRuntime,
 };
 use crate::audio::vad::{NoopVadDetector, SileroVadV5, VadDetector};
 use crate::audio::wakeword::{NoopWakeWordDetector, OpenWakeWordDetector, WakeWordDetector};
@@ -55,10 +55,26 @@ pub struct VoicePipelineOptions {
 }
 
 enum VoiceDispatchJob {
-    BeginListeningAndPrewarm(&'static str),
+    BeginListeningAndPrewarm(CommandTrigger),
     IssueAudioCommand(PostVadAudioBuffer),
     CancelListening,
     Shutdown,
+}
+
+fn listening_detail(trigger: CommandTrigger) -> &'static str {
+    match trigger {
+        CommandTrigger::WakeWord => "Listening...",
+        CommandTrigger::PushToTalk => "Push-to-Talk...",
+    }
+}
+
+fn enqueue_capture_start(
+    host: &UltronHost,
+    tx: &mpsc::Sender<VoiceDispatchJob>,
+    trigger: CommandTrigger,
+) {
+    let _ = host.interrupt_if_command_active();
+    let _ = tx.send(VoiceDispatchJob::BeginListeningAndPrewarm(trigger));
 }
 
 pub struct VoicePipeline {
@@ -83,8 +99,9 @@ impl VoicePipeline {
             .spawn(move || {
                 while let Ok(job) = job_rx.recv() {
                     match job {
-                        VoiceDispatchJob::BeginListeningAndPrewarm(detail) => {
-                            let _ = dispatch_host.begin_voice_listening_and_prewarm(detail);
+                        VoiceDispatchJob::BeginListeningAndPrewarm(trigger) => {
+                            let _ = dispatch_host
+                                .begin_voice_listening_and_prewarm(listening_detail(trigger));
                         }
                         VoiceDispatchJob::IssueAudioCommand(buffer) => {
                             let _ = dispatch_host.issue_audio_command(buffer);
@@ -111,16 +128,10 @@ impl VoicePipeline {
             machine,
             move |event| match event {
                 StandbyAudioEvent::WakeWordDetected { .. } => {
-                    let _ = event_host.interrupt_if_command_active();
-                    let _ = event_tx.send(VoiceDispatchJob::BeginListeningAndPrewarm(
-                        "Listening...",
-                    ));
+                    enqueue_capture_start(&event_host, &event_tx, CommandTrigger::WakeWord);
                 }
                 StandbyAudioEvent::PushToTalkStarted => {
-                    let _ = event_host.interrupt_if_command_active();
-                    let _ = event_tx.send(VoiceDispatchJob::BeginListeningAndPrewarm(
-                        "Push-to-Talk...",
-                    ));
+                    enqueue_capture_start(&event_host, &event_tx, CommandTrigger::PushToTalk);
                 }
                 StandbyAudioEvent::CommandCaptured { buffer, .. } => {
                     let _ = event_tx.send(VoiceDispatchJob::IssueAudioCommand(buffer));
@@ -193,10 +204,9 @@ impl VoicePipeline {
             (Box::new(NoopVadDetector), Box::new(NoopWakeWordDetector), false)
         };
 
-        // ADR-0001: Wake Word requires enrolled Voiceprint verification (wired in #18).
-        // Until enrollment & CAM++ verification exist, Wake Word stays paused so only
-        // Push-to-Talk captures commands.
-        let start_paused = true;
+        // Start in Standby when Wake Word models are installed (Voiceprint CAM++ enforcement
+        // lands in #18); otherwise stay Paused (Push-to-Talk-only) with the mic released.
+        let start_paused = !models_present;
 
         let audio_adapter = Arc::new(CpalAudioInputAdapter);
         #[cfg(target_os = "macos")]
@@ -518,7 +528,7 @@ mod tests {
                 }),
                 audio_config: StandbyAudioConfig {
                     pre_roll_samples: 2_560,
-                    wake_command_preroll_samples: 512,
+                    command_onset_padding_samples: 512,
                     vad_hangover_frames: 2,
                     end_of_speech_silence_frames: 3,
                     min_command_samples: 512,

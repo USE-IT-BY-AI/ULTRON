@@ -229,7 +229,7 @@ impl VoiceprintProfileStore {
     }
 
     pub fn snapshot(&self, model_available: bool) -> VoiceprintSnapshot {
-        let guard = self.state.lock().expect("voiceprint profile lock");
+        let guard = self.state.lock().expect("Voiceprint store lock");
         snapshot_from_persisted(&guard, model_available)
     }
 
@@ -307,10 +307,14 @@ impl VoiceprintProfileStore {
         Ok(snapshot_from_persisted(&guard, model_available))
     }
 
-    pub fn skip_enrollment(&self, model_available: bool) -> Result<VoiceprintSnapshot, AudioError> {
+    fn set_non_enrolled_status(
+        &self,
+        status: VoiceprintStatus,
+        model_available: bool,
+    ) -> Result<VoiceprintSnapshot, AudioError> {
         let mut guard = self.state.lock().map_err(|_| AudioError::LockPoisoned)?;
         let mut next = guard.clone();
-        next.status = VoiceprintStatus::SkippedPttOnly;
+        next.status = status;
         next.embedding = None;
         next.enrolled_at_epoch_ms = None;
         self.persist(&next)?;
@@ -318,15 +322,12 @@ impl VoiceprintProfileStore {
         Ok(snapshot_from_persisted(&guard, model_available))
     }
 
+    pub fn skip_enrollment(&self, model_available: bool) -> Result<VoiceprintSnapshot, AudioError> {
+        self.set_non_enrolled_status(VoiceprintStatus::SkippedPttOnly, model_available)
+    }
+
     pub fn clear_enrollment(&self, model_available: bool) -> Result<VoiceprintSnapshot, AudioError> {
-        let mut guard = self.state.lock().map_err(|_| AudioError::LockPoisoned)?;
-        let mut next = guard.clone();
-        next.status = VoiceprintStatus::Unenrolled;
-        next.embedding = None;
-        next.enrolled_at_epoch_ms = None;
-        self.persist(&next)?;
-        *guard = next;
-        Ok(snapshot_from_persisted(&guard, model_available))
+        self.set_non_enrolled_status(VoiceprintStatus::Unenrolled, model_available)
     }
 
     fn persist(&self, state: &PersistedVoiceprint) -> Result<(), AudioError> {
@@ -419,13 +420,23 @@ impl LazyVoiceprintVerifier {
         self.unload_count.load(Ordering::SeqCst)
     }
 
-    pub fn ensure_loaded(&self) -> Result<(), AudioError> {
-        let mut guard = self.loaded.lock().map_err(|_| AudioError::LockPoisoned)?;
+    fn ensure_loaded_locked<'a>(
+        &self,
+        guard: &'a mut Option<Box<dyn VoiceprintEmbedder>>,
+    ) -> Result<&'a mut Box<dyn VoiceprintEmbedder>, AudioError> {
         if guard.is_none() {
             let embedder = self.factory.load()?;
             self.load_count.fetch_add(1, Ordering::SeqCst);
             *guard = Some(embedder);
         }
+        guard
+            .as_mut()
+            .ok_or_else(|| AudioError::Onnx("voiceprint embedder unavailable".to_string()))
+    }
+
+    pub fn ensure_loaded(&self) -> Result<(), AudioError> {
+        let mut guard = self.loaded.lock().map_err(|_| AudioError::LockPoisoned)?;
+        let _ = self.ensure_loaded_locked(&mut guard)?;
         Ok(())
     }
 
@@ -439,14 +450,7 @@ impl LazyVoiceprintVerifier {
 
     pub fn extract_embedding(&self, samples: &[i16]) -> Result<Vec<f32>, AudioError> {
         let mut guard = self.loaded.lock().map_err(|_| AudioError::LockPoisoned)?;
-        if guard.is_none() {
-            let embedder = self.factory.load()?;
-            self.load_count.fetch_add(1, Ordering::SeqCst);
-            *guard = Some(embedder);
-        }
-        let embedder = guard
-            .as_mut()
-            .ok_or_else(|| AudioError::Onnx("voiceprint embedder unavailable".to_string()))?;
+        let embedder = self.ensure_loaded_locked(&mut guard)?;
         embedder.embed_pcm_i16(samples)
     }
 
@@ -507,6 +511,16 @@ impl VoiceprintGate {
 
     pub fn snapshot(&self) -> VoiceprintSnapshot {
         self.profile.snapshot(self.verifier.model_available())
+    }
+
+    pub fn is_model_available(&self) -> bool {
+        self.verifier.model_available()
+    }
+
+    pub fn extract_enrollment_embedding(&self, samples: &[i16]) -> Result<Vec<f32>, AudioError> {
+        let res = self.verifier.extract_embedding(samples);
+        self.verifier.unload();
+        res
     }
 
     pub fn can_use_wake_word(&self) -> bool {

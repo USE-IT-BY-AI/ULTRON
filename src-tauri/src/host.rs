@@ -271,12 +271,12 @@ impl UltronHost {
         let Some(gate) = self.voiceprint_gate() else {
             return Ok(false);
         };
-        let outcome = gate.verify_command(samples_i16, VerificationTier::Strict)?;
+        let outcome = gate.verify_command(samples_i16, VerificationTier::Strict);
+        gate.release_on_standby();
+        let outcome = outcome?;
         if !outcome.passed {
-            gate.record_failure();
             return Ok(false);
         }
-        gate.reset_failures();
         let confirm_gate = self
             .confirmation_gate
             .lock()
@@ -398,7 +398,10 @@ impl UltronHost {
 
             self.clear_abort_flag()?;
 
-            self.ensure_connected()?;
+            if let Err(err) = self.ensure_connected() {
+                let _ = self.reset_to_resting_state();
+                return Err(err);
+            }
 
             let cmd_id = format!(
                 "cmd-{}",
@@ -572,7 +575,7 @@ impl UltronHost {
 
         let wake_word_enrolled = self
             .voiceprint_gate()
-            .is_none_or(|gate| gate.can_use_wake_word());
+            .is_some_and(|gate| gate.can_use_wake_word());
         if reply_spoken
             && !result.aborted
             && result.action != "abort"
@@ -2149,6 +2152,26 @@ mod tests {
 
     #[test]
     fn spoken_reply_opens_follow_up_window_when_capture_controller_supports_it() {
+        use crate::audio::voiceprint::{
+            LazyVoiceprintVerifier, VoiceprintEmbedder, VoiceprintGate, VoiceprintModelFactory,
+            VoiceprintProfileStore, WESPEAKER_EMBEDDING_DIM,
+        };
+
+        struct DummyEmbedder;
+        impl VoiceprintEmbedder for DummyEmbedder {
+            fn embed_pcm_i16(&mut self, _samples: &[i16]) -> Result<Vec<f32>, AudioError> {
+                Ok(vec![1.0; WESPEAKER_EMBEDDING_DIM])
+            }
+        }
+        struct DummyFactory;
+        impl VoiceprintModelFactory for DummyFactory {
+            fn load(&self) -> Result<Box<dyn VoiceprintEmbedder>, AudioError> {
+                Ok(Box::new(DummyEmbedder))
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+        }
         struct RecordingCaptureController {
             follow_up_calls: AtomicUsize,
         }
@@ -2163,10 +2186,27 @@ mod tests {
             }
         }
 
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let vp_path = std::env::temp_dir().join(format!("ultron-host-followup-vp-{uniq}.json"));
+        let store = Arc::new(VoiceprintProfileStore::load_or_default(&vp_path).unwrap());
+        let vec = vec![1.0f32; WESPEAKER_EMBEDDING_DIM];
+        store
+            .enroll_embeddings(&[vec.clone(), vec.clone(), vec], true)
+            .unwrap();
+        let gate = Arc::new(VoiceprintGate::new(
+            store,
+            Arc::new(LazyVoiceprintVerifier::new(Arc::new(DummyFactory))),
+            3,
+        ));
+
         let launcher = Arc::new(FakeLauncher::new());
         let sidecar = SidecarManager::new(launcher, Arc::new(FakeClock::new()));
         let hud = Arc::new(FakeHudHost::new());
-        let host = UltronHost::new(sidecar, Arc::new(FakeTransport::auto()), hud.clone());
+        let host = UltronHost::new(sidecar, Arc::new(FakeTransport::auto()), hud.clone())
+            .with_voiceprint_gate(gate);
         let controller = Arc::new(RecordingCaptureController {
             follow_up_calls: AtomicUsize::new(0),
         });
@@ -2178,5 +2218,7 @@ mod tests {
         assert_eq!(controller.follow_up_calls.load(Ordering::SeqCst), 1);
         assert!(hud.is_hud_active(), "HUD stays active in Follow-up Window");
         assert_eq!(host.current_state().state, UltronState::Listening);
+
+        let _ = std::fs::remove_file(&vp_path);
     }
 }

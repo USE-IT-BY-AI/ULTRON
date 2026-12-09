@@ -65,7 +65,7 @@ fn extract_from_scaled_pcm(scaled_samples: &[f32]) -> Result<(usize, Vec<f32>), 
         }
     }
 
-    // Per-utterance Cepstral Mean Normalization (CMN) across time axis T; no variance normalization.
+    // Per-Command Cepstral Mean Normalization (CMN) across time axis T; no variance normalization.
     let inv_frames = 1.0 / (num_frames as f64);
     let means: [f32; WESPEAKER_FBANK_BINS] =
         std::array::from_fn(|bin| (bin_sums[bin] * inv_frames) as f32);
@@ -82,13 +82,6 @@ fn extract_from_scaled_pcm(scaled_samples: &[f32]) -> Result<(usize, Vec<f32>), 
 /// Computes WeSpeaker CAM++ 80-bin Kaldi FBank + CMN features from 16 kHz mono `i16` PCM.
 pub fn extract_wespeaker_fbank_from_i16(samples: &[i16]) -> Result<(usize, Vec<f32>), AudioError> {
     let scaled: Vec<f32> = samples.iter().map(|&s| f32::from(s)).collect();
-    extract_from_scaled_pcm(&scaled)
-}
-
-/// Computes WeSpeaker CAM++ 80-bin Kaldi FBank + CMN features from normalized `[-1.0, 1.0]` 16 kHz PCM.
-pub fn extract_wespeaker_fbank_from_f32(samples: &[f32]) -> Result<(usize, Vec<f32>), AudioError> {
-    const SCALE_INT16: f32 = 32_768.0;
-    let scaled: Vec<f32> = samples.iter().map(|&s| s * SCALE_INT16).collect();
     extract_from_scaled_pcm(&scaled)
 }
 
@@ -120,7 +113,7 @@ mod tests {
         assert_eq!(frames, 98);
         assert_eq!(feats.len(), frames * WESPEAKER_FBANK_BINS);
 
-        // Per-utterance CMN: mean of each of the 80 bins across time must be ~0 (within fp tolerance)
+        // Per-Command CMN: mean of each of the 80 bins across time must be ~0 (within fp tolerance)
         // and values are not all uniform zeros (unlike unit-variance normalization, std varies by bin).
         let mut max_abs = 0.0f32;
         for bin in 0..WESPEAKER_FBANK_BINS {
@@ -139,17 +132,5 @@ mod tests {
             }
         }
         assert!(max_abs > 1e-3, "CMN features should preserve spectral variation");
-
-        // Normalized f32 input in [-1, 1] scaled by 32768.0 must match i16 values closely.
-        let pcm_f32: Vec<f32> = pcm.iter().map(|&s| f32::from(s) / 32_768.0).collect();
-        let (frames_f32, feats_f32) =
-            extract_wespeaker_fbank_from_f32(&pcm_f32).expect("f32 fbank extraction");
-        assert_eq!(frames_f32, frames);
-        let max_diff = feats
-            .iter()
-            .zip(feats_f32.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        assert!(max_diff < 1e-4, "expected f32*32768 parity with i16, diff={max_diff}");
     }
 }

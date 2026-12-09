@@ -163,6 +163,20 @@ export function SettingsWindow() {
     };
   }, [client]);
 
+  const runBusyAction = async (action: () => Promise<void>) => {
+    setBusy(true);
+    try {
+      await action();
+    } catch (err) {
+      setStatusMessage(null);
+      setErrorMessage(
+        err instanceof Error ? err.message : "Settings update failed."
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const runMutation = async (
     action: () => Promise<ByokSettingsSnapshot>,
     feedback: string,
@@ -171,9 +185,8 @@ export function SettingsWindow() {
       syncSpeechDrafts?: boolean;
       clearKeyProvider?: ApiKeyProviderId;
     } = {}
-  ) => {
-    setBusy(true);
-    try {
+  ) =>
+    runBusyAction(async () => {
       const next = await action();
       setSnapshot(next);
       if (options.syncSlotDrafts) {
@@ -190,15 +203,7 @@ export function SettingsWindow() {
       }
       setErrorMessage(null);
       setStatusMessage(feedback);
-    } catch (err) {
-      setStatusMessage(null);
-      setErrorMessage(
-        err instanceof Error ? err.message : "Settings update failed."
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
+    });
 
   const handleSaveSlots = async () => {
     const check = validateDualSlots(fastSlot, visionSlot);
@@ -248,25 +253,20 @@ export function SettingsWindow() {
 
   const runVoiceprintMutation = async (
     action: () => Promise<VoiceprintSnapshot>,
-    feedback: string | ((next: VoiceprintSnapshot) => string)
-  ) => {
-    setBusy(true);
-    try {
+    feedback: string | ((next: VoiceprintSnapshot) => string),
+    nextEnrolling?: (next: VoiceprintSnapshot) => boolean
+  ) =>
+    runBusyAction(async () => {
       const next = await action();
       setVoiceprint(next);
+      if (nextEnrolling) {
+        setEnrolling(nextEnrolling(next));
+      }
       setErrorMessage(null);
       setStatusMessage(
         typeof feedback === "function" ? feedback(next) : feedback
       );
-    } catch (err) {
-      setStatusMessage(null);
-      setErrorMessage(
-        err instanceof Error ? err.message : "Voiceprint update failed."
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
+    });
 
   const ENROLLMENT_PROMPTS = [
     '"ULTRON, what is on my calendar today?"',
@@ -282,35 +282,42 @@ export function SettingsWindow() {
         next.status === "enrolled" &&
         next.phrases_recorded >= next.phrases_required
           ? "Owner Voiceprint enrolled across 3 phrases. Wake Word and Follow-up Window are now active."
-          : `Captured phrase ${next.phrases_recorded} of ${next.phrases_required}. Record the next phrase when ready.`
+          : `Captured phrase ${next.phrases_recorded} of ${next.phrases_required}. Record the next phrase when ready.`,
+      (next) =>
+        next.phrases_recorded > 0 &&
+        next.phrases_recorded < next.phrases_required
     );
   };
 
   const handleCancelEnrollment = async () => {
     await runVoiceprintMutation(
       () => client.cancelVoiceprintEnrollment(),
-      "Cancelled in-progress Voiceprint recording without modifying your profile."
+      "Cancelled in-progress Voiceprint recording without modifying your Voiceprint.",
+      () => false
     );
-    setEnrolling(false);
   };
 
   const handleSkipVoiceprint = async () => {
     await runVoiceprintMutation(
       () => client.skipVoiceprintEnrollment(),
-      "Voiceprint skipped — ULTRON is locked to Push-to-Talk Hotkey mode with the microphone released."
+      "Voiceprint skipped — ULTRON is locked to Push-to-Talk Hotkey mode with the microphone released.",
+      () => false
     );
-    setEnrolling(false);
   };
 
   const handleClearVoiceprint = async () => {
     await runVoiceprintMutation(
       () => client.clearVoiceprintEnrollment(),
-      "Cleared enrolled Owner Voiceprint. Wake Word stays paused until manual re-enrollment."
+      "Cleared enrolled Owner Voiceprint. Wake Word stays paused until manual re-enrollment.",
+      () => false
     );
-    setEnrolling(false);
   };
 
   const selectedTtsMeta = ttsProviders.find((p) => p.id === ttsDraft.provider);
+  const isEnrollmentActive =
+    enrolling ||
+    (voiceprint.phrases_recorded > 0 &&
+      voiceprint.phrases_recorded < voiceprint.phrases_required);
 
   return (
     <main className="min-h-screen bg-zinc-950 p-6 text-zinc-100">
@@ -631,9 +638,7 @@ export function SettingsWindow() {
               </div>
             </div>
 
-            {enrolling ||
-            (voiceprint.phrases_recorded > 0 &&
-              voiceprint.phrases_recorded < voiceprint.phrases_required) ? (
+            {isEnrollmentActive ? (
               <div className="rounded-lg border border-emerald-500/30 bg-emerald-950/20 p-3 space-y-2">
                 {(() => {
                   const inProgress =
@@ -678,9 +683,7 @@ export function SettingsWindow() {
                     : "Enroll Voiceprint (Phrase 1 of 3)"}
               </button>
 
-              {enrolling ||
-              (voiceprint.phrases_recorded > 0 &&
-                voiceprint.phrases_recorded < voiceprint.phrases_required) ? (
+              {isEnrollmentActive ? (
                 <button
                   type="button"
                   disabled={busy}

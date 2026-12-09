@@ -189,24 +189,33 @@ impl OsExecutor {
         if let Ok(mut state) = self.queue_state.lock() {
             state.aborted = false;
             self.aborted.store(false, Ordering::SeqCst);
+            if let Ok(mut guard) = self.abort_signal.0.lock() {
+                *guard = false;
+            }
         } else {
             self.aborted.store(false, Ordering::SeqCst);
-        }
-        if let Ok(mut guard) = self.abort_signal.0.lock() {
-            *guard = false;
+            if let Ok(mut guard) = self.abort_signal.0.lock() {
+                *guard = false;
+            }
         }
     }
 
     pub fn halt(&self) {
-        self.aborted.store(true, Ordering::SeqCst);
         self.override_monitor.set_computer_use_active(false);
         if let Ok(mut state) = self.queue_state.lock() {
             state.aborted = true;
             state.pending.clear();
-        }
-        if let Ok(mut guard) = self.abort_signal.0.lock() {
-            *guard = true;
-            self.abort_signal.1.notify_all();
+            self.aborted.store(true, Ordering::SeqCst);
+            if let Ok(mut guard) = self.abort_signal.0.lock() {
+                *guard = true;
+                self.abort_signal.1.notify_all();
+            }
+        } else {
+            self.aborted.store(true, Ordering::SeqCst);
+            if let Ok(mut guard) = self.abort_signal.0.lock() {
+                *guard = true;
+                self.abort_signal.1.notify_all();
+            }
         }
     }
 

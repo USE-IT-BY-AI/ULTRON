@@ -198,7 +198,8 @@ impl GlobalHotkeyWatcher {
         let watcher_monitor = monitor.clone();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let worker_stop = stop_flag.clone();
-        let worker = thread::Builder::new()
+        let hotkey = monitor.hotkey();
+        let worker = match thread::Builder::new()
             .name("ultron-kill-switch-carbon".to_string())
             .spawn(move || {
                 let receiver = GlobalHotKeyEvent::receiver();
@@ -208,10 +209,16 @@ impl GlobalHotkeyWatcher {
                         watcher_monitor.handle_carbon_event(event.id, pressed);
                     }
                 }
-            })
-            .map_err(|err| SafetyError::HidInit(format!("failed to spawn Kill Switch thread: {err}")))?;
+            }) {
+            Ok(thread) => thread,
+            Err(err) => {
+                let _ = registrar.unregister_kill_switch(hotkey);
+                return Err(SafetyError::HidInit(format!(
+                    "failed to spawn Kill Switch thread: {err}"
+                )));
+            }
+        };
 
-        let hotkey = monitor.hotkey();
         Ok((
             Self {
                 stop_flag,

@@ -1,9 +1,15 @@
-use crate::audio::capture::{AudioInputAdapter, CpalAudioInputAdapter};
-use crate::audio::ort_support::StandbyModelPaths;
+use crate::audio::capture::{AudioInputAdapter, CpalAudioInputAdapter, MonoResampler16k};
+use crate::audio::ort_support::{discover_voiceprint_model, StandbyModelPaths};
+use crate::audio::preroll::f32_to_i16_pcm;
 use crate::audio::standby::{
     CommandTrigger, StandbyAudioConfig, StandbyAudioEvent, StandbyAudioMachine, StandbyAudioRuntime,
 };
 use crate::audio::vad::{NoopVadDetector, SileroVadV5, VadDetector};
+use crate::audio::voiceprint::{
+    FileVoiceprintModelFactory, LazyVoiceprintVerifier, VerificationTier, VoiceprintGate,
+    VoiceprintProfileStore, VoiceprintStatus, DEFAULT_CONSECUTIVE_FAILURE_LIMIT,
+    DEFAULT_STANDARD_THRESHOLD, DEFAULT_STRICT_THRESHOLD, ENROLLMENT_PHRASE_COUNT,
+};
 use crate::audio::wakeword::{NoopWakeWordDetector, OpenWakeWordDetector, WakeWordDetector};
 use crate::audio::{AudioError, PostVadAudioBuffer};
 use crate::host::{NoopAudioCaptureController, UltronHost};
@@ -12,10 +18,14 @@ use crate::safety::iohid::MacOsIoHidAdapter;
 use crate::safety::ptt::{
     HidInputAdapter, PushToTalkEvent, PushToTalkHotkey, PushToTalkMonitor, SafetyError,
 };
+use ringbuf::traits::{Consumer, Producer, Split};
+use ringbuf::HeapRb;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::Path;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoiceError {
@@ -46,17 +56,34 @@ impl From<SafetyError> for VoiceError {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceprintUiSnapshot {
+    pub status: VoiceprintStatus,
+    pub enrolled_at_epoch_ms: Option<u64>,
+    pub phrases_required: usize,
+    pub phrases_recorded: usize,
+    pub standard_threshold: f32,
+    pub strict_threshold: f32,
+    pub model_available: bool,
+    pub wake_word_models_available: bool,
+}
+
 pub struct VoicePipelineOptions {
     pub vad: Box<dyn VadDetector>,
     pub wake_word: Box<dyn WakeWordDetector>,
     pub audio_config: StandbyAudioConfig,
     pub ptt_hotkey: PushToTalkHotkey,
+    pub voiceprint: Option<Arc<VoiceprintGate>>,
+    pub auth_notice_duration: std::time::Duration,
     pub start_paused: bool,
 }
 
 enum VoiceDispatchJob {
     BeginListeningAndPrewarm(CommandTrigger),
-    IssueAudioCommand(PostVadAudioBuffer),
+    HandleCapturedCommand {
+        buffer: PostVadAudioBuffer,
+        trigger: CommandTrigger,
+    },
     CancelListening,
     Shutdown,
 }
@@ -65,6 +92,7 @@ fn listening_detail(trigger: CommandTrigger) -> &'static str {
     match trigger {
         CommandTrigger::WakeWord => "Listening...",
         CommandTrigger::PushToTalk => "Push-to-Talk...",
+        CommandTrigger::FollowUp => "Follow-up listening...",
     }
 }
 
@@ -77,12 +105,69 @@ fn enqueue_capture_start(
     let _ = tx.send(VoiceDispatchJob::BeginListeningAndPrewarm(trigger));
 }
 
+fn capture_phrase_samples_16k(
+    adapter: &dyn AudioInputAdapter,
+    target_samples: usize,
+    min_samples: usize,
+    timeout: Duration,
+) -> Result<Vec<i16>, VoiceError> {
+    const ENROLL_RING_CAP: usize = 48_000 * 6;
+    const MIN_SPEECH_RMS: f32 = 0.01;
+
+    let rb = HeapRb::<f32>::new(ENROLL_RING_CAP);
+    let (mut producer, mut consumer) = rb.split();
+    let (format, stream) = adapter.open_input_stream(Box::new(move |samples| {
+        let _ = producer.push_slice(samples);
+    }))?;
+    let mut resampler = MonoResampler16k::new(format.sample_rate, format.channels)?;
+
+    let mut collected = Vec::with_capacity(target_samples);
+    let mut scratch = vec![0.0f32; 4096];
+    let deadline = Instant::now() + timeout;
+
+    while collected.len() < target_samples && Instant::now() < deadline {
+        let popped = consumer.pop_slice(&mut scratch);
+        if popped > 0 {
+            let mono_16k = resampler.push_interleaved(&scratch[..popped])?;
+            let remaining = target_samples.saturating_sub(collected.len());
+            collected.extend_from_slice(&mono_16k[..remaining.min(mono_16k.len())]);
+        } else {
+            thread::sleep(Duration::from_millis(8));
+        }
+    }
+
+    drop(stream);
+
+    if collected.len() < min_samples {
+        return Err(VoiceError::Audio(AudioError::InvalidPcm(
+            "Phrase too short; please speak for at least 1 second.".to_string(),
+        )));
+    }
+
+    let mean_sq: f64 = collected
+        .iter()
+        .map(|&s| f64::from(s) * f64::from(s))
+        .sum::<f64>()
+        / (collected.len() as f64);
+    if (mean_sq.sqrt() as f32) < MIN_SPEECH_RMS {
+        return Err(VoiceError::Audio(AudioError::InvalidPcm(
+            "No voice detected in phrase; please speak closer to your microphone.".to_string(),
+        )));
+    }
+
+    Ok(f32_to_i16_pcm(&collected))
+}
+
 pub struct VoicePipeline {
     host: Arc<UltronHost>,
+    audio_adapter: Arc<dyn AudioInputAdapter>,
     audio_runtime: Arc<StandbyAudioRuntime>,
-    _ptt_monitor: Option<PushToTalkMonitor>,
-    job_tx: Option<mpsc::Sender<VoiceDispatchJob>>,
-    dispatch_worker: Option<JoinHandle<()>>,
+    voiceprint: Option<Arc<VoiceprintGate>>,
+    wake_word_models_available: bool,
+    enrollment_draft: Mutex<Vec<Vec<f32>>>,
+    ptt_monitor: Mutex<Option<PushToTalkMonitor>>,
+    job_tx: Mutex<Option<mpsc::Sender<VoiceDispatchJob>>>,
+    dispatch_worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl VoicePipeline {
@@ -92,8 +177,18 @@ impl VoicePipeline {
         hid_adapter: Option<&dyn HidInputAdapter>,
         options: VoicePipelineOptions,
     ) -> Result<Self, VoiceError> {
+        let voiceprint = options.voiceprint.clone();
+        let wake_word_models_available = options.audio_config.wake_word_available
+            || voiceprint
+                .as_ref()
+                .is_some_and(|g| !g.can_use_wake_word() && g.verifier().model_available());
+
+        let _ = host.set_voiceprint_gate(voiceprint.clone());
+
         let (job_tx, job_rx) = mpsc::channel::<VoiceDispatchJob>();
         let dispatch_host = host.clone();
+        let dispatch_voiceprint = voiceprint.clone();
+        let notice_duration = options.auth_notice_duration;
         let dispatch_worker = thread::Builder::new()
             .name("ultron-voice-dispatch".to_string())
             .spawn(move || {
@@ -103,10 +198,59 @@ impl VoicePipeline {
                             let _ = dispatch_host
                                 .begin_voice_listening_and_prewarm(listening_detail(trigger));
                         }
-                        VoiceDispatchJob::IssueAudioCommand(buffer) => {
-                            let _ = dispatch_host.issue_audio_command(buffer);
+                        VoiceDispatchJob::HandleCapturedCommand { mut buffer, trigger } => {
+                            match trigger {
+                                CommandTrigger::PushToTalk => {
+                                    buffer.voiceprint_score = 1.0;
+                                    if let Some(ref gate) = dispatch_voiceprint {
+                                        gate.reset_failures();
+                                    }
+                                    let _ = dispatch_host.issue_audio_command(buffer);
+                                }
+                                CommandTrigger::WakeWord | CommandTrigger::FollowUp => {
+                                    if let Some(ref gate) = dispatch_voiceprint {
+                                        let outcome = buffer.to_i16_samples().and_then(|pcm| {
+                                            gate.verify_command(&pcm, VerificationTier::Standard)
+                                        });
+                                        match outcome {
+                                            Ok(verdict) if verdict.passed => {
+                                                gate.reset_failures();
+                                                buffer.voiceprint_score = verdict.score;
+                                                let _ = dispatch_host.issue_audio_command(buffer);
+                                            }
+                                            _ => {
+                                                let (_count, hit_limit) = gate.record_failure();
+                                                gate.release_on_standby();
+                                                if hit_limit {
+                                                    if let Ok(epoch) =
+                                                        dispatch_host.notify_voiceprint_auth_failure()
+                                                    {
+                                                        if notice_duration > Duration::ZERO {
+                                                            let clear_host = dispatch_host.clone();
+                                                            thread::spawn(move || {
+                                                                thread::sleep(notice_duration);
+                                                                let _ = clear_host
+                                                                    .clear_auth_notice_if_epoch(
+                                                                        epoch,
+                                                                    );
+                                                            });
+                                                        }
+                                                    }
+                                                } else {
+                                                    let _ = dispatch_host.cancel_voice_listening();
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        let _ = dispatch_host.issue_audio_command(buffer);
+                                    }
+                                }
+                            }
                         }
                         VoiceDispatchJob::CancelListening => {
+                            if let Some(ref gate) = dispatch_voiceprint {
+                                gate.release_on_standby();
+                            }
                             let _ = dispatch_host.cancel_voice_listening();
                         }
                         VoiceDispatchJob::Shutdown => break,
@@ -123,20 +267,28 @@ impl VoicePipeline {
 
         let event_host = host.clone();
         let event_tx = job_tx.clone();
+        let event_voiceprint = voiceprint.clone();
         let audio_runtime = Arc::new(StandbyAudioRuntime::start(
-            audio_adapter,
+            audio_adapter.clone(),
             machine,
             move |event| match event {
                 StandbyAudioEvent::WakeWordDetected { .. } => {
+                    if let Some(ref gate) = event_voiceprint {
+                        let _ = gate.prepare_on_wake_word();
+                    }
                     enqueue_capture_start(&event_host, &event_tx, CommandTrigger::WakeWord);
                 }
                 StandbyAudioEvent::PushToTalkStarted => {
                     enqueue_capture_start(&event_host, &event_tx, CommandTrigger::PushToTalk);
                 }
-                StandbyAudioEvent::CommandCaptured { buffer, .. } => {
-                    let _ = event_tx.send(VoiceDispatchJob::IssueAudioCommand(buffer));
+                StandbyAudioEvent::CommandCaptured { buffer, trigger } => {
+                    let _ = event_tx.send(VoiceDispatchJob::HandleCapturedCommand {
+                        buffer,
+                        trigger,
+                    });
                 }
-                StandbyAudioEvent::CaptureDiscarded { .. } => {
+                StandbyAudioEvent::CaptureDiscarded { .. }
+                | StandbyAudioEvent::FollowUpExpired => {
                     let _ = event_tx.send(VoiceDispatchJob::CancelListening);
                 }
             },
@@ -175,18 +327,23 @@ impl VoicePipeline {
 
         Ok(Self {
             host,
+            audio_adapter,
             audio_runtime,
-            _ptt_monitor: ptt_monitor,
-            job_tx: Some(job_tx),
-            dispatch_worker: Some(dispatch_worker),
+            voiceprint,
+            wake_word_models_available,
+            enrollment_draft: Mutex::new(Vec::new()),
+            ptt_monitor: Mutex::new(ptt_monitor),
+            job_tx: Mutex::new(Some(job_tx)),
+            dispatch_worker: Mutex::new(Some(dispatch_worker)),
         })
     }
 
     pub fn start_system(
         host: Arc<UltronHost>,
+        config_dir: &Path,
         resource_dir: Option<&Path>,
     ) -> Result<Self, VoiceError> {
-        let (vad, wake_word, models_present): (
+        let (vad, wake_word, wake_models_present): (
             Box<dyn VadDetector>,
             Box<dyn WakeWordDetector>,
             bool,
@@ -204,9 +361,21 @@ impl VoicePipeline {
             (Box::new(NoopVadDetector), Box::new(NoopWakeWordDetector), false)
         };
 
-        // Start in Standby when Wake Word models are installed (Voiceprint CAM++ enforcement
-        // lands in #18); otherwise stay Paused (Push-to-Talk-only) with the mic released.
-        let start_paused = !models_present;
+        let profile = Arc::new(VoiceprintProfileStore::load_or_default(
+            config_dir.join("voiceprint.json"),
+        )?);
+        let campp_path = discover_voiceprint_model(resource_dir);
+        let verifier = Arc::new(LazyVoiceprintVerifier::new(Arc::new(
+            FileVoiceprintModelFactory::new(campp_path),
+        )));
+        let voiceprint_gate = Arc::new(VoiceprintGate::new(
+            profile,
+            verifier,
+            DEFAULT_CONSECUTIVE_FAILURE_LIMIT,
+        ));
+
+        let wake_word_ready = wake_models_present && voiceprint_gate.can_use_wake_word();
+        let start_paused = !wake_word_ready;
 
         let audio_adapter = Arc::new(CpalAudioInputAdapter);
         #[cfg(target_os = "macos")]
@@ -217,7 +386,7 @@ impl VoicePipeline {
         #[cfg(not(target_os = "macos"))]
         let hid_opt: Option<&dyn HidInputAdapter> = None;
 
-        Self::start(
+        let mut pipeline = Self::start(
             host,
             audio_adapter,
             hid_opt,
@@ -225,29 +394,199 @@ impl VoicePipeline {
                 vad,
                 wake_word,
                 audio_config: StandbyAudioConfig {
-                    wake_word_available: models_present,
+                    wake_word_available: wake_word_ready,
                     ..Default::default()
                 },
                 ptt_hotkey: PushToTalkHotkey::default(),
+                voiceprint: Some(voiceprint_gate),
+                auth_notice_duration: Duration::from_secs(4),
                 start_paused,
             },
-        )
+        )?;
+        pipeline.wake_word_models_available = wake_models_present;
+        Ok(pipeline)
+    }
+
+    pub fn voiceprint_status(&self) -> VoiceprintUiSnapshot {
+        let recorded = self
+            .enrollment_draft
+            .lock()
+            .map(|d| d.len())
+            .unwrap_or(0);
+        if let Some(ref gate) = self.voiceprint {
+            let snap = gate.snapshot();
+            VoiceprintUiSnapshot {
+                status: snap.status,
+                enrolled_at_epoch_ms: snap.enrolled_at_epoch_ms,
+                phrases_required: snap.phrases_required,
+                phrases_recorded: if snap.status == VoiceprintStatus::Enrolled && recorded == 0 {
+                    snap.phrases_required
+                } else {
+                    recorded
+                },
+                standard_threshold: snap.standard_threshold,
+                strict_threshold: snap.strict_threshold,
+                model_available: snap.model_available,
+                wake_word_models_available: self.wake_word_models_available,
+            }
+        } else {
+            VoiceprintUiSnapshot {
+                status: VoiceprintStatus::Unenrolled,
+                enrolled_at_epoch_ms: None,
+                phrases_required: ENROLLMENT_PHRASE_COUNT,
+                phrases_recorded: recorded,
+                standard_threshold: DEFAULT_STANDARD_THRESHOLD,
+                strict_threshold: DEFAULT_STRICT_THRESHOLD,
+                model_available: false,
+                wake_word_models_available: self.wake_word_models_available,
+            }
+        }
+    }
+
+    pub fn record_voiceprint_phrase(&self) -> Result<VoiceprintUiSnapshot, VoiceError> {
+        let Some(ref gate) = self.voiceprint else {
+            return Err(VoiceError::Audio(AudioError::Capture(
+                "voiceprint gate unavailable".to_string(),
+            )));
+        };
+        if !gate.verifier().model_available() {
+            return Err(VoiceError::Audio(AudioError::Onnx(
+                "WeSpeaker CAM++ model (voxceleb_CAM++.onnx) not installed".to_string(),
+            )));
+        }
+
+        let was_paused = self.audio_runtime.is_paused();
+        if !was_paused {
+            let _ = self.audio_runtime.set_paused(true);
+        }
+
+        let capture_result = capture_phrase_samples_16k(
+            &*self.audio_adapter,
+            16_000,
+            8_000,
+            Duration::from_secs(5),
+        );
+        let pcm_i16 = match capture_result {
+            Ok(pcm) => pcm,
+            Err(err) => {
+                if !was_paused {
+                    let _ = self.audio_runtime.set_paused(false);
+                }
+                return Err(err);
+            }
+        };
+
+        let embedding = gate.verifier().extract_embedding(&pcm_i16)?;
+        gate.release_on_standby();
+
+        let completed_embeddings = {
+            let mut draft = self
+                .enrollment_draft
+                .lock()
+                .map_err(|_| AudioError::LockPoisoned)?;
+            draft.push(embedding);
+            if draft.len() >= ENROLLMENT_PHRASE_COUNT {
+                let batch = draft.drain(..ENROLLMENT_PHRASE_COUNT).collect::<Vec<_>>();
+                Some(batch)
+            } else {
+                None
+            }
+        };
+
+        if let Some(batch) = completed_embeddings {
+            let snap = gate.enroll_embeddings(&batch)?;
+            let wake_word_ready = self.wake_word_models_available && gate.can_use_wake_word();
+            let _ = self.audio_runtime.set_wake_word_enabled(wake_word_ready);
+            if wake_word_ready {
+                if self.audio_runtime.set_paused(false).is_ok() {
+                    let _ = self.host.sync_paused_state(false);
+                }
+            } else {
+                let _ = self.host.sync_paused_state(true);
+            }
+            Ok(VoiceprintUiSnapshot {
+                status: snap.status,
+                enrolled_at_epoch_ms: snap.enrolled_at_epoch_ms,
+                phrases_required: snap.phrases_required,
+                phrases_recorded: snap.phrases_required,
+                standard_threshold: snap.standard_threshold,
+                strict_threshold: snap.strict_threshold,
+                model_available: snap.model_available,
+                wake_word_models_available: self.wake_word_models_available,
+            })
+        } else {
+            if !was_paused {
+                let _ = self.audio_runtime.set_paused(false);
+            }
+            Ok(self.voiceprint_status())
+        }
+    }
+
+    pub fn cancel_voiceprint_enrollment(&self) -> Result<VoiceprintUiSnapshot, VoiceError> {
+        if let Ok(mut draft) = self.enrollment_draft.lock() {
+            draft.clear();
+        }
+        if let Some(ref gate) = self.voiceprint {
+            gate.release_on_standby();
+        }
+        Ok(self.voiceprint_status())
+    }
+
+    pub fn skip_voiceprint_enrollment(&self) -> Result<VoiceprintUiSnapshot, VoiceError> {
+        if let Ok(mut draft) = self.enrollment_draft.lock() {
+            draft.clear();
+        }
+        if let Some(ref gate) = self.voiceprint {
+            gate.skip_enrollment()?;
+            gate.release_on_standby();
+        }
+        let _ = self.audio_runtime.set_wake_word_enabled(false);
+        let _ = self.audio_runtime.set_paused(true);
+        let _ = self.host.sync_paused_state(true);
+        Ok(self.voiceprint_status())
+    }
+
+    pub fn clear_voiceprint_enrollment(&self) -> Result<VoiceprintUiSnapshot, VoiceError> {
+        if let Ok(mut draft) = self.enrollment_draft.lock() {
+            draft.clear();
+        }
+        if let Some(ref gate) = self.voiceprint {
+            gate.clear_enrollment()?;
+            gate.release_on_standby();
+        }
+        let _ = self.audio_runtime.set_wake_word_enabled(false);
+        let _ = self.audio_runtime.set_paused(true);
+        let _ = self.host.sync_paused_state(true);
+        Ok(self.voiceprint_status())
+    }
+
+    pub fn shutdown(&self) {
+        if let Ok(mut guard) = self.ptt_monitor.lock() {
+            *guard = None;
+        }
+        let _ = self
+            .host
+            .set_audio_capture_controller(Arc::new(NoopAudioCaptureController));
+        let _ = self.audio_runtime.set_paused(true);
+        if let Some(ref gate) = self.voiceprint {
+            gate.release_on_standby();
+        }
+        if let Ok(mut guard) = self.job_tx.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(VoiceDispatchJob::Shutdown);
+            }
+        }
+        if let Ok(mut guard) = self.dispatch_worker.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
     }
 }
 
 impl Drop for VoicePipeline {
     fn drop(&mut self) {
-        self._ptt_monitor = None;
-        let _ = self
-            .host
-            .set_audio_capture_controller(Arc::new(NoopAudioCaptureController));
-        let _ = self.audio_runtime.set_paused(true);
-        if let Some(tx) = self.job_tx.take() {
-            let _ = tx.send(VoiceDispatchJob::Shutdown);
-        }
-        if let Some(handle) = self.dispatch_worker.take() {
-            let _ = handle.join();
-        }
+        self.shutdown();
     }
 }
 
@@ -532,9 +871,12 @@ mod tests {
                     vad_hangover_frames: 2,
                     end_of_speech_silence_frames: 3,
                     min_command_samples: 512,
+                    follow_up_duration: Duration::from_millis(80),
                     ..Default::default()
                 },
                 ptt_hotkey: PushToTalkHotkey::default(),
+                voiceprint: None,
+                auth_notice_duration: Duration::from_millis(60),
                 start_paused: false,
             },
         )
@@ -611,6 +953,8 @@ mod tests {
                     ..Default::default()
                 },
                 ptt_hotkey: PushToTalkHotkey::default(),
+                voiceprint: None,
+                auth_notice_duration: Duration::from_millis(60),
                 start_paused: false,
             },
         )
@@ -695,6 +1039,8 @@ mod tests {
                     ..Default::default()
                 },
                 ptt_hotkey: PushToTalkHotkey::default(),
+                voiceprint: None,
+                auth_notice_duration: Duration::from_millis(60),
                 start_paused: true,
             },
         )
@@ -764,6 +1110,8 @@ mod tests {
                     ..Default::default()
                 },
                 ptt_hotkey: PushToTalkHotkey::default(),
+                voiceprint: None,
+                auth_notice_duration: Duration::from_millis(60),
                 start_paused: false,
             },
         )
@@ -821,5 +1169,331 @@ mod tests {
             .filter(|m| matches!(m, IpcOutbound::AudioCommandStream { .. }))
             .count();
         assert_eq!(audio_streams, 2);
+    }
+
+    struct MutableVoiceprintEmbedder(Arc<Mutex<Vec<f32>>>);
+    impl crate::audio::voiceprint::VoiceprintEmbedder for MutableVoiceprintEmbedder {
+        fn embed_pcm_i16(&mut self, _samples: &[i16]) -> Result<Vec<f32>, AudioError> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+    }
+
+    struct MutableVoiceprintFactory {
+        next_vec: Arc<Mutex<Vec<f32>>>,
+    }
+    impl crate::audio::voiceprint::VoiceprintModelFactory for MutableVoiceprintFactory {
+        fn load(&self) -> Result<Box<dyn crate::audio::voiceprint::VoiceprintEmbedder>, AudioError> {
+            Ok(Box::new(MutableVoiceprintEmbedder(self.next_vec.clone())))
+        }
+
+        fn is_available(&self) -> bool {
+            true
+        }
+    }
+
+    fn vp_unit_vec(primary: usize) -> Vec<f32> {
+        let mut v = vec![0.0f32; crate::audio::voiceprint::WESPEAKER_EMBEDDING_DIM];
+        v[primary] = 1.0;
+        v
+    }
+
+    #[test]
+    fn wake_word_lazy_loads_campp_ignores_below_standard_and_suggests_ptt_after_three_failures() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let vp_path = std::env::temp_dir().join(format!("ultron-vp-gate-{uniq}.json"));
+        let store = Arc::new(VoiceprintProfileStore::load_or_default(&vp_path).unwrap());
+        let owner = vp_unit_vec(0);
+        store
+            .enroll_embeddings(&[owner.clone(), owner.clone(), owner], true)
+            .unwrap();
+
+        let next_vec = Arc::new(Mutex::new(vp_unit_vec(1)));
+        let verifier = Arc::new(LazyVoiceprintVerifier::new(Arc::new(
+            MutableVoiceprintFactory {
+                next_vec: next_vec.clone(),
+            },
+        )));
+        let gate = Arc::new(VoiceprintGate::new(
+            store,
+            verifier,
+            DEFAULT_CONSECUTIVE_FAILURE_LIMIT,
+        ));
+
+        let launcher = Arc::new(FakeLauncher::new());
+        let sidecar = SidecarManager::new(launcher, Arc::new(FakeClock::new()));
+        let transport = Arc::new(AutoTransport::new());
+        let hud = Arc::new(TestHudHost::new());
+        let host = Arc::new(UltronHost::new(sidecar, transport.clone(), hud.clone()));
+        let audio_adapter = Arc::new(FakeAudioInputAdapter::new());
+
+        let _pipeline = VoicePipeline::start(
+            host.clone(),
+            audio_adapter.clone(),
+            None,
+            VoicePipelineOptions {
+                vad: Box::new(EnergyVad),
+                wake_word: Box::new(ThresholdWakeWord {
+                    trigger_after_calls: 2,
+                    calls: 0,
+                }),
+                audio_config: StandbyAudioConfig {
+                    pre_roll_samples: 2_560,
+                    command_onset_padding_samples: 512,
+                    vad_hangover_frames: 2,
+                    end_of_speech_silence_frames: 2,
+                    min_command_samples: 512,
+                    follow_up_duration: Duration::from_millis(80),
+                    ..Default::default()
+                },
+                ptt_hotkey: PushToTalkHotkey::default(),
+                voiceprint: Some(gate.clone()),
+                auth_notice_duration: Duration::from_millis(80),
+                start_paused: false,
+            },
+        )
+        .expect("start voice pipeline");
+
+        assert!(!gate.is_model_loaded());
+
+        for attempt in 1..=3 {
+            audio_adapter.push_samples(&vec![0.5f32; 2_560]);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !gate.is_model_loaded() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(gate.is_model_loaded(), "Wake Word must lazy-load CAM++");
+
+            audio_adapter.push_samples(&vec![0.4f32; 1_536]);
+            audio_adapter.push_samples(&vec![0.0f32; 1_536]);
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while gate.consecutive_failures() < attempt && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(gate.consecutive_failures(), attempt);
+            assert!(
+                transport
+                    .outbound_messages()
+                    .iter()
+                    .all(|m| !matches!(m, IpcOutbound::AudioCommandStream { .. })),
+                "unverified commands must never reach Sidecar"
+            );
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while gate.is_model_loaded() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!gate.is_model_loaded(), "CAM++ must unload on Standby return");
+
+            if attempt < 3 {
+                assert!(host.current_state().notice.is_none());
+            } else {
+                let notice = host.current_state().notice.expect("3rd failure shows suggestion");
+                assert!(notice.contains("Push-to-Talk"));
+                assert!(hud.is_hud_active());
+            }
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hud.is_hud_active() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!hud.is_hud_active());
+
+        let _ = std::fs::remove_file(&vp_path);
+    }
+
+    #[test]
+    fn verified_command_opens_follow_up_enforces_standard_threshold_and_expires_to_standby() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let vp_path = std::env::temp_dir().join(format!("ultron-vp-followup-{uniq}.json"));
+        let store = Arc::new(VoiceprintProfileStore::load_or_default(&vp_path).unwrap());
+        let owner = vp_unit_vec(0);
+        store
+            .enroll_embeddings(&[owner.clone(), owner.clone(), owner], true)
+            .unwrap();
+
+        let next_vec = Arc::new(Mutex::new(vp_unit_vec(0)));
+        let verifier = Arc::new(LazyVoiceprintVerifier::new(Arc::new(
+            MutableVoiceprintFactory {
+                next_vec: next_vec.clone(),
+            },
+        )));
+        let gate = Arc::new(VoiceprintGate::new(
+            store,
+            verifier,
+            DEFAULT_CONSECUTIVE_FAILURE_LIMIT,
+        ));
+
+        let launcher = Arc::new(FakeLauncher::new());
+        let sidecar = SidecarManager::new(launcher, Arc::new(FakeClock::new()));
+        let transport = Arc::new(AutoTransport::new());
+        let hud = Arc::new(TestHudHost::new());
+        let host = Arc::new(UltronHost::new(sidecar, transport.clone(), hud.clone()));
+        let audio_adapter = Arc::new(FakeAudioInputAdapter::new());
+
+        let _pipeline = VoicePipeline::start(
+            host.clone(),
+            audio_adapter.clone(),
+            None,
+            VoicePipelineOptions {
+                vad: Box::new(EnergyVad),
+                wake_word: Box::new(ThresholdWakeWord {
+                    trigger_after_calls: 2,
+                    calls: 0,
+                }),
+                audio_config: StandbyAudioConfig {
+                    pre_roll_samples: 2_560,
+                    command_onset_padding_samples: 512,
+                    vad_hangover_frames: 2,
+                    end_of_speech_silence_frames: 2,
+                    min_command_samples: 512,
+                    follow_up_duration: Duration::from_millis(300),
+                    follow_up_window_frames: 20,
+                    ..Default::default()
+                },
+                ptt_hotkey: PushToTalkHotkey::default(),
+                voiceprint: Some(gate.clone()),
+                auth_notice_duration: Duration::from_millis(60),
+                start_paused: false,
+            },
+        )
+        .expect("start voice pipeline");
+
+        audio_adapter.push_samples(&vec![0.5f32; 2_560]);
+        audio_adapter.push_samples(&vec![0.4f32; 1_536]);
+        audio_adapter.push_samples(&vec![0.0f32; 1_536]);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (transport
+            .outbound_messages()
+            .iter()
+            .filter(|m| matches!(m, IpcOutbound::AudioCommandStream { .. }))
+            .count()
+            < 1
+            || host.current_state().detail != "Follow-up listening...")
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(host.current_state().detail, "Follow-up listening...");
+        assert!(gate.is_model_loaded());
+
+        audio_adapter.push_samples(&vec![0.4f32; 1_536]);
+        audio_adapter.push_samples(&vec![0.0f32; 1_536]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while transport
+            .outbound_messages()
+            .iter()
+            .filter(|m| matches!(m, IpcOutbound::AudioCommandStream { .. }))
+            .count()
+            < 2
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            transport
+                .outbound_messages()
+                .iter()
+                .filter(|m| matches!(m, IpcOutbound::AudioCommandStream { .. }))
+                .count(),
+            2
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (hud.is_hud_active() || gate.is_model_loaded()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!hud.is_hud_active());
+        assert!(!gate.is_model_loaded());
+
+        let _ = std::fs::remove_file(&vp_path);
+    }
+
+    #[test]
+    fn three_phrase_enrollment_and_skip_control_wake_word_and_paused_mode() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let vp_path = std::env::temp_dir().join(format!("ultron-vp-enroll-flow-{uniq}.json"));
+        let store = Arc::new(VoiceprintProfileStore::load_or_default(&vp_path).unwrap());
+        let next_vec = Arc::new(Mutex::new(vp_unit_vec(0)));
+        let verifier = Arc::new(LazyVoiceprintVerifier::new(Arc::new(
+            MutableVoiceprintFactory { next_vec },
+        )));
+        let gate = Arc::new(VoiceprintGate::new(
+            store,
+            verifier,
+            DEFAULT_CONSECUTIVE_FAILURE_LIMIT,
+        ));
+
+        let launcher = Arc::new(FakeLauncher::new());
+        let sidecar = SidecarManager::new(launcher, Arc::new(FakeClock::new()));
+        let transport = Arc::new(AutoTransport::new());
+        let hud = Arc::new(TestHudHost::new());
+        let host = Arc::new(UltronHost::new(sidecar, transport, hud));
+        let audio_adapter = Arc::new(FakeAudioInputAdapter::new());
+
+        let pipeline = VoicePipeline::start(
+            host.clone(),
+            audio_adapter.clone(),
+            None,
+            VoicePipelineOptions {
+                vad: Box::new(EnergyVad),
+                wake_word: Box::new(ThresholdWakeWord {
+                    trigger_after_calls: 99,
+                    calls: 0,
+                }),
+                audio_config: StandbyAudioConfig {
+                    wake_word_available: false,
+                    ..Default::default()
+                },
+                ptt_hotkey: PushToTalkHotkey::default(),
+                voiceprint: Some(gate.clone()),
+                auth_notice_duration: Duration::from_millis(60),
+                start_paused: true,
+            },
+        )
+        .expect("start unenrolled pipeline");
+
+        assert_eq!(host.current_state().state, UltronState::Paused);
+        assert_eq!(audio_adapter.active_streams(), 0);
+        assert!(host.toggle_pause().is_err());
+
+        for phrase in 1..=3 {
+            let feeder = audio_adapter.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                feeder.push_samples(&vec![0.4f32; 16_000]);
+            });
+            let snap = pipeline
+                .record_voiceprint_phrase()
+                .expect("record enrollment phrase");
+            if phrase < 3 {
+                assert_eq!(snap.phrases_recorded, phrase);
+                assert_eq!(snap.status, VoiceprintStatus::Unenrolled);
+            } else {
+                assert_eq!(snap.status, VoiceprintStatus::Enrolled);
+                assert_eq!(snap.phrases_recorded, 3);
+            }
+        }
+        assert!(!gate.is_model_loaded());
+
+        let skipped = pipeline
+            .skip_voiceprint_enrollment()
+            .expect("skip enrollment");
+        assert_eq!(skipped.status, VoiceprintStatus::SkippedPttOnly);
+        assert_eq!(host.current_state().state, UltronState::Paused);
+        assert_eq!(audio_adapter.active_streams(), 0);
+
+        let _ = std::fs::remove_file(&vp_path);
     }
 }

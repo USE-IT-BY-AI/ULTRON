@@ -9,12 +9,13 @@ use ringbuf::{HeapCons, HeapRb};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandTrigger {
     WakeWord,
     PushToTalk,
+    FollowUp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +29,7 @@ pub enum DiscardReason {
 pub enum StandbyListeningMode {
     Standby,
     CapturingWakeCommand,
+    FollowUpWindow,
     CapturingPushToTalk,
     Paused,
 }
@@ -42,6 +44,7 @@ enum RestingMode {
 enum CapturePhase {
     Inactive,
     CapturingWakeCommand,
+    FollowUpWindow,
     CapturingPushToTalk,
 }
 
@@ -59,6 +62,7 @@ pub enum StandbyAudioEvent {
         trigger: CommandTrigger,
         reason: DiscardReason,
     },
+    FollowUpExpired,
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +74,8 @@ pub struct StandbyAudioConfig {
     pub vad_hangover_frames: usize,
     pub end_of_speech_silence_frames: usize,
     pub no_speech_timeout_frames: usize,
+    pub follow_up_window_frames: usize,
+    pub follow_up_duration: Duration,
     pub min_command_samples: usize,
     pub max_command_samples: usize,
     pub wake_word_available: bool,
@@ -85,6 +91,8 @@ impl Default for StandbyAudioConfig {
             vad_hangover_frames: 15,              // ~480 ms
             end_of_speech_silence_frames: 25,     // ~800 ms
             no_speech_timeout_frames: 125,        // ~4.0 s if no command follows wake word
+            follow_up_window_frames: 250,         // ~8.0 s follow-up window @ 32 ms/frame
+            follow_up_duration: Duration::from_secs(8),
             min_command_samples: 3_200,           // 200 ms
             max_command_samples: 15 * 16_000,     // 15 s
             wake_word_available: true,
@@ -161,6 +169,7 @@ impl StandbyAudioMachine {
     pub fn mode(&self) -> StandbyListeningMode {
         match self.phase {
             CapturePhase::CapturingWakeCommand => StandbyListeningMode::CapturingWakeCommand,
+            CapturePhase::FollowUpWindow => StandbyListeningMode::FollowUpWindow,
             CapturePhase::CapturingPushToTalk => StandbyListeningMode::CapturingPushToTalk,
             CapturePhase::Inactive => match self.resting {
                 RestingMode::Standby => StandbyListeningMode::Standby,
@@ -184,6 +193,16 @@ impl StandbyAudioMachine {
     fn return_to_resting(&mut self) {
         self.reset_detectors();
         self.phase = CapturePhase::Inactive;
+    }
+
+    pub fn set_wake_word_enabled(&mut self, enabled: bool) {
+        self.config.wake_word_available = enabled;
+        if !enabled {
+            self.resting = RestingMode::Paused;
+            if self.phase != CapturePhase::CapturingPushToTalk {
+                self.return_to_resting();
+            }
+        }
     }
 
     pub fn set_paused(&mut self, paused: bool) -> Result<(), AudioError> {
@@ -219,8 +238,35 @@ impl StandbyAudioMachine {
         vec![event]
     }
 
+    pub fn follow_up_duration(&self) -> Duration {
+        self.config.follow_up_duration
+    }
+
+    pub fn is_follow_up_speech_seen(&self) -> bool {
+        self.phase == CapturePhase::FollowUpWindow && self.capture.speech_seen
+    }
+
     pub fn abort_active_capture(&mut self) {
         self.return_to_resting();
+    }
+
+    pub fn begin_follow_up_window(&mut self) -> Result<(), AudioError> {
+        if self.resting == RestingMode::Paused || !self.config.wake_word_available {
+            return Err(AudioError::Capture(
+                "cannot open Follow-up Window while Paused or without Wake Word".to_string(),
+            ));
+        }
+        self.reset_detectors();
+        self.phase = CapturePhase::FollowUpWindow;
+        Ok(())
+    }
+
+    pub fn expire_follow_up_window(&mut self) -> Option<StandbyAudioEvent> {
+        if self.phase != CapturePhase::FollowUpWindow || self.capture.speech_seen {
+            return None;
+        }
+        self.return_to_resting();
+        Some(StandbyAudioEvent::FollowUpExpired)
     }
 
     pub fn push_16khz_samples(
@@ -248,6 +294,9 @@ impl StandbyAudioMachine {
                 }
                 StandbyListeningMode::CapturingWakeCommand => {
                     self.process_wake_command_frame(&frame, &mut events)?;
+                }
+                StandbyListeningMode::FollowUpWindow => {
+                    self.process_follow_up_frame(&frame, &mut events)?;
                 }
                 StandbyListeningMode::CapturingPushToTalk | StandbyListeningMode::Paused => {}
             }
@@ -312,6 +361,48 @@ impl StandbyAudioMachine {
         frame: &[f32],
         events: &mut Vec<StandbyAudioEvent>,
     ) -> Result<(), AudioError> {
+        self.process_active_command_frame(frame, CommandTrigger::WakeWord, events)
+    }
+
+    fn process_follow_up_frame(
+        &mut self,
+        frame: &[f32],
+        events: &mut Vec<StandbyAudioEvent>,
+    ) -> Result<(), AudioError> {
+        if !self.capture.speech_seen {
+            self.pre_roll.push(frame);
+            let prob = self.vad.speech_probability(frame)?;
+            if prob >= self.config.vad_threshold {
+                self.capture.speech_seen = true;
+                self.capture.silence_frames = 0;
+                if self.config.command_onset_padding_samples > 0 {
+                    self.capture.samples.extend(
+                        self.pre_roll
+                            .snapshot_tail(self.config.command_onset_padding_samples),
+                    );
+                } else {
+                    self.capture
+                        .append_bounded(frame, self.config.max_command_samples);
+                }
+            } else {
+                self.capture.frames_before_speech += 1;
+                if self.capture.frames_before_speech >= self.config.follow_up_window_frames {
+                    events.push(StandbyAudioEvent::FollowUpExpired);
+                    self.return_to_resting();
+                }
+            }
+            return Ok(());
+        }
+
+        self.process_active_command_frame(frame, CommandTrigger::FollowUp, events)
+    }
+
+    fn process_active_command_frame(
+        &mut self,
+        frame: &[f32],
+        trigger: CommandTrigger,
+        events: &mut Vec<StandbyAudioEvent>,
+    ) -> Result<(), AudioError> {
         self.capture
             .append_bounded(frame, self.config.max_command_samples);
 
@@ -325,7 +416,8 @@ impl StandbyAudioMachine {
             self.capture.frames_before_speech += 1;
         }
 
-        let timed_out_waiting_for_command = !self.capture.speech_seen
+        let timed_out_waiting_for_command = trigger == CommandTrigger::WakeWord
+            && !self.capture.speech_seen
             && self.capture.frames_before_speech >= self.config.no_speech_timeout_frames;
         let reached_max = self.capture.samples.len() >= self.config.max_command_samples;
         let reached_eos = self.capture.speech_seen
@@ -333,12 +425,12 @@ impl StandbyAudioMachine {
 
         if timed_out_waiting_for_command {
             events.push(StandbyAudioEvent::CaptureDiscarded {
-                trigger: CommandTrigger::WakeWord,
+                trigger,
                 reason: DiscardReason::NoSpeechTimeout,
             });
             self.return_to_resting();
         } else if reached_max || reached_eos {
-            events.push(self.finalize_command(CommandTrigger::WakeWord));
+            events.push(self.finalize_command(trigger));
             self.return_to_resting();
         }
 
@@ -358,7 +450,7 @@ impl StandbyAudioMachine {
         // unverified 0.0 until WeSpeaker CAM++ scoring is wired in #18.
         let voiceprint_score = match trigger {
             CommandTrigger::PushToTalk => 1.0,
-            CommandTrigger::WakeWord => 0.0,
+            CommandTrigger::WakeWord | CommandTrigger::FollowUp => 0.0,
         };
         match PostVadAudioBuffer::from_i16_mono_16khz(&pcm_i16, voiceprint_score) {
             Ok(buffer) => StandbyAudioEvent::CommandCaptured { buffer, trigger },
@@ -392,6 +484,7 @@ struct ActiveAudioStream {
 struct RuntimeShared {
     machine: StandbyAudioMachine,
     active_stream: Option<ActiveAudioStream>,
+    follow_up_deadline: Option<Instant>,
 }
 
 const RINGBUF_CAPACITY_SAMPLES: usize = 48_000 * 4;
@@ -420,6 +513,7 @@ impl StandbyAudioRuntime {
         let shared = Arc::new(Mutex::new(RuntimeShared {
             machine,
             active_stream: stream,
+            follow_up_deadline: None,
         }));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
@@ -433,7 +527,15 @@ impl StandbyAudioRuntime {
                     let Ok(mut guard) = worker_shared.lock() else {
                         break;
                     };
-                    Self::drain_stream_locked(&mut guard, &mut scratch)
+                    let mut evs = Self::drain_stream_locked(&mut guard, &mut scratch);
+                    if let Ok(ref mut list) = evs {
+                        if let Some(expired) =
+                            Self::check_follow_up_timeout_locked(&mut guard, Instant::now())
+                        {
+                            list.push(expired);
+                        }
+                    }
+                    evs
                 };
 
                 match events {
@@ -499,12 +601,53 @@ impl StandbyAudioRuntime {
                 all_events.extend(guard.machine.push_16khz_samples(&resampled)?);
             }
         }
+        if guard.machine.mode() != StandbyListeningMode::FollowUpWindow
+            || guard.machine.is_follow_up_speech_seen()
+        {
+            guard.follow_up_deadline = None;
+        }
         Ok(all_events)
+    }
+
+    fn check_follow_up_timeout_locked(
+        guard: &mut RuntimeShared,
+        now: Instant,
+    ) -> Option<StandbyAudioEvent> {
+        let deadline = guard.follow_up_deadline?;
+        if guard.machine.mode() != StandbyListeningMode::FollowUpWindow
+            || guard.machine.is_follow_up_speech_seen()
+        {
+            guard.follow_up_deadline = None;
+            return None;
+        }
+        if now >= deadline {
+            guard.follow_up_deadline = None;
+            return guard.machine.expire_follow_up_window();
+        }
+        None
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.shared
+            .lock()
+            .map(|g| g.machine.is_paused())
+            .unwrap_or(false)
+    }
+
+    pub fn set_wake_word_enabled(&self, enabled: bool) -> Result<(), AudioError> {
+        let mut guard = self.shared.lock().map_err(|_| AudioError::LockPoisoned)?;
+        guard.machine.set_wake_word_enabled(enabled);
+        if !enabled && guard.machine.mode() == StandbyListeningMode::Paused {
+            guard.follow_up_deadline = None;
+            guard.active_stream = None;
+        }
+        Ok(())
     }
 
     pub fn set_paused(&self, paused: bool) -> Result<(), AudioError> {
         let mut guard = self.shared.lock().map_err(|_| AudioError::LockPoisoned)?;
         if paused {
+            guard.follow_up_deadline = None;
             guard.machine.set_paused(true)?;
             // Drop the hardware input stream immediately to extinguish the macOS orange mic dot.
             guard.active_stream = None;
@@ -525,6 +668,7 @@ impl StandbyAudioRuntime {
     pub fn begin_push_to_talk(&self) -> Result<(), AudioError> {
         let events = {
             let mut guard = self.shared.lock().map_err(|_| AudioError::LockPoisoned)?;
+            guard.follow_up_deadline = None;
             if guard.active_stream.is_none() {
                 guard.active_stream = Some(Self::open_audio_stream(&*self.adapter)?);
             }
@@ -556,11 +700,19 @@ impl StandbyAudioRuntime {
 
     pub fn abort_active_capture(&self) {
         if let Ok(mut guard) = self.shared.lock() {
+            guard.follow_up_deadline = None;
             guard.machine.abort_active_capture();
             if guard.machine.is_paused() {
                 guard.active_stream = None;
             }
         }
+    }
+
+    pub fn begin_follow_up_window(&self) -> Result<(), AudioError> {
+        let mut guard = self.shared.lock().map_err(|_| AudioError::LockPoisoned)?;
+        guard.machine.begin_follow_up_window()?;
+        guard.follow_up_deadline = Some(Instant::now() + guard.machine.follow_up_duration());
+        Ok(())
     }
 }
 
@@ -571,6 +723,10 @@ impl crate::host::AudioCaptureController for StandbyAudioRuntime {
 
     fn abort_capture(&self) {
         StandbyAudioRuntime::abort_active_capture(self);
+    }
+
+    fn begin_follow_up_window(&self) -> Result<(), AudioError> {
+        StandbyAudioRuntime::begin_follow_up_window(self)
     }
 }
 
@@ -896,5 +1052,96 @@ mod tests {
             0,
             "PTT release after failed resume must still release microphone"
         );
+    }
+
+    #[test]
+    fn follow_up_window_captures_command_without_wake_word_and_expires_after_timeout() {
+        let vad_calls = Arc::new(AtomicUsize::new(0));
+        let wake_calls = Arc::new(AtomicUsize::new(0));
+        let mut machine = StandbyAudioMachine::new(
+            StandbyAudioConfig {
+                vad_threshold: 0.2,
+                command_onset_padding_samples: 512,
+                follow_up_window_frames: 4,
+                end_of_speech_silence_frames: 2,
+                min_command_samples: 512,
+                ..Default::default()
+            },
+            Box::new(EnergyVad {
+                calls: vad_calls.clone(),
+                threshold: 0.2,
+            }),
+            Box::new(CountingWakeWord {
+                calls: wake_calls.clone(),
+                seen_samples: Arc::new(Mutex::new(Vec::new())),
+                trigger_after_calls: 1,
+            }),
+        );
+
+        // Paused rejects opening a Follow-up Window
+        machine.set_paused(true).expect("pause");
+        assert!(machine.begin_follow_up_window().is_err());
+        machine.set_paused(false).expect("resume standby");
+
+        // 1. Open Follow-up Window -> silence expires after 4 frames without invoking WakeWord
+        machine.begin_follow_up_window().expect("open follow-up");
+        assert_eq!(machine.mode(), StandbyListeningMode::FollowUpWindow);
+        let mut expired = false;
+        for _ in 0..4 {
+            let evs = machine.push_16khz_samples(&vec![0.0f32; 512]).unwrap();
+            if evs.iter().any(|e| matches!(e, StandbyAudioEvent::FollowUpExpired)) {
+                expired = true;
+            }
+        }
+        assert!(expired, "silence must expire Follow-up Window back to Standby");
+        assert_eq!(machine.mode(), StandbyListeningMode::Standby);
+        assert_eq!(wake_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Re-open Follow-up Window -> speech captures Command without repeating Wake Word
+        machine.begin_follow_up_window().expect("re-open follow-up");
+        let mut events = Vec::new();
+        events.extend(machine.push_16khz_samples(&vec![0.5f32; 1_024]).unwrap());
+        events.extend(machine.push_16khz_samples(&vec![0.0f32; 1_024]).unwrap());
+        assert_eq!(wake_calls.load(Ordering::SeqCst), 0);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            StandbyAudioEvent::CommandCaptured {
+                trigger: CommandTrigger::FollowUp,
+                ..
+            }
+        )));
+        assert_eq!(machine.mode(), StandbyListeningMode::Standby);
+    }
+
+    #[test]
+    fn standby_runtime_follow_up_window_expires_on_wall_clock_timer() {
+        let adapter = Arc::new(FakeAudioInputAdapter::new());
+        let machine = StandbyAudioMachine::new(
+            StandbyAudioConfig {
+                follow_up_duration: Duration::from_millis(60),
+                ..Default::default()
+            },
+            Box::new(EnergyVad {
+                calls: Arc::new(AtomicUsize::new(0)),
+                threshold: 0.2,
+            }),
+            Box::new(CountingWakeWord {
+                calls: Arc::new(AtomicUsize::new(0)),
+                seen_samples: Arc::new(Mutex::new(Vec::new())),
+                trigger_after_calls: 99,
+            }),
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runtime = StandbyAudioRuntime::start(adapter, machine, move |ev| {
+            let _ = tx.send(ev);
+        })
+        .expect("start runtime");
+
+        runtime.begin_follow_up_window().expect("begin follow-up");
+        let ev = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("follow-up timer expiry");
+        assert_eq!(ev, StandbyAudioEvent::FollowUpExpired);
     }
 }

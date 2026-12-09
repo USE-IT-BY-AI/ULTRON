@@ -251,4 +251,47 @@ export async function runHudTests(): Promise<void> {
     false,
     "hides HUD once spoken playback completes"
   );
+
+  // 7. Follow-up Window and consecutive Voiceprint failure suggestion notice
+  let followUpHud = applyUiStateUpdate(initial, {
+    type: "ui.state_update",
+    state: "listening",
+    transcript: "",
+    detail: "Follow-up listening...",
+  });
+  assertEqual(followUpHud.visible, true, "Follow-up Window shows HUD");
+  assertEqual(
+    followUpHud.detail,
+    "Follow-up listening...",
+    "shows follow-up listening detail"
+  );
+
+  followUpHud = applyUiStateUpdate(followUpHud, {
+    type: "ui.state_update",
+    state: "standby",
+    transcript: "",
+    detail: "",
+    notice:
+      "Voiceprint not recognized. Try the Push-to-Talk Hotkey (Right Option) or manually re-enroll in Settings.",
+  });
+  assertEqual(
+    followUpHud.visible,
+    true,
+    "keeps HUD visible when Voiceprint failure suggestion notice is present"
+  );
+  assertEqual(
+    (followUpHud as { notice?: string }).notice?.includes("Push-to-Talk"),
+    true,
+    "includes Push-to-Talk Hotkey suggestion in notice"
+  );
+
+  followUpHud = applyUiStateUpdate(followUpHud, {
+    type: "ui.state_update",
+    state: "standby",
+  });
+  assertEqual(
+    followUpHud.visible,
+    false,
+    "hides HUD once notice clears to plain standby"
+  );
 }

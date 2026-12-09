@@ -1,9 +1,11 @@
 pub mod capture;
+pub mod fbank;
 pub mod mel;
 pub mod ort_support;
 pub mod preroll;
 pub mod standby;
 pub mod vad;
+pub mod voiceprint;
 pub mod wakeword;
 
 use std::fmt;
@@ -107,6 +109,26 @@ impl PostVadAudioBuffer {
             voiceprint_score,
         })
     }
+
+    pub fn to_i16_samples(&self) -> Result<Vec<i16>, AudioError> {
+        pcm_s16le_to_i16(&self.pcm_s16le)
+    }
+}
+
+pub fn pcm_s16le_to_i16(bytes: &[u8]) -> Result<Vec<i16>, AudioError> {
+    if bytes.is_empty() {
+        return Err(AudioError::EmptyBuffer);
+    }
+    if !bytes.len().is_multiple_of(2) {
+        return Err(AudioError::InvalidPcm(
+            "PCM16 buffer byte length must be even".to_string(),
+        ));
+    }
+    let (chunks, _) = bytes.as_chunks::<2>();
+    Ok(chunks
+        .iter()
+        .map(|chunk| i16::from_le_bytes(*chunk))
+        .collect())
 }
 
 pub fn validate_wav_bytes(wav_bytes: &[u8]) -> Result<(), AudioError> {

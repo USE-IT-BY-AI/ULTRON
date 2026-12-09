@@ -96,6 +96,24 @@ pub(crate) fn create_cpu_ep_session_from_memory(bytes: &[u8]) -> Result<Session,
         .map_err(|e| AudioError::Onnx(format!("failed to load in-memory ONNX model: {e}")))
 }
 
+fn candidate_model_dirs(resource_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(env_dir) = std::env::var("ULTRON_MODELS_DIR") {
+        dirs.push(PathBuf::from(env_dir));
+    }
+    if let Some(res) = resource_dir {
+        dirs.push(res.join("models"));
+        dirs.push(res.to_path_buf());
+    }
+    if let Some(repo_root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
+        dirs.push(repo_root.join("assets/models"));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd.join("assets/models"));
+    }
+    dirs
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StandbyModelPaths {
     pub silero_vad: PathBuf,
@@ -105,22 +123,7 @@ pub struct StandbyModelPaths {
 
 impl StandbyModelPaths {
     pub fn discover(resource_dir: Option<&Path>) -> Option<Self> {
-        let mut dirs = Vec::new();
-        if let Ok(env_dir) = std::env::var("ULTRON_MODELS_DIR") {
-            dirs.push(PathBuf::from(env_dir));
-        }
-        if let Some(res) = resource_dir {
-            dirs.push(res.join("models"));
-            dirs.push(res.to_path_buf());
-        }
-        if let Some(repo_root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
-            dirs.push(repo_root.join("assets/models"));
-        }
-        if let Ok(cwd) = std::env::current_dir() {
-            dirs.push(cwd.join("assets/models"));
-        }
-
-        for dir in dirs {
+        for dir in candidate_model_dirs(resource_dir) {
             let vad = if dir.join("silero_vad_16k_op15.onnx").exists() {
                 dir.join("silero_vad_16k_op15.onnx")
             } else {
@@ -138,6 +141,18 @@ impl StandbyModelPaths {
         }
         None
     }
+}
+
+pub fn discover_voiceprint_model(resource_dir: Option<&Path>) -> Option<PathBuf> {
+    for dir in candidate_model_dirs(resource_dir) {
+        for filename in ["voxceleb_CAM++.onnx", "voxceleb_campplus.onnx"] {
+            let path = dir.join(filename);
+            if path.exists() {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

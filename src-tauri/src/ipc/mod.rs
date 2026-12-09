@@ -59,6 +59,8 @@ pub struct UiStateUpdate {
     pub transcript: String,
     #[serde(default)]
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 impl UiStateUpdate {
@@ -72,6 +74,22 @@ impl UiStateUpdate {
             state,
             transcript: transcript.into(),
             detail: detail.into(),
+            notice: None,
+        }
+    }
+
+    pub fn with_notice(
+        state: UltronState,
+        transcript: impl Into<String>,
+        detail: impl Into<String>,
+        notice: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: "ui.state_update".to_string(),
+            state,
+            transcript: transcript.into(),
+            detail: detail.into(),
+            notice: Some(notice.into()),
         }
     }
 }
@@ -170,6 +188,8 @@ enum TaggedInbound {
         transcript: String,
         #[serde(default)]
         detail: String,
+        #[serde(default)]
+        notice: Option<String>,
     },
     #[serde(rename = "audio.reply")]
     AudioReply(AudioReplyPayload),
@@ -272,11 +292,12 @@ impl IpcTransport for TungsteniteIpcTransport {
                                 state,
                                 transcript,
                                 detail,
+                                notice,
                             }) => {
+                                let mut update = UiStateUpdate::new(state, transcript, detail);
+                                update.notice = notice;
                                 if inbound_tx
-                                    .send(Ok(Some(IpcInbound::UiStateUpdate(UiStateUpdate::new(
-                                        state, transcript, detail,
-                                    )))))
+                                    .send(Ok(Some(IpcInbound::UiStateUpdate(update))))
                                     .is_err()
                                 {
                                     break;

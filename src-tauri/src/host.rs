@@ -1,3 +1,4 @@
+use crate::audio::voiceprint::{VerificationTier, VoiceprintGate};
 use crate::audio::{
     AudioError, AudioOutputAdapter, NoopAudioOutputAdapter, PostVadAudioBuffer,
 };
@@ -80,6 +81,9 @@ pub trait HudWindowHost: Send + Sync {
 pub trait AudioCaptureController: Send + Sync {
     fn set_paused(&self, paused: bool) -> Result<(), AudioError>;
     fn abort_capture(&self);
+    fn begin_follow_up_window(&self) -> Result<(), AudioError> {
+        Err(AudioError::Capture("follow-up window not active".to_string()))
+    }
 }
 
 #[derive(Default)]
@@ -93,6 +97,26 @@ impl AudioCaptureController for NoopAudioCaptureController {
     fn abort_capture(&self) {}
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifiedVoiceConfirmation {
+    pub action_id: String,
+    pub voiceprint_score: f32,
+    pub threshold: f32,
+}
+
+pub trait ConfirmationGate: Send + Sync {
+    fn on_voice_confirmation(&self, confirmation: VerifiedVoiceConfirmation) -> Result<(), String>;
+}
+
+#[derive(Default)]
+pub struct NoopConfirmationGate;
+
+impl ConfirmationGate for NoopConfirmationGate {
+    fn on_voice_confirmation(&self, _confirmation: VerifiedVoiceConfirmation) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 pub struct UltronHost {
     sidecar: Mutex<SidecarManager>,
     command_gate: Mutex<()>,
@@ -101,6 +125,8 @@ pub struct UltronHost {
     hud: Arc<dyn HudWindowHost>,
     audio_output: Arc<dyn AudioOutputAdapter>,
     audio_capture: Mutex<Arc<dyn AudioCaptureController>>,
+    voiceprint_gate: Mutex<Option<Arc<VoiceprintGate>>>,
+    confirmation_gate: Mutex<Arc<dyn ConfirmationGate>>,
     settings: Option<Arc<ByokSettingsManager>>,
     synced_config_revision: Mutex<Option<u64>>,
     session_sender: Mutex<Option<Arc<dyn IpcSender>>>,
@@ -111,6 +137,7 @@ pub struct UltronHost {
     paused: AtomicBool,
     standby_linger: Duration,
     next_command_seq: AtomicU64,
+    auth_notice_epoch: AtomicU64,
 }
 
 impl UltronHost {
@@ -136,6 +163,8 @@ impl UltronHost {
             hud,
             audio_output: Arc::new(NoopAudioOutputAdapter),
             audio_capture: Mutex::new(Arc::new(NoopAudioCaptureController)),
+            voiceprint_gate: Mutex::new(None),
+            confirmation_gate: Mutex::new(Arc::new(NoopConfirmationGate)),
             settings: None,
             synced_config_revision: Mutex::new(None),
             session_sender: Mutex::new(None),
@@ -146,6 +175,7 @@ impl UltronHost {
             paused: AtomicBool::new(false),
             standby_linger,
             next_command_seq: AtomicU64::new(1),
+            auth_notice_epoch: AtomicU64::new(0),
         }
     }
 
@@ -159,6 +189,42 @@ impl UltronHost {
         self
     }
 
+    pub fn with_voiceprint_gate(self, gate: Arc<VoiceprintGate>) -> Self {
+        if let Ok(mut guard) = self.voiceprint_gate.lock() {
+            *guard = Some(gate);
+        }
+        self
+    }
+
+    pub fn set_voiceprint_gate(&self, gate: Option<Arc<VoiceprintGate>>) -> Result<(), HostError> {
+        let mut guard = self
+            .voiceprint_gate
+            .lock()
+            .map_err(|_| HostError::LockPoisoned)?;
+        *guard = gate;
+        Ok(())
+    }
+
+    pub fn voiceprint_gate(&self) -> Option<Arc<VoiceprintGate>> {
+        self.voiceprint_gate.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn with_confirmation_gate(self, gate: Arc<dyn ConfirmationGate>) -> Self {
+        if let Ok(mut guard) = self.confirmation_gate.lock() {
+            *guard = gate;
+        }
+        self
+    }
+
+    pub fn set_confirmation_gate(&self, gate: Arc<dyn ConfirmationGate>) -> Result<(), HostError> {
+        let mut guard = self
+            .confirmation_gate
+            .lock()
+            .map_err(|_| HostError::LockPoisoned)?;
+        *guard = gate;
+        Ok(())
+    }
+
     pub fn set_audio_capture_controller(
         &self,
         controller: Arc<dyn AudioCaptureController>,
@@ -169,6 +235,61 @@ impl UltronHost {
             .map_err(|_| HostError::LockPoisoned)?;
         *guard = controller;
         Ok(())
+    }
+
+    pub fn notify_voiceprint_auth_failure(&self) -> Result<u64, HostError> {
+        let mut update = UiStateUpdate::with_notice(
+            UltronState::Standby,
+            "",
+            "",
+            "Voiceprint not recognized. Try the Push-to-Talk Hotkey (Right Option) or manually re-enroll in Settings.",
+        );
+        if self.is_paused() {
+            update.state = UltronState::Paused;
+        }
+        self.apply_hud_state_update(update)?;
+        Ok(self.auth_notice_epoch.load(Ordering::SeqCst))
+    }
+
+    pub fn clear_auth_notice_if_epoch(&self, expected_epoch: u64) -> Result<(), HostError> {
+        if self.auth_notice_epoch.load(Ordering::SeqCst) != expected_epoch {
+            return Ok(());
+        }
+        let resting = if self.is_paused() {
+            UltronState::Paused
+        } else {
+            UltronState::Standby
+        };
+        self.apply_hud_state_update(UiStateUpdate::new(resting, "", ""))
+    }
+
+    pub fn evaluate_voice_confirmation(
+        &self,
+        action_id: &str,
+        samples_i16: &[i16],
+    ) -> Result<bool, HostError> {
+        let Some(gate) = self.voiceprint_gate() else {
+            return Ok(false);
+        };
+        let outcome = gate.verify_command(samples_i16, VerificationTier::Strict)?;
+        if !outcome.passed {
+            gate.record_failure();
+            return Ok(false);
+        }
+        gate.reset_failures();
+        let confirm_gate = self
+            .confirmation_gate
+            .lock()
+            .map_err(|_| HostError::LockPoisoned)?
+            .clone();
+        confirm_gate
+            .on_voice_confirmation(VerifiedVoiceConfirmation {
+                action_id: action_id.to_string(),
+                voiceprint_score: outcome.score,
+                threshold: outcome.threshold,
+            })
+            .map_err(HostError::Protocol)?;
+        Ok(true)
     }
 
     fn audio_capture_controller(&self) -> Arc<dyn AudioCaptureController> {
@@ -222,6 +343,10 @@ impl UltronHost {
             .map_err(|_| HostError::LockPoisoned)?;
         self.paused.store(paused, Ordering::SeqCst);
         self.reset_to_resting_state()
+    }
+
+    pub fn sync_paused_state(&self, paused: bool) -> Result<(), HostError> {
+        self.set_initial_paused(paused)
     }
 
     pub fn current_state(&self) -> UiStateUpdate {
@@ -429,20 +554,44 @@ impl UltronHost {
             HostError::Protocol(format!("sidecar closed before completing {cmd_id}"))
         })?;
 
+        let mut reply_spoken = false;
         if let Some(reply) = audio_reply {
             if !result.aborted && !self.is_aborted() {
                 if let Ok(wav_bytes) =
                     base64::engine::general_purpose::STANDARD.decode(reply.audio_base64.trim())
                 {
                     // Playback failures must not discard an already-succeeded CommandResult.
-                    let _ = self.audio_output.play_wav(&wav_bytes);
+                    if self.audio_output.play_wav(&wav_bytes).is_ok() {
+                        reply_spoken = true;
+                    }
                 }
             }
         } else if !result.aborted && self.standby_linger > Duration::ZERO && !self.is_aborted() {
             self.wait_interruptible_linger(self.standby_linger);
         }
 
-        self.reset_to_resting_state()?;
+        let wake_word_enrolled = self
+            .voiceprint_gate()
+            .is_none_or(|gate| gate.can_use_wake_word());
+        if reply_spoken
+            && !result.aborted
+            && result.action != "abort"
+            && !self.is_aborted()
+            && !self.is_paused()
+            && wake_word_enrolled
+            && self
+                .audio_capture_controller()
+                .begin_follow_up_window()
+                .is_ok()
+        {
+            self.apply_hud_state_update(UiStateUpdate::new(
+                UltronState::Listening,
+                "",
+                "Follow-up listening...",
+            ))?;
+        } else {
+            self.reset_to_resting_state()?;
+        }
 
         Ok((result, eof))
     }
@@ -728,6 +877,9 @@ impl UltronHost {
     }
 
     fn reset_to_resting_state(&self) -> Result<(), HostError> {
+        if let Some(gate) = self.voiceprint_gate() {
+            gate.release_on_standby();
+        }
         let resting = if self.is_paused() {
             UltronState::Paused
         } else {
@@ -737,6 +889,7 @@ impl UltronHost {
     }
 
     fn apply_hud_state_update(&self, update: UiStateUpdate) -> Result<(), HostError> {
+        self.auth_notice_epoch.fetch_add(1, Ordering::SeqCst);
         {
             let mut guard = self
                 .latest_state
@@ -744,7 +897,9 @@ impl UltronHost {
                 .map_err(|_| HostError::LockPoisoned)?;
             *guard = update.clone();
         }
-        if update.state.is_active() {
+        let show_hud = update.state.is_active()
+            || update.notice.as_ref().is_some_and(|n| !n.trim().is_empty());
+        if show_hud {
             self.hud.ensure_hud_created().map_err(HostError::Hud)?;
         } else {
             self.hud.destroy_hud().map_err(HostError::Hud)?;
@@ -1879,5 +2034,149 @@ mod tests {
             UltronState::Paused,
             "host paused state must not desync when reopening mic fails"
         );
+    }
+
+    #[test]
+    fn voiceprint_auth_failure_notice_shows_suggestion_then_clears() {
+        let launcher = Arc::new(FakeLauncher::new());
+        let sidecar = SidecarManager::new(launcher, Arc::new(FakeClock::new()));
+        let hud = Arc::new(FakeHudHost::new());
+        let host = Arc::new(UltronHost::new(sidecar, Arc::new(FakeTransport::auto()), hud.clone()));
+
+        let epoch = host
+            .notify_voiceprint_auth_failure()
+            .expect("emit auth failure notice");
+        assert!(hud.is_hud_active(), "HUD must stay visible for auth suggestion");
+        let state = host.current_state();
+        assert_eq!(state.state, UltronState::Standby);
+        let notice = state.notice.expect("notice populated");
+        assert!(notice.contains("Push-to-Talk"));
+        assert!(notice.contains("Settings"));
+
+        host.clear_auth_notice_if_epoch(epoch)
+            .expect("clear notice cleanly");
+        assert!(!hud.is_hud_active(), "HUD destroys once notice clears");
+        assert_eq!(host.current_state().notice, None);
+    }
+
+    #[test]
+    fn strict_threshold_confirmation_gate_rejects_borderline_and_passes_verified() {
+        use crate::audio::voiceprint::{
+            LazyVoiceprintVerifier, VoiceprintEmbedder, VoiceprintGate, VoiceprintModelFactory,
+            VoiceprintProfileStore, WESPEAKER_EMBEDDING_DIM,
+        };
+
+        fn unit_vec(primary: usize, secondary: usize, weight: f32) -> Vec<f32> {
+            let mut v = vec![0.0f32; WESPEAKER_EMBEDDING_DIM];
+            v[primary] = 1.0;
+            v[secondary] = weight;
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            v.iter().map(|x| x / norm).collect()
+        }
+
+        struct MutableEmbedder(Arc<Mutex<Vec<f32>>>);
+        impl VoiceprintEmbedder for MutableEmbedder {
+            fn embed_pcm_i16(&mut self, _samples: &[i16]) -> Result<Vec<f32>, AudioError> {
+                Ok(self.0.lock().unwrap().clone())
+            }
+        }
+        struct TestFactory(Arc<Mutex<Vec<f32>>>);
+        impl VoiceprintModelFactory for TestFactory {
+            fn load(&self) -> Result<Box<dyn VoiceprintEmbedder>, AudioError> {
+                Ok(Box::new(MutableEmbedder(self.0.clone())))
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+        }
+        struct RecordingConfirmationGate(Mutex<Vec<VerifiedVoiceConfirmation>>);
+        impl ConfirmationGate for RecordingConfirmationGate {
+            fn on_voice_confirmation(
+                &self,
+                confirmation: VerifiedVoiceConfirmation,
+            ) -> Result<(), String> {
+                self.0.lock().unwrap().push(confirmation);
+                Ok(())
+            }
+        }
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let vp_path = std::env::temp_dir().join(format!("ultron-host-vp-{uniq}.json"));
+        let store = Arc::new(VoiceprintProfileStore::load_or_default(&vp_path).unwrap());
+        let owner = unit_vec(0, 1, 0.0);
+        store
+            .enroll_embeddings(&[owner.clone(), owner.clone(), owner.clone()], true)
+            .unwrap();
+
+        let next_vec = Arc::new(Mutex::new(unit_vec(0, 2, 1.07))); // ~0.682: passes 0.60, fails 0.75
+        let verifier = Arc::new(LazyVoiceprintVerifier::new(Arc::new(TestFactory(
+            next_vec.clone(),
+        ))));
+        let gate = Arc::new(VoiceprintGate::new(store, verifier, 3));
+        let confirm_gate = Arc::new(RecordingConfirmationGate(Mutex::new(Vec::new())));
+
+        let launcher = Arc::new(FakeLauncher::new());
+        let sidecar = SidecarManager::new(launcher, Arc::new(FakeClock::new()));
+        let hud = Arc::new(FakeHudHost::new());
+        let host = UltronHost::new(sidecar, Arc::new(FakeTransport::auto()), hud)
+            .with_voiceprint_gate(gate)
+            .with_confirmation_gate(confirm_gate.clone());
+
+        assert!(
+            !host
+                .evaluate_voice_confirmation("act-1", &vec![500i16; 1_000])
+                .expect("borderline check"),
+            "0.682 score must fail Strict 0.75 threshold"
+        );
+        assert!(confirm_gate.0.lock().unwrap().is_empty());
+
+        *next_vec.lock().unwrap() = unit_vec(0, 2, 0.25); // ~0.97: passes Strict 0.75
+        assert!(
+            host.evaluate_voice_confirmation("act-1", &vec![500i16; 1_000])
+                .expect("verified owner confirmation"),
+            "0.97 score must pass Strict 0.75 threshold"
+        );
+        let delivered = confirm_gate.0.lock().unwrap();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].action_id, "act-1");
+        assert!(delivered[0].voiceprint_score >= 0.75);
+
+        let _ = std::fs::remove_file(&vp_path);
+    }
+
+    #[test]
+    fn spoken_reply_opens_follow_up_window_when_capture_controller_supports_it() {
+        struct RecordingCaptureController {
+            follow_up_calls: AtomicUsize,
+        }
+        impl AudioCaptureController for RecordingCaptureController {
+            fn set_paused(&self, _paused: bool) -> Result<(), AudioError> {
+                Ok(())
+            }
+            fn abort_capture(&self) {}
+            fn begin_follow_up_window(&self) -> Result<(), AudioError> {
+                self.follow_up_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let launcher = Arc::new(FakeLauncher::new());
+        let sidecar = SidecarManager::new(launcher, Arc::new(FakeClock::new()));
+        let hud = Arc::new(FakeHudHost::new());
+        let host = UltronHost::new(sidecar, Arc::new(FakeTransport::auto()), hud.clone());
+        let controller = Arc::new(RecordingCaptureController {
+            follow_up_calls: AtomicUsize::new(0),
+        });
+        host.set_audio_capture_controller(controller.clone()).unwrap();
+
+        let buf = PostVadAudioBuffer::from_i16_mono_16khz(&[100, -100], 0.9).unwrap();
+        let res = host.issue_audio_command(buf).unwrap();
+        assert!(!res.aborted);
+        assert_eq!(controller.follow_up_calls.load(Ordering::SeqCst), 1);
+        assert!(hud.is_hud_active(), "HUD stays active in Follow-up Window");
+        assert_eq!(host.current_state().state, UltronState::Listening);
     }
 }

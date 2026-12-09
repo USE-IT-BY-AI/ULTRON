@@ -10,7 +10,7 @@ const STATUS_BADGE: Record<HudStatus, string> = {
 };
 
 export function HudOverlay() {
-  const { status, transcript, detail, visible } = useUltronState();
+  const { status, transcript, detail, visible, notice } = useUltronState();
 
   if (!visible) {
     return null;
@@ -35,6 +35,14 @@ export function HudOverlay() {
         {detail ? (
           <p dir="auto" className="mt-1 line-clamp-2 text-xs text-zinc-200">
             {detail}
+          </p>
+        ) : null}
+        {notice ? (
+          <p
+            dir="auto"
+            className="mt-1.5 rounded-lg border border-amber-500/30 bg-amber-950/40 px-2.5 py-1 text-xs text-amber-200"
+          >
+            {notice}
           </p>
         ) : null}
       </div>

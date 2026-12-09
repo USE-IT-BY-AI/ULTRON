@@ -7,6 +7,19 @@ export type SttProviderId = "groq" | "openai";
 
 export type TtsProviderId = "piper" | "openai_tts" | "elevenlabs";
 
+export type VoiceprintStatusId = "unenrolled" | "enrolled" | "skipped_ptt_only";
+
+export interface VoiceprintSnapshot {
+  readonly status: VoiceprintStatusId;
+  readonly enrolled_at_epoch_ms: number | null;
+  readonly phrases_required: number;
+  readonly phrases_recorded: number;
+  readonly standard_threshold: number;
+  readonly strict_threshold: number;
+  readonly model_available: boolean;
+  readonly wake_word_models_available: boolean;
+}
+
 export interface ProviderMetadata {
   readonly id: ProviderId;
   readonly label: string;
@@ -456,5 +469,78 @@ export function sanitizeSnapshot(raw: unknown): ByokSettingsSnapshot {
     stt: sanitizeStt(obj.stt, defaults.stt),
     tts: sanitizeTts(obj.tts, defaults.tts),
     configured_providers: Array.from(new Set(configured)),
+  };
+}
+
+const VOICEPRINT_STATUS_SET = new Set<string>([
+  "unenrolled",
+  "enrolled",
+  "skipped_ptt_only",
+]);
+
+function isVoiceprintStatusId(value: unknown): value is VoiceprintStatusId {
+  return typeof value === "string" && VOICEPRINT_STATUS_SET.has(value);
+}
+
+export function buildDefaultVoiceprintSnapshot(): VoiceprintSnapshot {
+  return {
+    status: "unenrolled",
+    enrolled_at_epoch_ms: null,
+    phrases_required: 3,
+    phrases_recorded: 0,
+    standard_threshold: 0.6,
+    strict_threshold: 0.75,
+    model_available: false,
+    wake_word_models_available: false,
+  };
+}
+
+export function sanitizeVoiceprintSnapshot(raw: unknown): VoiceprintSnapshot {
+  const defaults = buildDefaultVoiceprintSnapshot();
+  if (typeof raw !== "object" || raw === null) {
+    return defaults;
+  }
+  const obj = raw as Record<string, unknown>;
+  const status = isVoiceprintStatusId(obj.status)
+    ? obj.status
+    : defaults.status;
+  const phrasesRequired =
+    typeof obj.phrases_required === "number" &&
+    Number.isFinite(obj.phrases_required) &&
+    obj.phrases_required > 0
+      ? Math.floor(obj.phrases_required)
+      : defaults.phrases_required;
+  const phrasesRecorded =
+    typeof obj.phrases_recorded === "number" &&
+    Number.isFinite(obj.phrases_recorded) &&
+    obj.phrases_recorded >= 0
+      ? Math.min(phrasesRequired, Math.floor(obj.phrases_recorded))
+      : defaults.phrases_recorded;
+  const enrolledAt =
+    status === "enrolled" &&
+    typeof obj.enrolled_at_epoch_ms === "number" &&
+    Number.isFinite(obj.enrolled_at_epoch_ms)
+      ? obj.enrolled_at_epoch_ms
+      : null;
+  const standardThreshold =
+    typeof obj.standard_threshold === "number" &&
+    Number.isFinite(obj.standard_threshold)
+      ? obj.standard_threshold
+      : defaults.standard_threshold;
+  const strictThreshold =
+    typeof obj.strict_threshold === "number" &&
+    Number.isFinite(obj.strict_threshold)
+      ? obj.strict_threshold
+      : defaults.strict_threshold;
+
+  return {
+    status,
+    enrolled_at_epoch_ms: enrolledAt,
+    phrases_required: phrasesRequired,
+    phrases_recorded: phrasesRecorded,
+    standard_threshold: standardThreshold,
+    strict_threshold: strictThreshold,
+    model_available: Boolean(obj.model_available),
+    wake_word_models_available: Boolean(obj.wake_word_models_available),
   };
 }

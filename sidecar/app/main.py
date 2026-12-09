@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, replace
 import hmac
@@ -69,6 +70,7 @@ class _WsSession:
         self._websocket = websocket
         self._send_lock = asyncio.Lock()
         self._active_task: asyncio.Task[None] | None = None
+        self._pending_queue: deque[tuple[str, object]] = deque()
         self._runtime_config = RuntimeLlmConfig()
         self._speech_config = RuntimeSpeechConfig()
 
@@ -96,12 +98,15 @@ class _WsSession:
             }
         )
 
-    async def cancel_active_task(self) -> None:
+    async def cancel_active_task(self) -> int:
+        cleared = len(self._pending_queue)
+        self._pending_queue.clear()
         if self._active_task is not None and not self._active_task.done():
             self._active_task.cancel()
             with suppress(asyncio.CancelledError):
                 await self._active_task
         self._active_task = None
+        return cleared
 
     async def _run_router_safe(
         self, text: str, detected_language: str | None = None
@@ -144,16 +149,30 @@ class _WsSession:
         except Exception:
             return None
 
+    async def _drain_queue(self) -> None:
+        try:
+            while self._pending_queue:
+                kind, payload = self._pending_queue.popleft()
+                if kind == "command":
+                    cmd_id, text = payload  # type: ignore[misc]
+                    await self._execute_command(cmd_id, text)
+                elif kind == "audio":
+                    await self._execute_audio_command(payload)  # type: ignore[arg-type]
+        finally:
+            self._active_task = None
+
+    def _ensure_queue_worker(self) -> None:
+        if self._active_task is None or self._active_task.done():
+            self._active_task = asyncio.create_task(self._drain_queue())
+
     async def start_command(self, cmd_id: str, text: str) -> None:
-        await self.cancel_active_task()
-        self._active_task = asyncio.create_task(self._execute_command(cmd_id, text))
-        # Yield so immediate sequential fast-path execution finishes in order,
-        # while remaining interruptible if a concurrent security.abort arrives.
+        self._pending_queue.append(("command", (cmd_id, text)))
+        self._ensure_queue_worker()
         await asyncio.sleep(0)
 
     async def start_audio_command(self, request: _AudioCommandPayload) -> None:
-        await self.cancel_active_task()
-        self._active_task = asyncio.create_task(self._execute_audio_command(request))
+        self._pending_queue.append(("audio", request))
+        self._ensure_queue_worker()
         await asyncio.sleep(0)
 
     async def _execute_command(self, cmd_id: str, text: str) -> None:
@@ -284,7 +303,18 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 await session.cancel_active_task()
                 cmd_id = str(payload.get("id", ""))
                 await session.send_state("standby", detail="Aborted")
-                await session.send_json(_router.abort_outcome().to_ipc_payload(cmd_id))
+                abort_outcome = (
+                    _router.abort_outcome()
+                    if hasattr(_router, "abort_outcome")
+                    else CommandOutcome(
+                        handled_by="fast_path",
+                        action="abort",
+                        language="en",
+                        reply="Stopped.",
+                        aborted=True,
+                    )
+                )
+                await session.send_json(abort_outcome.to_ipc_payload(cmd_id))
     except WebSocketDisconnect:
         return
     finally:

@@ -1,1 +1,391 @@
-pub struct OsExecutor;
+use crate::safety::override_monitor::PhysicalInputOverrideMonitor;
+use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SimulatedKey {
+    Return,
+    Escape,
+    Tab,
+    Space,
+    Char(char),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OsAction {
+    MoveMouseAbs { x: i32, y: i32 },
+    Click(MouseButton),
+    Scroll { dx: i32, dy: i32 },
+    TypeText(String),
+    KeyPress(SimulatedKey),
+    WaitMs(u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OsToolError {
+    Aborted(String),
+    InputSimulation(String),
+}
+
+impl fmt::Display for OsToolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Aborted(reason) => write!(f, "OS execution aborted: {reason}"),
+            Self::InputSimulation(msg) => write!(f, "OS input simulation failed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for OsToolError {}
+
+pub trait InputSimulatorAdapter: Send {
+    fn session_nonce(&self) -> i64;
+    fn perform(&mut self, action: &OsAction) -> Result<(), OsToolError>;
+}
+
+pub trait InputSimulatorFactory: Send + Sync {
+    fn create(&self, session_nonce: i64) -> Result<Box<dyn InputSimulatorAdapter>, OsToolError>;
+}
+
+pub struct EnigoSimulatorAdapter {
+    nonce: i64,
+    enigo: Enigo,
+}
+
+impl InputSimulatorAdapter for EnigoSimulatorAdapter {
+    fn session_nonce(&self) -> i64 {
+        self.nonce
+    }
+
+    fn perform(&mut self, action: &OsAction) -> Result<(), OsToolError> {
+        let map_err = |e: enigo::InputError| OsToolError::InputSimulation(e.to_string());
+        match action {
+            OsAction::MoveMouseAbs { x, y } => {
+                self.enigo.move_mouse(*x, *y, Coordinate::Abs).map_err(map_err)
+            }
+            OsAction::Click(btn) => {
+                let button = match btn {
+                    MouseButton::Left => Button::Left,
+                    MouseButton::Right => Button::Right,
+                    MouseButton::Middle => Button::Middle,
+                };
+                self.enigo.button(button, Direction::Click).map_err(map_err)
+            }
+            OsAction::Scroll { dx, dy } => {
+                if *dy != 0 {
+                    self.enigo.scroll(*dy, Axis::Vertical).map_err(map_err)?;
+                }
+                if *dx != 0 {
+                    self.enigo.scroll(*dx, Axis::Horizontal).map_err(map_err)?;
+                }
+                Ok(())
+            }
+            OsAction::TypeText(text) => self.enigo.text(text).map_err(map_err),
+            OsAction::KeyPress(key) => {
+                let mapped = match key {
+                    SimulatedKey::Return => Key::Return,
+                    SimulatedKey::Escape => Key::Escape,
+                    SimulatedKey::Tab => Key::Tab,
+                    SimulatedKey::Space => Key::Space,
+                    SimulatedKey::Char(ch) => Key::Unicode(*ch),
+                };
+                self.enigo.key(mapped, Direction::Click).map_err(map_err)
+            }
+            OsAction::WaitMs(_) => Ok(()),
+        }
+    }
+}
+
+pub struct EnigoSimulatorFactory;
+
+impl EnigoSimulatorFactory {
+    pub fn build_settings(session_nonce: i64) -> Settings {
+        Settings {
+            event_source_user_data: Some(session_nonce),
+            release_keys_when_dropped: true,
+            open_prompt_to_get_permissions: false,
+            ..Settings::default()
+        }
+    }
+}
+
+impl InputSimulatorFactory for EnigoSimulatorFactory {
+    fn create(&self, session_nonce: i64) -> Result<Box<dyn InputSimulatorAdapter>, OsToolError> {
+        let settings = Self::build_settings(session_nonce);
+        let enigo = Enigo::new(&settings)
+            .map_err(|err| OsToolError::InputSimulation(format!("Enigo init failed: {err}")))?;
+        Ok(Box::new(EnigoSimulatorAdapter {
+            nonce: session_nonce,
+            enigo,
+        }))
+    }
+}
+
+struct ComputerUseScopeGuard<'a> {
+    monitor: &'a PhysicalInputOverrideMonitor,
+}
+
+impl<'a> ComputerUseScopeGuard<'a> {
+    fn enter(monitor: &'a PhysicalInputOverrideMonitor) -> Self {
+        monitor.set_computer_use_active(true);
+        Self { monitor }
+    }
+}
+
+impl Drop for ComputerUseScopeGuard<'_> {
+    fn drop(&mut self) {
+        self.monitor.set_computer_use_active(false);
+    }
+}
+
+pub struct OsExecutor {
+    override_monitor: Arc<PhysicalInputOverrideMonitor>,
+    factory: Arc<dyn InputSimulatorFactory>,
+    aborted: AtomicBool,
+    abort_signal: (Mutex<bool>, Condvar),
+    pending_queue: Mutex<VecDeque<Vec<OsAction>>>,
+}
+
+impl OsExecutor {
+    pub fn new(
+        override_monitor: Arc<PhysicalInputOverrideMonitor>,
+        factory: Arc<dyn InputSimulatorFactory>,
+    ) -> Self {
+        Self {
+            override_monitor,
+            factory,
+            aborted: AtomicBool::new(false),
+            abort_signal: (Mutex::new(false), Condvar::new()),
+            pending_queue: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub fn session_nonce(&self) -> i64 {
+        self.override_monitor.session_nonce()
+    }
+
+    pub fn prepare_for_new_command(&self) {
+        self.aborted.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = self.abort_signal.0.lock() {
+            *guard = false;
+        }
+    }
+
+    pub fn halt(&self) {
+        self.aborted.store(true, Ordering::SeqCst);
+        self.override_monitor.set_computer_use_active(false);
+        if let Ok(mut queue) = self.pending_queue.lock() {
+            queue.clear();
+        }
+        if let Ok(mut guard) = self.abort_signal.0.lock() {
+            *guard = true;
+            self.abort_signal.1.notify_all();
+        }
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::SeqCst)
+    }
+
+    pub fn enqueue_sequence(&self, actions: Vec<OsAction>) {
+        if self.is_aborted() {
+            return;
+        }
+        if let Ok(mut queue) = self.pending_queue.lock() {
+            queue.push_back(actions);
+        }
+    }
+
+    pub fn pending_queue_len(&self) -> usize {
+        self.pending_queue.lock().map(|q| q.len()).unwrap_or(0)
+    }
+
+    fn wait_interruptibly(&self, duration: Duration) -> Result<(), OsToolError> {
+        let deadline = Instant::now() + duration;
+        let Ok(mut guard) = self.abort_signal.0.lock() else {
+            return Err(OsToolError::Aborted("abort lock poisoned".to_string()));
+        };
+        while !*guard && !self.is_aborted() {
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(());
+            }
+            let (next_guard, _) = self
+                .abort_signal
+                .1
+                .wait_timeout(guard, deadline - now)
+                .map_err(|_| OsToolError::Aborted("abort lock poisoned".to_string()))?;
+            guard = next_guard;
+        }
+        Err(OsToolError::Aborted(
+            "OS action interrupted by emergency abort".to_string(),
+        ))
+    }
+
+    pub fn execute_sequence(&self, actions: Vec<OsAction>) -> Result<usize, OsToolError> {
+        if self.is_aborted() {
+            return Err(OsToolError::Aborted("OS executor is halted".to_string()));
+        }
+
+        let _scope = ComputerUseScopeGuard::enter(&self.override_monitor);
+        let mut simulator = self.factory.create(self.session_nonce())?;
+        let mut completed = 0usize;
+
+        for action in &actions {
+            if self.is_aborted() {
+                return Err(OsToolError::Aborted("OS execution halted".to_string()));
+            }
+            match action {
+                OsAction::WaitMs(ms) => self.wait_interruptibly(Duration::from_millis(*ms))?,
+                _ => simulator.perform(action)?,
+            }
+            completed += 1;
+            if self.is_aborted() {
+                return Err(OsToolError::Aborted("OS execution halted".to_string()));
+            }
+        }
+
+        Ok(completed)
+    }
+
+    pub fn drain_and_execute_queued(&self) -> Result<usize, OsToolError> {
+        let mut total_completed = 0usize;
+        loop {
+            if self.is_aborted() {
+                if let Ok(mut queue) = self.pending_queue.lock() {
+                    queue.clear();
+                }
+                return Err(OsToolError::Aborted("OS queue halted".to_string()));
+            }
+            let next = self
+                .pending_queue
+                .lock()
+                .ok()
+                .and_then(|mut q| q.pop_front());
+            let Some(actions) = next else {
+                break;
+            };
+            total_completed += self.execute_sequence(actions)?;
+        }
+        Ok(total_completed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::safety::override_monitor::{generate_session_nonce, InputOverrideConfig};
+    use std::time::{Duration, Instant};
+
+    struct RecordingSimulator {
+        nonce: i64,
+        log: Arc<Mutex<Vec<(i64, OsAction)>>>,
+        started_first: Option<Arc<(Mutex<bool>, Condvar)>>,
+    }
+
+    impl InputSimulatorAdapter for RecordingSimulator {
+        fn session_nonce(&self) -> i64 {
+            self.nonce
+        }
+
+        fn perform(&mut self, action: &OsAction) -> Result<(), OsToolError> {
+            self.log.lock().unwrap().push((self.nonce, action.clone()));
+            if let Some(ref sig) = self.started_first {
+                let mut ready = sig.0.lock().unwrap();
+                *ready = true;
+                sig.1.notify_all();
+            }
+            Ok(())
+        }
+    }
+
+    struct RecordingFactory {
+        log: Arc<Mutex<Vec<(i64, OsAction)>>>,
+        started_first: Option<Arc<(Mutex<bool>, Condvar)>>,
+    }
+
+    impl InputSimulatorFactory for RecordingFactory {
+        fn create(&self, session_nonce: i64) -> Result<Box<dyn InputSimulatorAdapter>, OsToolError> {
+            Ok(Box::new(RecordingSimulator {
+                nonce: session_nonce,
+                log: self.log.clone(),
+                started_first: self.started_first.clone(),
+            }))
+        }
+    }
+
+    #[test]
+    fn enigo_settings_embed_per_launch_csprng_nonce_without_permission_popup() {
+        let nonce = generate_session_nonce().expect("generate nonce");
+        let settings = EnigoSimulatorFactory::build_settings(nonce);
+        assert_eq!(settings.event_source_user_data, Some(nonce));
+        assert!(settings.release_keys_when_dropped);
+        assert!(!settings.open_prompt_to_get_permissions);
+    }
+
+    #[test]
+    fn halt_immediately_stops_inflight_os_execution_and_clears_pending_queue() {
+        let nonce = generate_session_nonce().expect("nonce");
+        let monitor = Arc::new(PhysicalInputOverrideMonitor::new(
+            nonce,
+            101,
+            InputOverrideConfig::default(),
+        ));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let started_first = Arc::new((Mutex::new(false), Condvar::new()));
+        let executor = Arc::new(OsExecutor::new(
+            monitor.clone(),
+            Arc::new(RecordingFactory {
+                log: log.clone(),
+                started_first: Some(started_first.clone()),
+            }),
+        ));
+
+        executor.enqueue_sequence(vec![OsAction::Click(MouseButton::Left)]);
+        executor.enqueue_sequence(vec![OsAction::TypeText("should not run".to_string())]);
+        assert_eq!(executor.pending_queue_len(), 2);
+
+        let exec_clone = executor.clone();
+        let handle = std::thread::spawn(move || {
+            exec_clone.execute_sequence(vec![
+                OsAction::MoveMouseAbs { x: 100, y: 200 },
+                OsAction::WaitMs(5_000),
+                OsAction::TypeText("must never type".to_string()),
+            ])
+        });
+
+        // Wait until first step executes and enters active Computer Use
+        {
+            let mut guard = started_first.0.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !*guard && Instant::now() < deadline {
+                guard = started_first.1.wait_timeout(guard, Duration::from_millis(20)).unwrap().0;
+            }
+            assert!(*guard);
+        }
+        assert!(monitor.is_computer_use_active());
+
+        // Halt immediately interrupts WaitMs(5_000), clears queue, and deactivates Computer Use
+        executor.halt();
+        let outcome = handle.join().unwrap();
+        assert!(matches!(outcome, Err(OsToolError::Aborted(_))));
+        assert!(executor.is_aborted());
+        assert_eq!(executor.pending_queue_len(), 0);
+        assert!(!monitor.is_computer_use_active());
+
+        let recorded = log.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0], (nonce, OsAction::MoveMouseAbs { x: 100, y: 200 }));
+    }
+}

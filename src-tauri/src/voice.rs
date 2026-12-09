@@ -15,6 +15,7 @@ use crate::audio::{AudioError, PostVadAudioBuffer};
 use crate::host::{NoopAudioCaptureController, UltronHost};
 #[cfg(target_os = "macos")]
 use crate::safety::iohid::MacOsIoHidAdapter;
+use crate::safety::kill_switch::KillSwitchMonitor;
 use crate::safety::ptt::{
     HidInputAdapter, PushToTalkEvent, PushToTalkHotkey, PushToTalkMonitor, SafetyError,
 };
@@ -73,6 +74,7 @@ pub struct VoicePipelineOptions {
     pub wake_word: Box<dyn WakeWordDetector>,
     pub audio_config: StandbyAudioConfig,
     pub ptt_hotkey: PushToTalkHotkey,
+    pub kill_switch: Option<KillSwitchMonitor>,
     pub voiceprint: Arc<VoiceprintGate>,
     pub wake_word_models_available: bool,
     pub auth_notice_duration: std::time::Duration,
@@ -338,16 +340,19 @@ impl VoicePipeline {
         let ptt_monitor = match hid_adapter {
             Some(adapter) => {
                 let ptt_runtime = audio_runtime.clone();
-                match PushToTalkMonitor::start(adapter, options.ptt_hotkey, move |ptt_event| {
-                    match ptt_event {
+                match PushToTalkMonitor::start_with_kill_switch(
+                    adapter,
+                    options.ptt_hotkey,
+                    options.kill_switch,
+                    move |ptt_event| match ptt_event {
                         PushToTalkEvent::Pressed => {
                             let _ = ptt_runtime.begin_push_to_talk();
                         }
                         PushToTalkEvent::Released => {
                             let _ = ptt_runtime.end_push_to_talk();
                         }
-                    }
-                }) {
+                    },
+                ) {
                     Ok(monitor) => Some(monitor),
                     Err(SafetyError::InputMonitoringDenied) => {
                         eprintln!(
@@ -379,6 +384,15 @@ impl VoicePipeline {
         host: Arc<UltronHost>,
         config_dir: &Path,
         resource_dir: Option<&Path>,
+    ) -> Result<Self, VoiceError> {
+        Self::start_system_with_kill_switch(host, config_dir, resource_dir, None)
+    }
+
+    pub fn start_system_with_kill_switch(
+        host: Arc<UltronHost>,
+        config_dir: &Path,
+        resource_dir: Option<&Path>,
+        kill_switch: Option<KillSwitchMonitor>,
     ) -> Result<Self, VoiceError> {
         let (vad, wake_word, wake_models_present): (
             Box<dyn VadDetector>,
@@ -435,6 +449,7 @@ impl VoicePipeline {
                     ..Default::default()
                 },
                 ptt_hotkey: PushToTalkHotkey::default(),
+                kill_switch,
                 voiceprint: voiceprint_gate,
                 wake_word_models_available: wake_models_present,
                 auth_notice_duration: Duration::from_secs(4),
@@ -903,6 +918,7 @@ mod tests {
                     ..Default::default()
                 },
                 ptt_hotkey: PushToTalkHotkey::default(),
+                kill_switch: None,
                 voiceprint: make_test_voiceprint_gate(true),
                 wake_word_models_available: true,
                 auth_notice_duration: Duration::from_millis(60),
@@ -982,6 +998,7 @@ mod tests {
                     ..Default::default()
                 },
                 ptt_hotkey: PushToTalkHotkey::default(),
+                kill_switch: None,
                 voiceprint: make_test_voiceprint_gate(true),
                 wake_word_models_available: true,
                 auth_notice_duration: Duration::from_millis(60),
@@ -1069,6 +1086,7 @@ mod tests {
                     ..Default::default()
                 },
                 ptt_hotkey: PushToTalkHotkey::default(),
+                kill_switch: None,
                 voiceprint: make_test_voiceprint_gate(false),
                 wake_word_models_available: false,
                 auth_notice_duration: Duration::from_millis(60),
@@ -1141,6 +1159,7 @@ mod tests {
                     ..Default::default()
                 },
                 ptt_hotkey: PushToTalkHotkey::default(),
+                kill_switch: None,
                 voiceprint: make_test_voiceprint_gate(true),
                 wake_word_models_available: true,
                 auth_notice_duration: Duration::from_millis(60),
@@ -1281,6 +1300,7 @@ mod tests {
                     ..Default::default()
                 },
                 ptt_hotkey: PushToTalkHotkey::default(),
+                kill_switch: None,
                 voiceprint: gate.clone(),
                 wake_word_models_available: true,
                 auth_notice_duration: Duration::from_millis(80),
@@ -1392,6 +1412,7 @@ mod tests {
                     ..Default::default()
                 },
                 ptt_hotkey: PushToTalkHotkey::default(),
+                kill_switch: None,
                 voiceprint: gate.clone(),
                 wake_word_models_available: true,
                 auth_notice_duration: Duration::from_millis(60),
@@ -1491,6 +1512,7 @@ mod tests {
                     ..Default::default()
                 },
                 ptt_hotkey: PushToTalkHotkey::default(),
+                kill_switch: None,
                 voiceprint: gate.clone(),
                 wake_word_models_available: true,
                 auth_notice_duration: Duration::from_millis(60),
@@ -1589,6 +1611,7 @@ mod tests {
                 }),
                 audio_config: StandbyAudioConfig::default(),
                 ptt_hotkey: PushToTalkHotkey::default(),
+                kill_switch: None,
                 voiceprint: gate.clone(),
                 wake_word_models_available: true,
                 auth_notice_duration: Duration::from_millis(60),

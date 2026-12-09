@@ -1,3 +1,4 @@
+use super::kill_switch::KillSwitchMonitor;
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -98,12 +99,20 @@ struct PushToTalkState {
     hotkey: PushToTalkHotkey,
     held_keys: Mutex<HashSet<HidKeyUsage>>,
     pressed: AtomicBool,
+    kill_switch: Option<KillSwitchMonitor>,
+    kill_switch_held: Mutex<HashSet<HidKeyUsage>>,
 }
 
 impl PushToTalkState {
     fn evaluate(&self, event: HidKeyEvent) -> Option<PushToTalkEvent> {
         if event.source != HidEventSource::PhysicalHid {
             return None;
+        }
+
+        if let Some(ref ks) = self.kill_switch {
+            if let Ok(mut ks_held) = self.kill_switch_held.lock() {
+                ks.evaluate_hid_event(&mut ks_held, event);
+            }
         }
 
         let all_held = {
@@ -135,10 +144,21 @@ impl PushToTalkMonitor {
         hotkey: PushToTalkHotkey,
         on_ptt: impl Fn(PushToTalkEvent) + Send + Sync + 'static,
     ) -> Result<Self, SafetyError> {
+        Self::start_with_kill_switch(adapter, hotkey, None, on_ptt)
+    }
+
+    pub fn start_with_kill_switch(
+        adapter: &dyn HidInputAdapter,
+        hotkey: PushToTalkHotkey,
+        kill_switch: Option<KillSwitchMonitor>,
+        on_ptt: impl Fn(PushToTalkEvent) + Send + Sync + 'static,
+    ) -> Result<Self, SafetyError> {
         let state = Arc::new(PushToTalkState {
             hotkey,
             held_keys: Mutex::new(HashSet::new()),
             pressed: AtomicBool::new(false),
+            kill_switch,
+            kill_switch_held: Mutex::new(HashSet::new()),
         });
         let cb_state = state.clone();
         let handle = adapter.start_keyboard_listener(Arc::new(move |ev| {

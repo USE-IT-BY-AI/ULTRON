@@ -1697,6 +1697,72 @@ def test_piper_local_tts_resolves_voices_dir_and_raises_clear_error_when_missing
     assert missing_cfg_exc.value.code == "tts_error"
 
 
+def test_ws_security_abort_cancels_inflight_loop_and_clears_pending_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import app.main as app_main
+
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+    llm_stub = _StubLlmServer()
+    # Second queued command would call LLM if queue were NOT cleared on security.abort.
+    executed_requests: list[str] = []
+
+    class _InterruptibleRouter:
+        async def handle_command(
+            self,
+            text: str,
+            _cfg: object,
+            *,
+            detected_language: str | None = None,
+        ) -> object:
+            executed_requests.append(text)
+            if "hang" in text:
+                await asyncio.sleep(30)
+            return app_main._router.handle_command(
+                text, _cfg, detected_language=detected_language  # type: ignore[arg-type]
+            )
+
+    monkeypatch.setattr(app_main, "_router", _InterruptibleRouter())
+    client = TestClient(app)
+    try:
+        with client.websocket_connect(
+            "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+        ) as ws:
+            # 1. Start hanging command (blocks in active router/LLM loop)
+            ws.send_json({"type": "command.execute", "id": "cmd-hang", "text": "hang forever"})
+            listening = ws.receive_json()
+            thinking = ws.receive_json()
+            assert listening["state"] == "listening"
+            assert thinking["state"] == "thinking"
+
+            # 2. Enqueue follow-up commands while cmd-hang is active
+            ws.send_json(
+                {"type": "command.execute", "id": "cmd-queued-1", "text": "Who created you?"}
+            )
+            ws.send_json(
+                {"type": "command.execute", "id": "cmd-queued-2", "text": "من صنعك؟"}
+            )
+
+            # 3. Fire Kill Switch security.abort -> must cancel cmd-hang AND clear pending queue
+            ws.send_json(
+                {"type": "security.abort", "id": "abort-q-1", "reason": "kill_switch"}
+            )
+            standby_msg = ws.receive_json()
+            abort_result = ws.receive_json()
+            assert standby_msg["type"] == "ui.state_update"
+            assert standby_msg["state"] == "standby"
+            assert abort_result["type"] == "command.result"
+            assert abort_result["id"] == "abort-q-1"
+            assert abort_result["aborted"] is True
+
+            # Queued commands must NEVER have started
+            assert executed_requests == ["hang forever"]
+    finally:
+        llm_stub.close()
+
+
+
 
 
 

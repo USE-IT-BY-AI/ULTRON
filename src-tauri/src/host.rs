@@ -6,6 +6,7 @@ use crate::ipc::{
     AudioEncoding, AudioReplyPayload, CommandResult, IpcError, IpcInbound, IpcOutbound,
     IpcReceiver, IpcSender, IpcTransport, UiStateUpdate, UltronState,
 };
+use crate::os_tools::OsExecutor;
 use crate::settings::{ByokSettingsManager, SettingsError};
 use crate::sidecar::{SidecarError, SidecarManager};
 use base64::Engine as _;
@@ -108,6 +109,23 @@ pub trait ConfirmationGate: Send + Sync {
     fn on_voice_confirmation(&self, confirmation: VerifiedVoiceConfirmation) -> Result<(), String>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbortReason {
+    KillSwitch,
+    PhysicalInputOverride,
+    HostAbort,
+}
+
+impl AbortReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::KillSwitch => "kill_switch",
+            Self::PhysicalInputOverride => "physical_input_override",
+            Self::HostAbort => "host_abort",
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct NoopConfirmationGate;
 
@@ -127,6 +145,7 @@ pub struct UltronHost {
     audio_capture: Mutex<Arc<dyn AudioCaptureController>>,
     voiceprint_gate: Mutex<Option<Arc<VoiceprintGate>>>,
     confirmation_gate: Mutex<Arc<dyn ConfirmationGate>>,
+    os_executor: Mutex<Option<Arc<OsExecutor>>>,
     settings: Option<Arc<ByokSettingsManager>>,
     synced_config_revision: Mutex<Option<u64>>,
     session_sender: Mutex<Option<Arc<dyn IpcSender>>>,
@@ -165,6 +184,7 @@ impl UltronHost {
             audio_capture: Mutex::new(Arc::new(NoopAudioCaptureController)),
             voiceprint_gate: Mutex::new(None),
             confirmation_gate: Mutex::new(Arc::new(NoopConfirmationGate)),
+            os_executor: Mutex::new(None),
             settings: None,
             synced_config_revision: Mutex::new(None),
             session_sender: Mutex::new(None),
@@ -194,6 +214,35 @@ impl UltronHost {
             *guard = Some(gate);
         }
         self
+    }
+
+    pub fn with_os_executor(self, executor: Arc<OsExecutor>) -> Self {
+        if let Ok(mut guard) = self.os_executor.lock() {
+            *guard = Some(executor);
+        }
+        self
+    }
+
+    pub fn set_os_executor(&self, executor: Option<Arc<OsExecutor>>) -> Result<(), HostError> {
+        let mut guard = self
+            .os_executor
+            .lock()
+            .map_err(|_| HostError::LockPoisoned)?;
+        *guard = executor;
+        Ok(())
+    }
+
+    fn os_executor(&self) -> Option<Arc<OsExecutor>> {
+        self.os_executor.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn abort_with_reason(&self, reason: AbortReason) -> Result<(), HostError> {
+        if let Some(executor) = self.os_executor() {
+            executor.halt();
+        }
+        self.audio_capture_controller().abort_capture();
+        self.send_abort_signal_with_reason(reason.as_str())?;
+        self.reset_to_resting_state()
     }
 
     pub fn set_voiceprint_gate(&self, gate: Option<Arc<VoiceprintGate>>) -> Result<(), HostError> {
@@ -314,6 +363,9 @@ impl UltronHost {
             .lock()
             .map_err(|_| HostError::LockPoisoned)?;
         *flag = false;
+        if let Some(executor) = self.os_executor() {
+            executor.prepare_for_new_command();
+        }
         Ok(())
     }
 
@@ -620,12 +672,17 @@ impl UltronHost {
     }
 
     pub fn abort(&self) -> Result<(), HostError> {
-        self.audio_capture_controller().abort_capture();
-        self.send_abort_signal()?;
-        self.reset_to_resting_state()
+        self.abort_with_reason(AbortReason::HostAbort)
     }
 
     fn send_abort_signal(&self) -> Result<(), HostError> {
+        self.send_abort_signal_with_reason(AbortReason::HostAbort.as_str())
+    }
+
+    fn send_abort_signal_with_reason(&self, reason: &str) -> Result<(), HostError> {
+        if let Some(executor) = self.os_executor() {
+            executor.halt();
+        }
         let _ = self.audio_output.stop();
         {
             let mut flag = self
@@ -651,7 +708,7 @@ impl UltronHost {
             if sender
                 .send(&IpcOutbound::SecurityAbort {
                     id: abort_id,
-                    reason: "host_abort".to_string(),
+                    reason: reason.to_string(),
                 })
                 .is_ok()
             {
@@ -2220,5 +2277,217 @@ mod tests {
         assert_eq!(host.current_state().state, UltronState::Listening);
 
         let _ = std::fs::remove_file(&vp_path);
+    }
+
+    #[test]
+    fn kill_switch_abort_halts_inflight_os_execution_emits_security_abort_and_resets_hud() {
+        use crate::os_tools::{
+            InputSimulatorAdapter, InputSimulatorFactory, MouseButton, OsAction, OsExecutor,
+            OsToolError,
+        };
+        use crate::safety::override_monitor::{
+            generate_session_nonce, InputOverrideConfig, PhysicalInputOverrideMonitor,
+        };
+
+        struct BlockingSimFactory {
+            nonce: i64,
+            started: Arc<(Mutex<bool>, Condvar)>,
+            executed: Arc<Mutex<Vec<OsAction>>>,
+        }
+        struct BlockingSim {
+            nonce: i64,
+            started: Arc<(Mutex<bool>, Condvar)>,
+            executed: Arc<Mutex<Vec<OsAction>>>,
+        }
+        impl InputSimulatorAdapter for BlockingSim {
+            fn session_nonce(&self) -> i64 {
+                self.nonce
+            }
+            fn perform(&mut self, action: &OsAction) -> Result<(), OsToolError> {
+                self.executed.lock().unwrap().push(action.clone());
+                let mut ready = self.started.0.lock().unwrap();
+                *ready = true;
+                self.started.1.notify_all();
+                Ok(())
+            }
+        }
+        impl InputSimulatorFactory for BlockingSimFactory {
+            fn create(&self, session_nonce: i64) -> Result<Box<dyn InputSimulatorAdapter>, OsToolError> {
+                assert_eq!(session_nonce, self.nonce);
+                Ok(Box::new(BlockingSim {
+                    nonce: session_nonce,
+                    started: self.started.clone(),
+                    executed: self.executed.clone(),
+                }))
+            }
+        }
+
+        let nonce = generate_session_nonce().unwrap();
+        let monitor = Arc::new(PhysicalInputOverrideMonitor::new(
+            nonce,
+            202,
+            InputOverrideConfig::default(),
+        ));
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let executed = Arc::new(Mutex::new(Vec::new()));
+        let executor = Arc::new(OsExecutor::new(
+            monitor.clone(),
+            Arc::new(BlockingSimFactory {
+                nonce,
+                started: started.clone(),
+                executed: executed.clone(),
+            }),
+        ));
+
+        let (transport, tx, outbound) = FakeTransport::with_manual_channel();
+        let launcher = Arc::new(FakeLauncher::new());
+        let sidecar = SidecarManager::new(launcher, Arc::new(FakeClock::new()));
+        let hud = Arc::new(FakeHudHost::new());
+        let host = Arc::new(
+            UltronHost::new(sidecar, Arc::new(transport), hud.clone())
+                .with_os_executor(executor.clone()),
+        );
+
+        let cmd_host = host.clone();
+        let cmd_thread = std::thread::spawn(move || cmd_host.issue_command("Run GUI task"));
+        std::thread::sleep(Duration::from_millis(30));
+
+        executor.enqueue_sequence(vec![OsAction::Click(MouseButton::Right)]);
+        let os_exec = executor.clone();
+        let os_thread = std::thread::spawn(move || {
+            os_exec.execute_sequence(vec![
+                OsAction::MoveMouseAbs { x: 10, y: 20 },
+                OsAction::WaitMs(5_000),
+                OsAction::TypeText("never".to_string()),
+            ])
+        });
+        {
+            let mut g = started.0.lock().unwrap();
+            let dl = std::time::Instant::now() + Duration::from_secs(2);
+            while !*g && std::time::Instant::now() < dl {
+                g = started.1.wait_timeout(g, Duration::from_millis(20)).unwrap().0;
+            }
+            assert!(*g);
+        }
+
+        // Send initial active HUD state before Kill Switch fires
+        let _ = tx.send(Ok(Some(IpcInbound::UiStateUpdate(UiStateUpdate::new(
+            UltronState::Acting,
+            "Run GUI task",
+            "Clicking...",
+        )))));
+        std::thread::sleep(Duration::from_millis(20));
+
+        host.abort_with_reason(AbortReason::KillSwitch)
+            .expect("Kill Switch abort");
+
+        assert!(matches!(os_thread.join().unwrap(), Err(OsToolError::Aborted(_))));
+        assert_eq!(executor.pending_queue_len(), 0);
+        assert_eq!(executed.lock().unwrap().len(), 1);
+        assert!(!monitor.is_computer_use_active());
+
+        let cmd_res = cmd_thread.join().unwrap().expect("aborted command returns");
+        assert!(cmd_res.aborted);
+        assert!(!hud.is_hud_active());
+        assert_eq!(host.current_state().state, UltronState::Standby);
+
+        let sent = outbound.lock().unwrap();
+        assert!(sent.iter().any(|m| matches!(
+            m,
+            IpcOutbound::SecurityAbort { reason, .. } if reason == "kill_switch"
+        )));
+    }
+
+    #[test]
+    fn physical_input_override_above_15pt_halts_os_execution_while_self_nonce_does_not() {
+        use crate::os_tools::{
+            InputSimulatorAdapter, InputSimulatorFactory, OsAction, OsExecutor, OsToolError,
+        };
+        use crate::safety::override_monitor::{
+            generate_session_nonce, InputOverrideConfig, OverrideDecision,
+            PhysicalInputOverrideMonitor, TapInputEvent, TapInputKind,
+        };
+
+        struct NoopFactory;
+        struct NoopSim(i64);
+        impl InputSimulatorAdapter for NoopSim {
+            fn session_nonce(&self) -> i64 {
+                self.0
+            }
+            fn perform(&mut self, _action: &OsAction) -> Result<(), OsToolError> {
+                Ok(())
+            }
+        }
+        impl InputSimulatorFactory for NoopFactory {
+            fn create(&self, session_nonce: i64) -> Result<Box<dyn InputSimulatorAdapter>, OsToolError> {
+                Ok(Box::new(NoopSim(session_nonce)))
+            }
+        }
+
+        let nonce = generate_session_nonce().unwrap();
+        let monitor = Arc::new(PhysicalInputOverrideMonitor::new(
+            nonce,
+            303,
+            InputOverrideConfig::default(),
+        ));
+        let executor = Arc::new(OsExecutor::new(monitor.clone(), Arc::new(NoopFactory)));
+        let (transport, _tx, outbound) = FakeTransport::with_manual_channel();
+        let sidecar = SidecarManager::new(Arc::new(FakeLauncher::new()), Arc::new(FakeClock::new()));
+        let hud = Arc::new(FakeHudHost::new());
+        let host = Arc::new(
+            UltronHost::new(sidecar, Arc::new(transport), hud)
+                .with_os_executor(executor.clone()),
+        );
+
+        let exec = executor.clone();
+        let handle = std::thread::spawn(move || exec.execute_sequence(vec![OsAction::WaitMs(5_000)]));
+        let dl = std::time::Instant::now() + Duration::from_secs(2);
+        while !monitor.is_computer_use_active() && std::time::Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(monitor.is_computer_use_active());
+
+        // Self-simulated nonce move + click and <= 15 pt physical jitter must NOT trigger abort
+        assert_eq!(
+            monitor.evaluate_tap_event(TapInputEvent {
+                kind: TapInputKind::PointerMoved { x: 200.0, y: 200.0 },
+                user_data: nonce,
+                source_pid: 303,
+            }),
+            OverrideDecision::IgnoredSelfSimulated
+        );
+        assert!(matches!(
+            monitor.evaluate_tap_event(TapInputEvent {
+                kind: TapInputKind::PointerMoved { x: 212.0, y: 200.0 },
+                user_data: 0,
+                source_pid: 0,
+            }),
+            OverrideDecision::BelowThreshold { .. }
+        ));
+        assert!(!executor.is_aborted());
+
+        // > 15 pt physical move triggers PhysicalInputOverride -> halts OS execution and sends security.abort
+        let decision = monitor.evaluate_tap_event(TapInputEvent {
+            kind: TapInputKind::PointerMoved { x: 216.0, y: 200.0 },
+            user_data: 0,
+            source_pid: 0,
+        });
+        assert!(matches!(decision, OverrideDecision::TriggerOverride(_)));
+
+        let cmd_host = host.clone();
+        let cmd_thread = std::thread::spawn(move || cmd_host.issue_command("Active step"));
+        std::thread::sleep(Duration::from_millis(30));
+
+        host.abort_with_reason(AbortReason::PhysicalInputOverride)
+            .expect("PhysicalInputOverride abort");
+
+        assert!(matches!(handle.join().unwrap(), Err(OsToolError::Aborted(_))));
+        let cmd_res = cmd_thread.join().unwrap().expect("aborted command returns");
+        assert!(cmd_res.aborted);
+        let sent = outbound.lock().unwrap();
+        assert!(sent.iter().any(|m| matches!(
+            m,
+            IpcOutbound::SecurityAbort { reason, .. } if reason == "physical_input_override"
+        )));
     }
 }

@@ -239,9 +239,6 @@ impl UltronHost {
     }
 
     pub fn abort_with_reason(&self, reason: AbortReason) -> Result<(), HostError> {
-        if let Some(executor) = self.os_executor() {
-            executor.halt();
-        }
         self.audio_capture_controller().abort_capture();
         self.send_abort_signal_with_reason(reason.as_str())?;
         self.reset_to_resting_state()

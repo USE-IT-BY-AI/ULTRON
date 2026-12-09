@@ -165,13 +165,17 @@ impl MacOsCgEventTapHandle {
                 }
                 CGEvent::tap_enable(&mach_port, true);
 
-                let _ = ready_tx.send(Ok(SendRunLoop(run_loop)));
+                let _ = ready_tx.send(Ok(SendRunLoop(run_loop.clone())));
                 while !loop_stopped.load(Ordering::SeqCst) {
                     CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.05, false);
                 }
 
                 // Clean up tap before dropping ctx so callback never observes dangling user_info.
                 CGEvent::tap_enable(&mach_port, false);
+                unsafe {
+                    run_loop.remove_source(Some(&run_loop_source), kCFRunLoopCommonModes);
+                }
+                CFMachPort::invalidate(&mach_port);
                 drop(run_loop_source);
                 drop(mach_port);
                 drop(ctx);

@@ -1,4 +1,6 @@
-use super::ptt::{HidEventSource, HidKeyEvent, HidKeyUsage, SafetyError};
+use super::ptt::{
+    HidEventSource, HidKeyEvent, HidKeyUsage, SafetyError, HID_PAGE_KEYBOARD_OR_KEYPAD,
+};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::collections::HashSet;
@@ -7,7 +9,6 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-pub const HID_PAGE_KEYBOARD_OR_KEYPAD: u32 = 0x07;
 pub const HID_USAGE_KEYBOARD_ESCAPE: u32 = 0x29;
 pub const HID_USAGE_KEYBOARD_LEFT_SHIFT: u32 = 0xE1;
 pub const HID_USAGE_KEYBOARD_LEFT_GUI: u32 = 0xE3;

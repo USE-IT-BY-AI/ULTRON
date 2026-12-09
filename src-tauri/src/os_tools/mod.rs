@@ -2,7 +2,7 @@ use crate::safety::override_monitor::PhysicalInputOverrideMonitor;
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -151,6 +151,7 @@ impl Drop for ComputerUseScopeGuard<'_> {
 
 struct QueueState {
     aborted: bool,
+    epoch: u64,
     pending: VecDeque<Vec<OsAction>>,
 }
 
@@ -158,6 +159,7 @@ pub struct OsExecutor {
     override_monitor: Arc<PhysicalInputOverrideMonitor>,
     factory: Arc<dyn InputSimulatorFactory>,
     aborted: AtomicBool,
+    epoch: AtomicU64,
     abort_signal: (Mutex<bool>, Condvar),
     queue_state: Mutex<QueueState>,
     exec_lock: Mutex<()>,
@@ -172,9 +174,11 @@ impl OsExecutor {
             override_monitor,
             factory,
             aborted: AtomicBool::new(false),
+            epoch: AtomicU64::new(0),
             abort_signal: (Mutex::new(false), Condvar::new()),
             queue_state: Mutex::new(QueueState {
                 aborted: false,
+                epoch: 0,
                 pending: VecDeque::new(),
             }),
             exec_lock: Mutex::new(()),
@@ -185,38 +189,40 @@ impl OsExecutor {
         self.override_monitor.session_nonce()
     }
 
-    pub fn prepare_for_new_command(&self) {
-        if let Ok(mut state) = self.queue_state.lock() {
-            state.aborted = false;
-            self.aborted.store(false, Ordering::SeqCst);
-            if let Ok(mut guard) = self.abort_signal.0.lock() {
-                *guard = false;
+    fn set_aborted_state(&self, aborted: bool, clear_queue: bool) {
+        let mut queue_guard = self.queue_state.lock().ok();
+        if let Some(ref mut state) = queue_guard {
+            state.aborted = aborted;
+            if aborted {
+                state.epoch = state.epoch.wrapping_add(1);
+                self.epoch.store(state.epoch, Ordering::SeqCst);
             }
-        } else {
-            self.aborted.store(false, Ordering::SeqCst);
-            if let Ok(mut guard) = self.abort_signal.0.lock() {
-                *guard = false;
+            if clear_queue {
+                state.pending.clear();
+            }
+        } else if aborted {
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        self.aborted.store(aborted, Ordering::SeqCst);
+        if aborted {
+            self.override_monitor.set_computer_use_active(false);
+        }
+        if let Ok(mut guard) = self.abort_signal.0.lock() {
+            *guard = aborted;
+            if aborted {
+                self.abort_signal.1.notify_all();
             }
         }
     }
 
+    pub fn prepare_for_new_command(&self) {
+        // Clears abort without taking `exec_lock`; any older sequence halted in an earlier
+        // epoch still fails its `epoch != entry_epoch` check and cannot resume.
+        self.set_aborted_state(false, false);
+    }
+
     pub fn halt(&self) {
-        self.override_monitor.set_computer_use_active(false);
-        if let Ok(mut state) = self.queue_state.lock() {
-            state.aborted = true;
-            state.pending.clear();
-            self.aborted.store(true, Ordering::SeqCst);
-            if let Ok(mut guard) = self.abort_signal.0.lock() {
-                *guard = true;
-                self.abort_signal.1.notify_all();
-            }
-        } else {
-            self.aborted.store(true, Ordering::SeqCst);
-            if let Ok(mut guard) = self.abort_signal.0.lock() {
-                *guard = true;
-                self.abort_signal.1.notify_all();
-            }
-        }
+        self.set_aborted_state(true, true);
     }
 
     pub fn is_aborted(&self) -> bool {
@@ -238,12 +244,16 @@ impl OsExecutor {
             .unwrap_or(0)
     }
 
-    fn wait_interruptibly(&self, duration: Duration) -> Result<(), OsToolError> {
+    fn is_cancelled_for_epoch(&self, entry_epoch: u64) -> bool {
+        self.is_aborted() || self.epoch.load(Ordering::SeqCst) != entry_epoch
+    }
+
+    fn wait_interruptibly(&self, duration: Duration, entry_epoch: u64) -> Result<(), OsToolError> {
         let deadline = Instant::now() + duration;
         let Ok(mut guard) = self.abort_signal.0.lock() else {
             return Err(OsToolError::Aborted("abort lock poisoned".to_string()));
         };
-        while !*guard && !self.is_aborted() {
+        while !*guard && !self.is_cancelled_for_epoch(entry_epoch) {
             let now = Instant::now();
             if now >= deadline {
                 return Ok(());
@@ -261,57 +271,52 @@ impl OsExecutor {
     }
 
     pub fn execute_sequence(&self, actions: Vec<OsAction>) -> Result<usize, OsToolError> {
+        let entry_epoch = self.epoch.load(Ordering::SeqCst);
+
         // Serialize OS sequences so ComputerUseScopeGuard never overlaps across callers,
-        // while keeping `halt()` completely lock-free of `exec_lock`.
+        // while keeping `halt()` and `prepare_for_new_command()` free of `exec_lock`.
         let _exec_guard = self
             .exec_lock
             .lock()
             .map_err(|_| OsToolError::Aborted("OS executor lock poisoned".to_string()))?;
 
-        if self.is_aborted() {
-            return Err(OsToolError::Aborted("OS executor is halted".to_string()));
-        }
+        // Check abort/epoch and arm ComputerUseScopeGuard atomically under `queue_state`.
+        let _scope = {
+            let state = self
+                .queue_state
+                .lock()
+                .map_err(|_| OsToolError::Aborted("OS queue lock poisoned".to_string()))?;
+            if state.aborted || self.is_cancelled_for_epoch(entry_epoch) || state.epoch != entry_epoch
+            {
+                return Err(OsToolError::Aborted("OS executor is halted".to_string()));
+            }
+            ComputerUseScopeGuard::enter(&self.override_monitor)
+        };
 
-        let _scope = ComputerUseScopeGuard::enter(&self.override_monitor);
         let mut simulator = self.factory.create(self.session_nonce())?;
         let mut completed = 0usize;
 
         for action in &actions {
-            if self.is_aborted() {
+            if self.is_cancelled_for_epoch(entry_epoch) {
                 return Err(OsToolError::Aborted("OS execution halted".to_string()));
             }
             match action {
-                OsAction::WaitMs(ms) => self.wait_interruptibly(Duration::from_millis(*ms))?,
+                OsAction::WaitMs(ms) => {
+                    self.wait_interruptibly(Duration::from_millis(*ms), entry_epoch)?
+                }
                 _ => simulator.perform(action)?,
             }
             completed += 1;
-            if self.is_aborted() {
+            if self.is_cancelled_for_epoch(entry_epoch) {
                 return Err(OsToolError::Aborted("OS execution halted".to_string()));
             }
         }
 
-        Ok(completed)
-    }
-
-    pub fn drain_and_execute_queued(&self) -> Result<usize, OsToolError> {
-        let mut total_completed = 0usize;
-        loop {
-            let next = {
-                let Ok(mut state) = self.queue_state.lock() else {
-                    return Err(OsToolError::Aborted("OS queue lock poisoned".to_string()));
-                };
-                if state.aborted || self.is_aborted() {
-                    state.pending.clear();
-                    return Err(OsToolError::Aborted("OS queue halted".to_string()));
-                }
-                state.pending.pop_front()
-            };
-            let Some(actions) = next else {
-                break;
-            };
-            total_completed += self.execute_sequence(actions)?;
+        if self.is_cancelled_for_epoch(entry_epoch) {
+            return Err(OsToolError::Aborted("OS execution halted".to_string()));
         }
-        Ok(total_completed)
+
+        Ok(completed)
     }
 }
 
@@ -420,5 +425,22 @@ mod tests {
         let recorded = log.lock().unwrap();
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0], (nonce, OsAction::MoveMouseAbs { x: 100, y: 200 }));
+        drop(recorded);
+
+        // Halted empty sequence must reject without arming override monitor
+        assert!(matches!(
+            executor.execute_sequence(Vec::new()),
+            Err(OsToolError::Aborted(_))
+        ));
+        assert!(!monitor.is_computer_use_active());
+
+        // Clearing abort allows a subsequent fresh sequence cleanly
+        executor.prepare_for_new_command();
+        assert_eq!(
+            executor
+                .execute_sequence(vec![OsAction::Click(MouseButton::Right)])
+                .expect("fresh sequence executes"),
+            1
+        );
     }
 }

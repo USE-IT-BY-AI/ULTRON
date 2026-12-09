@@ -57,6 +57,12 @@ def _parse_int(raw: object, default: int) -> int:
 
 
 @dataclass(frozen=True)
+class _TextCommandPayload:
+    cmd_id: str
+    text: str
+
+
+@dataclass(frozen=True)
 class _AudioCommandPayload:
     cmd_id: str
     audio_base64: str
@@ -70,7 +76,7 @@ class _WsSession:
         self._websocket = websocket
         self._send_lock = asyncio.Lock()
         self._active_task: asyncio.Task[None] | None = None
-        self._pending_queue: deque[tuple[str, object]] = deque()
+        self._pending_queue: deque[_TextCommandPayload | _AudioCommandPayload] = deque()
         self._runtime_config = RuntimeLlmConfig()
         self._speech_config = RuntimeSpeechConfig()
 
@@ -152,12 +158,11 @@ class _WsSession:
     async def _drain_queue(self) -> None:
         try:
             while self._pending_queue:
-                kind, payload = self._pending_queue.popleft()
-                if kind == "command":
-                    cmd_id, text = payload  # type: ignore[misc]
-                    await self._execute_command(cmd_id, text)
-                elif kind == "audio":
-                    await self._execute_audio_command(payload)  # type: ignore[arg-type]
+                item = self._pending_queue.popleft()
+                if isinstance(item, _TextCommandPayload):
+                    await self._execute_command(item.cmd_id, item.text)
+                else:
+                    await self._execute_audio_command(item)
         finally:
             self._active_task = None
 
@@ -166,12 +171,12 @@ class _WsSession:
             self._active_task = asyncio.create_task(self._drain_queue())
 
     async def start_command(self, cmd_id: str, text: str) -> None:
-        self._pending_queue.append(("command", (cmd_id, text)))
+        self._pending_queue.append(_TextCommandPayload(cmd_id=cmd_id, text=text))
         self._ensure_queue_worker()
         await asyncio.sleep(0)
 
     async def start_audio_command(self, request: _AudioCommandPayload) -> None:
-        self._pending_queue.append(("audio", request))
+        self._pending_queue.append(request)
         self._ensure_queue_worker()
         await asyncio.sleep(0)
 

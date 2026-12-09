@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 
 import {
   createDefaultSettingsSnapshot,
+  createDefaultVoiceprintSnapshot,
   getApiKeyProviders,
   getSupportedProviders,
   getSupportedSttProviders,
@@ -18,6 +19,7 @@ import {
   type SttProviderId,
   type TtsConfig,
   type TtsProviderId,
+  type VoiceprintSnapshot,
 } from "../../packages/settings/index.ts";
 import { createSettingsClient } from "../../packages/settings/bridge.ts";
 
@@ -121,6 +123,10 @@ export function SettingsWindow() {
   const [keyDrafts, setKeyDrafts] = useState<
     Partial<Record<ApiKeyProviderId, string>>
   >({});
+  const [voiceprint, setVoiceprint] = useState<VoiceprintSnapshot>(
+    createDefaultVoiceprintSnapshot
+  );
+  const [enrolling, setEnrolling] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -129,7 +135,12 @@ export function SettingsWindow() {
     let active = true;
     void (async () => {
       try {
-        const loaded = await client.getSettings();
+        const [loaded, loadedVp] = await Promise.all([
+          client.getSettings(),
+          client
+            .getVoiceprintStatus()
+            .catch(() => createDefaultVoiceprintSnapshot()),
+        ]);
         if (!active) {
           return;
         }
@@ -138,6 +149,7 @@ export function SettingsWindow() {
         setVisionSlot(loaded.vision_computer_use);
         setSttDraft(loaded.stt);
         setTtsDraft(loaded.tts);
+        setVoiceprint(loadedVp);
       } catch (err) {
         if (active) {
           setErrorMessage(
@@ -151,6 +163,20 @@ export function SettingsWindow() {
     };
   }, [client]);
 
+  const runBusyAction = async (action: () => Promise<void>) => {
+    setBusy(true);
+    try {
+      await action();
+    } catch (err) {
+      setStatusMessage(null);
+      setErrorMessage(
+        err instanceof Error ? err.message : "Settings update failed."
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const runMutation = async (
     action: () => Promise<ByokSettingsSnapshot>,
     feedback: string,
@@ -159,9 +185,8 @@ export function SettingsWindow() {
       syncSpeechDrafts?: boolean;
       clearKeyProvider?: ApiKeyProviderId;
     } = {}
-  ) => {
-    setBusy(true);
-    try {
+  ) =>
+    runBusyAction(async () => {
       const next = await action();
       setSnapshot(next);
       if (options.syncSlotDrafts) {
@@ -178,15 +203,7 @@ export function SettingsWindow() {
       }
       setErrorMessage(null);
       setStatusMessage(feedback);
-    } catch (err) {
-      setStatusMessage(null);
-      setErrorMessage(
-        err instanceof Error ? err.message : "Settings update failed."
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
+    });
 
   const handleSaveSlots = async () => {
     const check = validateDualSlots(fastSlot, visionSlot);
@@ -234,7 +251,73 @@ export function SettingsWindow() {
     );
   };
 
+  const runVoiceprintMutation = async (
+    action: () => Promise<VoiceprintSnapshot>,
+    feedback: string | ((next: VoiceprintSnapshot) => string),
+    nextEnrolling?: (next: VoiceprintSnapshot) => boolean
+  ) =>
+    runBusyAction(async () => {
+      const next = await action();
+      setVoiceprint(next);
+      if (nextEnrolling) {
+        setEnrolling(nextEnrolling(next));
+      }
+      setErrorMessage(null);
+      setStatusMessage(
+        typeof feedback === "function" ? feedback(next) : feedback
+      );
+    });
+
+  const ENROLLMENT_PROMPTS = [
+    '"ULTRON, what is on my calendar today?"',
+    '"ULTRON, open Safari and check my messages."',
+    '"ULTRON, verify and lock my Owner voiceprint."',
+  ] as const;
+
+  const handleRecordPhrase = async () => {
+    setEnrolling(true);
+    await runVoiceprintMutation(
+      () => client.recordVoiceprintPhrase(),
+      (next) =>
+        next.status === "enrolled" &&
+        next.phrases_recorded >= next.phrases_required
+          ? "Owner Voiceprint enrolled across 3 phrases. Wake Word and Follow-up Window are now active."
+          : `Captured phrase ${next.phrases_recorded} of ${next.phrases_required}. Record the next phrase when ready.`,
+      (next) =>
+        next.phrases_recorded > 0 &&
+        next.phrases_recorded < next.phrases_required
+    );
+  };
+
+  const handleCancelEnrollment = async () => {
+    await runVoiceprintMutation(
+      () => client.cancelVoiceprintEnrollment(),
+      "Cancelled in-progress Voiceprint recording without modifying your Voiceprint.",
+      () => false
+    );
+  };
+
+  const handleSkipVoiceprint = async () => {
+    await runVoiceprintMutation(
+      () => client.skipVoiceprintEnrollment(),
+      "Voiceprint skipped — ULTRON is locked to Push-to-Talk Hotkey mode with the microphone released.",
+      () => false
+    );
+  };
+
+  const handleClearVoiceprint = async () => {
+    await runVoiceprintMutation(
+      () => client.clearVoiceprintEnrollment(),
+      "Cleared enrolled Owner Voiceprint. Wake Word stays paused until manual re-enrollment.",
+      () => false
+    );
+  };
+
   const selectedTtsMeta = ttsProviders.find((p) => p.id === ttsDraft.provider);
+  const isEnrollmentActive =
+    enrolling ||
+    (voiceprint.phrases_recorded > 0 &&
+      voiceprint.phrases_recorded < voiceprint.phrases_required);
 
   return (
     <main className="min-h-screen bg-zinc-950 p-6 text-zinc-100">
@@ -491,6 +574,148 @@ export function SettingsWindow() {
                 </div>
               );
             })}
+          </div>
+        </section>
+
+        <section className="space-y-3">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-200">
+                Owner Voiceprint &amp; Verification (WeSpeaker CAM++)
+              </h2>
+              <p className="text-xs text-zinc-400">
+                Single Owner Voiceprint per OS account enrolled from 3 spoken
+                phrases. Never adapts automatically; re-enrollment is
+                manual-only.
+              </p>
+            </div>
+            <span
+              className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+                voiceprint.status === "enrolled"
+                  ? "bg-emerald-500/15 text-emerald-300"
+                  : voiceprint.status === "skipped_ptt_only"
+                    ? "bg-amber-500/15 text-amber-300"
+                    : "bg-zinc-800 text-zinc-300"
+              }`}
+            >
+              {voiceprint.status === "enrolled"
+                ? "Enrolled (Wake Word active)"
+                : voiceprint.status === "skipped_ptt_only"
+                  ? "Push-to-Talk Only"
+                  : "Not Enrolled"}
+            </span>
+          </div>
+
+          <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4 space-y-3">
+            <div className="grid gap-2 text-xs text-zinc-300 sm:grid-cols-3">
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 px-3 py-2">
+                <div className="text-[11px] text-zinc-400">
+                  Standard Threshold
+                </div>
+                <div className="font-mono text-zinc-100">
+                  {voiceprint.standard_threshold.toFixed(2)} (Commands &amp;
+                  Follow-up)
+                </div>
+              </div>
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 px-3 py-2">
+                <div className="text-[11px] text-zinc-400">
+                  Strict Threshold
+                </div>
+                <div className="font-mono text-zinc-100">
+                  {voiceprint.strict_threshold.toFixed(2)} (Sensitive
+                  Confirmations)
+                </div>
+              </div>
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 px-3 py-2">
+                <div className="text-[11px] text-zinc-400">
+                  WeSpeaker CAM++ Model
+                </div>
+                <div className="text-zinc-100">
+                  {voiceprint.model_available
+                    ? "Ready (Lazy-loaded on Wake)"
+                    : "Missing voxceleb_CAM++.onnx"}
+                </div>
+              </div>
+            </div>
+
+            {isEnrollmentActive ? (
+              <div className="rounded-lg border border-emerald-500/30 bg-emerald-950/20 p-3 space-y-2">
+                {(() => {
+                  const inProgress =
+                    voiceprint.status === "enrolled" &&
+                    voiceprint.phrases_recorded >= voiceprint.phrases_required
+                      ? 0
+                      : voiceprint.phrases_recorded;
+                  const nextIndex = Math.min(
+                    inProgress,
+                    ENROLLMENT_PROMPTS.length - 1
+                  );
+                  return (
+                    <>
+                      <div className="text-xs font-medium text-emerald-200">
+                        Enrollment Phrase {inProgress + 1} of{" "}
+                        {voiceprint.phrases_required}
+                      </div>
+                      <p className="text-xs text-zinc-200">
+                        Speak clearly when clicking Record:{" "}
+                        <span className="font-medium text-emerald-300">
+                          {ENROLLMENT_PROMPTS[nextIndex]}
+                        </span>
+                      </p>
+                    </>
+                  );
+                })()}
+              </div>
+            ) : null}
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={busy || !voiceprint.model_available}
+                onClick={() => void handleRecordPhrase()}
+                className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-medium text-zinc-950 hover:bg-emerald-400 disabled:opacity-50"
+              >
+                {voiceprint.phrases_recorded > 0 &&
+                voiceprint.phrases_recorded < voiceprint.phrases_required
+                  ? `Record Phrase ${voiceprint.phrases_recorded + 1} of ${voiceprint.phrases_required}`
+                  : voiceprint.status === "enrolled"
+                    ? "Manual Re-enroll (Phrase 1 of 3)"
+                    : "Enroll Voiceprint (Phrase 1 of 3)"}
+              </button>
+
+              {isEnrollmentActive ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleCancelEnrollment()}
+                  className="rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+                >
+                  Cancel Recording
+                </button>
+              ) : null}
+
+              {voiceprint.status !== "skipped_ptt_only" ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleSkipVoiceprint()}
+                  className="rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+                >
+                  Skip (Push-to-Talk Only)
+                </button>
+              ) : null}
+
+              {voiceprint.status === "enrolled" ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleClearVoiceprint()}
+                  className="rounded-lg border border-red-500/40 bg-red-950/40 px-3 py-1.5 text-xs font-medium text-red-200 hover:bg-red-900/50 disabled:opacity-50"
+                >
+                  Reset Voiceprint
+                </button>
+              ) : null}
+            </div>
           </div>
         </section>
       </div>

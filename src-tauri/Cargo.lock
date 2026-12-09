@@ -1932,6 +1932,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaldi-fbank"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e4427738720845ad6c33b854022e115ddde7b4a0832a7b00703911fa981c18e"
+dependencies = [
+ "realfft",
+ "rustfft",
+]
+
+[[package]]
 name = "keyboard-types"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4249,6 +4259,7 @@ dependencies = [
  "cpal",
  "futures-util",
  "getrandom 0.3.4",
+ "kaldi-fbank",
  "keyring",
  "ort",
  "realfft",

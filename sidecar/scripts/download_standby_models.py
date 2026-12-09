@@ -9,6 +9,9 @@ from urllib.request import urlretrieve
 SILERO_VAD_16K_URL = (
     "https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad_16k_op15.onnx"
 )
+WESPEAKER_CAMPP_URL = (
+    "https://huggingface.co/Wespeaker/wespeaker-voxceleb-campplus/resolve/main/voxceleb_CAM%2B%2B.onnx"
+)
 GOOGLE_SPEECH_EMBEDDING_TFHUB = "https://tfhub.dev/google/speech_embedding/1"
 
 
@@ -19,6 +22,15 @@ def download_silero_vad(target_dir: Path) -> Path:
         print("Downloading silero_vad_16k_op15.onnx (MIT)...")
         urlretrieve(SILERO_VAD_16K_URL, vad_path)
     return vad_path
+
+
+def download_wespeaker_campp(target_dir: Path) -> Path:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    campp_path = target_dir / "voxceleb_CAM++.onnx"
+    if not campp_path.exists():
+        print("Downloading voxceleb_CAM++.onnx (Apache-2.0)...")
+        urlretrieve(WESPEAKER_CAMPP_URL, campp_path)
+    return campp_path
 
 
 def export_google_speech_embedding(target_dir: Path) -> Path | None:
@@ -72,6 +84,7 @@ def main() -> None:
     )
     args = parser.parse_args()
     download_silero_vad(args.dest)
+    download_wespeaker_campp(args.dest)
     if args.export_speech_embedding:
         export_google_speech_embedding(args.dest)
 

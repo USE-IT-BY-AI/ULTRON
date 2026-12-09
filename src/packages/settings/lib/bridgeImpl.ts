@@ -1,10 +1,16 @@
-import { sanitizeSnapshot, validateSlots, validateSpeech } from "./model.ts";
+import {
+  sanitizeSnapshot,
+  sanitizeVoiceprintSnapshot,
+  validateSlots,
+  validateSpeech,
+} from "./model.ts";
 import type {
   ApiKeyProviderId,
   ByokSettingsSnapshot,
   LlmSlotConfig,
   SttConfig,
   TtsConfig,
+  VoiceprintSnapshot,
 } from "./model.ts";
 
 export type SettingsInvokeFn = <T = unknown>(
@@ -26,6 +32,11 @@ export interface SettingsClient {
   removeProviderApiKey(
     provider: ApiKeyProviderId
   ): Promise<ByokSettingsSnapshot>;
+  getVoiceprintStatus(): Promise<VoiceprintSnapshot>;
+  recordVoiceprintPhrase(): Promise<VoiceprintSnapshot>;
+  cancelVoiceprintEnrollment(): Promise<VoiceprintSnapshot>;
+  skipVoiceprintEnrollment(): Promise<VoiceprintSnapshot>;
+  clearVoiceprintEnrollment(): Promise<VoiceprintSnapshot>;
 }
 
 export function buildSettingsClient(
@@ -78,6 +89,31 @@ export function buildSettingsClient(
     async removeProviderApiKey(provider) {
       const raw = await invokeFn("remove_provider_api_key", { provider });
       return sanitizeSnapshot(raw);
+    },
+
+    async getVoiceprintStatus() {
+      const raw = await invokeFn("get_voiceprint_status");
+      return sanitizeVoiceprintSnapshot(raw);
+    },
+
+    async recordVoiceprintPhrase() {
+      const raw = await invokeFn("record_voiceprint_phrase");
+      return sanitizeVoiceprintSnapshot(raw);
+    },
+
+    async cancelVoiceprintEnrollment() {
+      const raw = await invokeFn("cancel_voiceprint_enrollment");
+      return sanitizeVoiceprintSnapshot(raw);
+    },
+
+    async skipVoiceprintEnrollment() {
+      const raw = await invokeFn("skip_voiceprint_enrollment");
+      return sanitizeVoiceprintSnapshot(raw);
+    },
+
+    async clearVoiceprintEnrollment() {
+      const raw = await invokeFn("clear_voiceprint_enrollment");
+      return sanitizeVoiceprintSnapshot(raw);
     },
   };
 }

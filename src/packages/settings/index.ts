@@ -1,5 +1,6 @@
 import {
   buildDefaultSnapshot,
+  buildDefaultVoiceprintSnapshot,
   hasConfiguredKey,
   listApiKeyProviders,
   listProviders,
@@ -23,6 +24,8 @@ import type {
   TtsConfig,
   TtsProviderId,
   TtsProviderMetadata,
+  VoiceprintSnapshot,
+  VoiceprintStatusId,
 } from "./lib/model.ts";
 
 export type {
@@ -39,6 +42,8 @@ export type {
   TtsConfig,
   TtsProviderId,
   TtsProviderMetadata,
+  VoiceprintSnapshot,
+  VoiceprintStatusId,
 };
 
 /** Returns metadata for all supported BYOK LLM providers. */
@@ -64,6 +69,11 @@ export function getSupportedTtsProviders(): readonly TtsProviderMetadata[] {
 /** Returns the default dual-slot + speech BYOK snapshot before hydration. */
 export function createDefaultSettingsSnapshot(): ByokSettingsSnapshot {
   return buildDefaultSnapshot();
+}
+
+/** Returns the default Owner Voiceprint enrollment snapshot before hydration. */
+export function createDefaultVoiceprintSnapshot(): VoiceprintSnapshot {
+  return buildDefaultVoiceprintSnapshot();
 }
 
 /** Validates and normalizes a single LLM slot configuration. */

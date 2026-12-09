@@ -246,4 +246,78 @@ export async function runSettingsTests(): Promise<void> {
     false,
     "elevenlabs key removed cleanly"
   );
+
+  // 6. Owner Voiceprint 3-phrase enrollment, manual re-enroll, and Push-to-Talk-only skip
+  let vpState = {
+    status: "unenrolled",
+    enrolled_at_epoch_ms: null as number | null,
+    phrases_required: 3,
+    phrases_recorded: 0,
+    standard_threshold: 0.6,
+    strict_threshold: 0.75,
+    model_available: true,
+    wake_word_models_available: true,
+  };
+  const vpClient = createSettingsClient(async <T>(command: string) => {
+    if (command === "get_voiceprint_status") {
+      return vpState as T;
+    }
+    if (command === "record_voiceprint_phrase") {
+      const nextRecorded = vpState.phrases_recorded + 1;
+      vpState = {
+        ...vpState,
+        phrases_recorded: nextRecorded,
+        status: nextRecorded >= 3 ? "enrolled" : "unenrolled",
+        enrolled_at_epoch_ms: nextRecorded >= 3 ? 1_700_000_000_000 : null,
+      };
+      return vpState as T;
+    }
+    if (command === "skip_voiceprint_enrollment") {
+      vpState = {
+        ...vpState,
+        status: "skipped_ptt_only",
+        phrases_recorded: 0,
+        enrolled_at_epoch_ms: null,
+      };
+      return vpState as T;
+    }
+    if (command === "clear_voiceprint_enrollment") {
+      vpState = {
+        ...vpState,
+        status: "unenrolled",
+        phrases_recorded: 0,
+        enrolled_at_epoch_ms: null,
+      };
+      return vpState as T;
+    }
+    throw new Error(`unexpected command: ${command}`);
+  });
+
+  const initialVp = await vpClient.getVoiceprintStatus();
+  assertEqual(initialVp.status, "unenrolled", "starts unenrolled");
+  assertEqual(
+    initialVp.standard_threshold,
+    0.6,
+    "exposes 0.60 Standard Threshold"
+  );
+  assertEqual(
+    initialVp.strict_threshold,
+    0.75,
+    "exposes 0.75 Strict Threshold"
+  );
+
+  const p1 = await vpClient.recordVoiceprintPhrase();
+  assertEqual(p1.phrases_recorded, 1, "records phrase 1 of 3");
+  assertEqual(p1.status, "unenrolled", "stays unenrolled before 3 phrases");
+  await vpClient.recordVoiceprintPhrase();
+  const p3 = await vpClient.recordVoiceprintPhrase();
+  assertEqual(p3.phrases_recorded, 3, "records phrase 3 of 3");
+  assertEqual(p3.status, "enrolled", "transitions to enrolled on 3rd phrase");
+
+  const skippedVp = await vpClient.skipVoiceprintEnrollment();
+  assertEqual(
+    skippedVp.status,
+    "skipped_ptt_only",
+    "skip enforces Push-to-Talk-only mode"
+  );
 }

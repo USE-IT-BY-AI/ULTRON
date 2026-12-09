@@ -6,6 +6,7 @@ export interface HudViewState {
   transcript: string;
   detail: string;
   visible: boolean;
+  notice?: string;
 }
 
 export interface UiStateUpdatePayload {
@@ -13,6 +14,7 @@ export interface UiStateUpdatePayload {
   state: HudStatus;
   transcript?: string;
   detail?: string;
+  notice?: string;
 }
 
 const VALID_STATUSES: ReadonlySet<string> = new Set<HudStatus>([
@@ -62,6 +64,10 @@ export function parseUiStateUpdate(raw: unknown): UiStateUpdatePayload | null {
     transcript:
       typeof record.transcript === "string" ? record.transcript : undefined,
     detail: typeof record.detail === "string" ? record.detail : undefined,
+    notice:
+      typeof record.notice === "string" && record.notice.trim().length > 0
+        ? record.notice.trim()
+        : undefined,
   };
 }
 
@@ -74,7 +80,9 @@ export function reduceHudState(
     return current;
   }
 
-  const visible = isActiveStatus(payload.state);
+  const notice = payload.notice;
+  const active = isActiveStatus(payload.state);
+  const visible = active || notice !== undefined;
   if (!visible) {
     return {
       status: payload.state,
@@ -84,10 +92,14 @@ export function reduceHudState(
     };
   }
 
-  return {
+  const next: HudViewState = {
     status: payload.state,
-    transcript: payload.transcript ?? current.transcript,
+    transcript: payload.transcript ?? (active ? current.transcript : ""),
     detail: payload.detail ?? "",
     visible: true,
   };
+  if (notice !== undefined) {
+    next.notice = notice;
+  }
+  return next;
 }

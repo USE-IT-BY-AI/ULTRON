@@ -20,7 +20,7 @@ use crate::settings::{
 };
 use crate::sidecar::{PythonSidecarLauncher, SidecarManager, SystemClock};
 use crate::tray::setup_tray;
-use crate::voice::VoicePipeline;
+use crate::voice::{VoicePipeline, VoiceprintUiSnapshot};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{Manager, RunEvent};
@@ -28,7 +28,7 @@ use tauri::{Manager, RunEvent};
 struct SharedHostState {
     host: Arc<UltronHost>,
     settings: Arc<ByokSettingsManager>,
-    voice: Mutex<Option<VoicePipeline>>,
+    voice: Mutex<Option<Arc<VoicePipeline>>>,
 }
 
 #[tauri::command]
@@ -92,6 +92,65 @@ fn remove_provider_api_key(
     finalize_settings_update(&state, state.settings.remove_provider_api_key(provider))
 }
 
+fn clone_voice_pipeline(state: &SharedHostState) -> Result<Arc<VoicePipeline>, String> {
+    let guard = state
+        .voice
+        .lock()
+        .map_err(|_| "voice pipeline lock poisoned".to_string())?;
+    guard
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| "voice pipeline is not running".to_string())
+}
+
+#[tauri::command]
+fn get_voiceprint_status(
+    state: tauri::State<'_, SharedHostState>,
+) -> Result<VoiceprintUiSnapshot, String> {
+    Ok(clone_voice_pipeline(&state)?.voiceprint_status())
+}
+
+#[tauri::command]
+async fn record_voiceprint_phrase(
+    state: tauri::State<'_, SharedHostState>,
+) -> Result<VoiceprintUiSnapshot, String> {
+    let pipeline = clone_voice_pipeline(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        pipeline
+            .record_voiceprint_phrase()
+            .map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| format!("voiceprint phrase recording task failed: {err}"))?
+}
+
+#[tauri::command]
+fn cancel_voiceprint_enrollment(
+    state: tauri::State<'_, SharedHostState>,
+) -> Result<VoiceprintUiSnapshot, String> {
+    clone_voice_pipeline(&state)?
+        .cancel_voiceprint_enrollment()
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn skip_voiceprint_enrollment(
+    state: tauri::State<'_, SharedHostState>,
+) -> Result<VoiceprintUiSnapshot, String> {
+    clone_voice_pipeline(&state)?
+        .skip_voiceprint_enrollment()
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn clear_voiceprint_enrollment(
+    state: tauri::State<'_, SharedHostState>,
+) -> Result<VoiceprintUiSnapshot, String> {
+    clone_voice_pipeline(&state)?
+        .clear_voiceprint_enrollment()
+        .map_err(|err| err.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let launcher = Arc::new(PythonSidecarLauncher::lazy());
@@ -104,7 +163,12 @@ pub fn run() {
             update_byok_slots,
             update_speech_settings,
             set_provider_api_key,
-            remove_provider_api_key
+            remove_provider_api_key,
+            get_voiceprint_status,
+            record_voiceprint_phrase,
+            cancel_voiceprint_enrollment,
+            skip_voiceprint_enrollment,
+            clear_voiceprint_enrollment
         ])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
@@ -132,9 +196,12 @@ pub fn run() {
             );
 
             let resource_dir = app.path().resource_dir().ok();
-            let voice_pipeline =
-                match VoicePipeline::start_system(host.clone(), resource_dir.as_deref()) {
-                    Ok(pipeline) => Some(pipeline),
+            let voice_pipeline = match VoicePipeline::start_system(
+                host.clone(),
+                &config_dir,
+                resource_dir.as_deref(),
+            ) {
+                    Ok(pipeline) => Some(Arc::new(pipeline)),
                     Err(err) => {
                         eprintln!("ULTRON voice pipeline unavailable at launch: {err}");
                         None
@@ -175,7 +242,9 @@ pub fn run() {
         RunEvent::Exit => {
             if let Some(state) = app_handle.try_state::<SharedHostState>() {
                 if let Ok(mut voice) = state.voice.lock() {
-                    *voice = None;
+                    if let Some(pipeline) = voice.take() {
+                        pipeline.shutdown();
+                    }
                 }
                 let _ = state.host.shutdown();
             }

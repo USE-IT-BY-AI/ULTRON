@@ -150,6 +150,7 @@ pub struct UltronHost {
     synced_config_revision: Mutex<Option<u64>>,
     session_sender: Mutex<Option<Arc<dyn IpcSender>>>,
     session_receiver: Mutex<Option<Box<dyn IpcReceiver>>>,
+    hud_gate: Mutex<()>,
     latest_state: Mutex<UiStateUpdate>,
     abort_signal: (Mutex<bool>, Condvar),
     pending_abort_acks: AtomicUsize,
@@ -189,6 +190,7 @@ impl UltronHost {
             synced_config_revision: Mutex::new(None),
             session_sender: Mutex::new(None),
             session_receiver: Mutex::new(None),
+            hud_gate: Mutex::new(()),
             latest_state: Mutex::new(UiStateUpdate::new(UltronState::Standby, "", "")),
             abort_signal: (Mutex::new(false), Condvar::new()),
             pending_abort_acks: AtomicUsize::new(0),
@@ -949,6 +951,10 @@ impl UltronHost {
     }
 
     fn apply_hud_state_update(&self, update: UiStateUpdate) -> Result<(), HostError> {
+        let _hud_guard = self.hud_gate.lock().map_err(|_| HostError::LockPoisoned)?;
+        if update.state.is_active() && self.is_aborted() {
+            return Ok(());
+        }
         self.auth_notice_epoch.fetch_add(1, Ordering::SeqCst);
         {
             let mut guard = self
@@ -2350,7 +2356,23 @@ mod tests {
 
         let cmd_host = host.clone();
         let cmd_thread = std::thread::spawn(move || cmd_host.issue_command("Run GUI task"));
-        std::thread::sleep(Duration::from_millis(30));
+
+        // Wait deterministically until cmd_thread has connected and sent CommandExecute.
+        let dl = std::time::Instant::now() + Duration::from_secs(2);
+        while !outbound
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| matches!(m, IpcOutbound::CommandExecute { .. }))
+            && std::time::Instant::now() < dl
+        {
+            std::thread::yield_now();
+        }
+        assert!(outbound
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| matches!(m, IpcOutbound::CommandExecute { .. })));
 
         executor.enqueue_sequence(vec![OsAction::Click(MouseButton::Right)]);
         let os_exec = executor.clone();
@@ -2370,13 +2392,17 @@ mod tests {
             assert!(*g);
         }
 
-        // Send initial active HUD state before Kill Switch fires
+        // Send initial active HUD state before Kill Switch fires and wait deterministically.
         let _ = tx.send(Ok(Some(IpcInbound::UiStateUpdate(UiStateUpdate::new(
             UltronState::Acting,
             "Run GUI task",
             "Clicking...",
         )))));
-        std::thread::sleep(Duration::from_millis(20));
+        let dl = std::time::Instant::now() + Duration::from_secs(2);
+        while !hud.is_hud_active() && std::time::Instant::now() < dl {
+            std::thread::yield_now();
+        }
+        assert!(hud.is_hud_active());
 
         host.abort_with_reason(AbortReason::KillSwitch)
             .expect("Kill Switch abort");
@@ -2476,7 +2502,21 @@ mod tests {
 
         let cmd_host = host.clone();
         let cmd_thread = std::thread::spawn(move || cmd_host.issue_command("Active step"));
-        std::thread::sleep(Duration::from_millis(30));
+        let dl = std::time::Instant::now() + Duration::from_secs(2);
+        while !outbound
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| matches!(m, IpcOutbound::CommandExecute { .. }))
+            && std::time::Instant::now() < dl
+        {
+            std::thread::yield_now();
+        }
+        assert!(outbound
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| matches!(m, IpcOutbound::CommandExecute { .. })));
 
         host.abort_with_reason(AbortReason::PhysicalInputOverride)
             .expect("PhysicalInputOverride abort");

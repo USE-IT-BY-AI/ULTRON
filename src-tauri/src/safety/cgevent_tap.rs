@@ -1,13 +1,16 @@
 use super::kill_switch::MACOS_VIRTUAL_KEY_ESCAPE;
 use super::override_monitor::{TapInputEvent, TapInputKind};
 use super::ptt::SafetyError;
-use objc2_core_foundation::{kCFRunLoopCommonModes, CFMachPort, CFRetained, CFRunLoop};
+use objc2_core_foundation::{
+    kCFRunLoopCommonModes, kCFRunLoopDefaultMode, CFMachPort, CFRetained, CFRunLoop,
+};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventTapLocation, CGEventTapOptions,
     CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 
@@ -107,6 +110,7 @@ unsafe impl Send for SendRunLoop {}
 
 pub struct MacOsCgEventTapHandle {
     run_loop: SendRunLoop,
+    stopped: Arc<AtomicBool>,
     tap_thread: Option<JoinHandle<()>>,
     dispatch_thread: Option<JoinHandle<()>>,
 }
@@ -115,6 +119,8 @@ impl MacOsCgEventTapHandle {
     pub fn start(on_event: TapEventHandler) -> Result<Self, SafetyError> {
         let (event_tx, event_rx) = mpsc::channel::<TapInputEvent>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<SendRunLoop, SafetyError>>();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let loop_stopped = stopped.clone();
 
         let tap_thread = thread::Builder::new()
             .name("ultron-cgevent-tap".to_string())
@@ -160,7 +166,9 @@ impl MacOsCgEventTapHandle {
                 CGEvent::tap_enable(&mach_port, true);
 
                 let _ = ready_tx.send(Ok(SendRunLoop(run_loop)));
-                CFRunLoop::run();
+                while !loop_stopped.load(Ordering::SeqCst) {
+                    CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.05, false);
+                }
 
                 // Clean up tap before dropping ctx so callback never observes dangling user_info.
                 CGEvent::tap_enable(&mach_port, false);
@@ -176,19 +184,27 @@ impl MacOsCgEventTapHandle {
             .recv()
             .map_err(|err| SafetyError::HidInit(format!("CGEventTap startup channel failed: {err}")))??;
 
-        let dispatch_thread = thread::Builder::new()
+        let dispatch_thread = match thread::Builder::new()
             .name("ultron-cgevent-dispatch".to_string())
             .spawn(move || {
                 while let Ok(ev) = event_rx.recv() {
                     on_event(ev);
                 }
-            })
-            .map_err(|err| {
-                SafetyError::HidInit(format!("failed to spawn CGEventTap dispatch thread: {err}"))
-            })?;
+            }) {
+            Ok(thread) => thread,
+            Err(err) => {
+                stopped.store(true, Ordering::SeqCst);
+                run_loop.0.stop();
+                let _ = tap_thread.join();
+                return Err(SafetyError::HidInit(format!(
+                    "failed to spawn CGEventTap dispatch thread: {err}"
+                )));
+            }
+        };
 
         Ok(Self {
             run_loop,
+            stopped,
             tap_thread: Some(tap_thread),
             dispatch_thread: Some(dispatch_thread),
         })
@@ -197,6 +213,7 @@ impl MacOsCgEventTapHandle {
 
 impl Drop for MacOsCgEventTapHandle {
     fn drop(&mut self) {
+        self.stopped.store(true, Ordering::SeqCst);
         self.run_loop.0.stop();
         if let Some(handle) = self.tap_thread.take() {
             let _ = handle.join();

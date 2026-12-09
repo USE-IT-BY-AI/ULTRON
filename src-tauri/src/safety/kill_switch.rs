@@ -3,9 +3,9 @@ use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const HID_PAGE_KEYBOARD_OR_KEYPAD: u32 = 0x07;
 pub const HID_USAGE_KEYBOARD_ESCAPE: u32 = 0x29;
@@ -83,11 +83,22 @@ pub struct KillSwitchMonitor {
     hotkey: HotKey,
     hotkey_id: u32,
     on_trigger: Arc<dyn Fn(KillSwitchSource) + Send + Sync>,
+    coalesce_state: Arc<Mutex<(Duration, Option<Instant>)>>,
 }
 
 impl KillSwitchMonitor {
     pub fn canonical_hotkey() -> HotKey {
         HotKey::new(Some(Modifiers::META | Modifiers::SHIFT), Code::Escape)
+    }
+
+    pub fn new_mirror_only(on_trigger: Arc<dyn Fn(KillSwitchSource) + Send + Sync>) -> Self {
+        let hotkey = Self::canonical_hotkey();
+        Self {
+            hotkey_id: hotkey.id(),
+            hotkey,
+            on_trigger,
+            coalesce_state: Arc::new(Mutex::new((Duration::ZERO, None))),
+        }
     }
 
     pub fn register<R: GlobalHotkeyRegistrar>(
@@ -100,7 +111,15 @@ impl KillSwitchMonitor {
             hotkey,
             hotkey_id,
             on_trigger,
+            coalesce_state: Arc::new(Mutex::new((Duration::ZERO, None))),
         })
+    }
+
+    pub fn with_coalesce_window(self, window: Duration) -> Self {
+        if let Ok(mut guard) = self.coalesce_state.lock() {
+            guard.0 = window;
+        }
+        self
     }
 
     pub fn hotkey(&self) -> HotKey {
@@ -111,19 +130,37 @@ impl KillSwitchMonitor {
         self.hotkey_id
     }
 
-    pub fn trigger(&self, source: KillSwitchSource) {
+    pub fn trigger(&self, source: KillSwitchSource) -> bool {
+        {
+            let Ok(mut guard) = self.coalesce_state.lock() else {
+                return false;
+            };
+            let (window, ref mut last) = *guard;
+            if !window.is_zero() {
+                let now = Instant::now();
+                if let Some(prev) = *last {
+                    if now.saturating_duration_since(prev) < window {
+                        return false;
+                    }
+                }
+                *last = Some(now);
+            }
+        }
         (self.on_trigger)(source);
+        true
     }
 
     pub fn handle_carbon_event(&self, id: u32, pressed: bool) -> bool {
         if id == self.hotkey_id && pressed {
-            self.trigger(KillSwitchSource::CarbonGlobalHotkey);
-            return true;
+            return self.trigger(KillSwitchSource::CarbonGlobalHotkey);
         }
         false
     }
 
-    pub fn evaluate_hid_event(&self, held: &mut HashSet<HidKeyUsage>, event: HidKeyEvent) -> bool {
+    /// Updates `held` with a physical HID key transition and returns `true` only on the
+    /// rising edge when Cmd+Shift+Esc becomes held. Does not invoke `on_trigger`, so
+    /// callers holding a mutex around `held` can drop their lock before calling `trigger`.
+    pub fn detect_hid_combo_edge(held: &mut HashSet<HidKeyUsage>, event: HidKeyEvent) -> bool {
         if event.source != HidEventSource::PhysicalHid {
             return false;
         }
@@ -134,9 +171,12 @@ impl KillSwitchMonitor {
             held.remove(&event.key);
         }
         let is_active = is_cmd_shift_esc_hid_combo(held);
-        if !was_active && is_active {
-            self.trigger(KillSwitchSource::IoHidMirror);
-            return true;
+        !was_active && is_active
+    }
+
+    pub fn evaluate_hid_event(&self, held: &mut HashSet<HidKeyUsage>, event: HidKeyEvent) -> bool {
+        if Self::detect_hid_combo_edge(held, event) {
+            return self.trigger(KillSwitchSource::IoHidMirror);
         }
         false
     }
@@ -286,5 +326,24 @@ mod tests {
             }
         ));
         assert_eq!(triggers.load(Ordering::SeqCst), 2);
+
+        // Coalesce window prevents mirror storms across Carbon, CGEventTap, and IOHID
+        let coalesced_triggers = Arc::new(AtomicUsize::new(0));
+        let c_cb = coalesced_triggers.clone();
+        let coalesced = KillSwitchMonitor::new_mirror_only(Arc::new(move |_| {
+            c_cb.fetch_add(1, Ordering::SeqCst);
+        }))
+        .with_coalesce_window(Duration::from_millis(250));
+        assert!(coalesced.trigger(KillSwitchSource::CarbonGlobalHotkey));
+        assert!(!coalesced.trigger(KillSwitchSource::CgEventTapMirror));
+        assert!(!coalesced.trigger(KillSwitchSource::IoHidMirror));
+        assert_eq!(coalesced_triggers.load(Ordering::SeqCst), 1);
+
+        // Registration error propagates without panic
+        let mut failing_registrar = FakeRegistrar {
+            registered: Vec::new(),
+            fail_register: true,
+        };
+        assert!(KillSwitchMonitor::register(&mut failing_registrar, Arc::new(|_| {})).is_err());
     }
 }

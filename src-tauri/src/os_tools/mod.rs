@@ -149,12 +149,18 @@ impl Drop for ComputerUseScopeGuard<'_> {
     }
 }
 
+struct QueueState {
+    aborted: bool,
+    pending: VecDeque<Vec<OsAction>>,
+}
+
 pub struct OsExecutor {
     override_monitor: Arc<PhysicalInputOverrideMonitor>,
     factory: Arc<dyn InputSimulatorFactory>,
     aborted: AtomicBool,
     abort_signal: (Mutex<bool>, Condvar),
-    pending_queue: Mutex<VecDeque<Vec<OsAction>>>,
+    queue_state: Mutex<QueueState>,
+    exec_lock: Mutex<()>,
 }
 
 impl OsExecutor {
@@ -167,7 +173,11 @@ impl OsExecutor {
             factory,
             aborted: AtomicBool::new(false),
             abort_signal: (Mutex::new(false), Condvar::new()),
-            pending_queue: Mutex::new(VecDeque::new()),
+            queue_state: Mutex::new(QueueState {
+                aborted: false,
+                pending: VecDeque::new(),
+            }),
+            exec_lock: Mutex::new(()),
         }
     }
 
@@ -176,7 +186,12 @@ impl OsExecutor {
     }
 
     pub fn prepare_for_new_command(&self) {
-        self.aborted.store(false, Ordering::SeqCst);
+        if let Ok(mut state) = self.queue_state.lock() {
+            state.aborted = false;
+            self.aborted.store(false, Ordering::SeqCst);
+        } else {
+            self.aborted.store(false, Ordering::SeqCst);
+        }
         if let Ok(mut guard) = self.abort_signal.0.lock() {
             *guard = false;
         }
@@ -185,8 +200,9 @@ impl OsExecutor {
     pub fn halt(&self) {
         self.aborted.store(true, Ordering::SeqCst);
         self.override_monitor.set_computer_use_active(false);
-        if let Ok(mut queue) = self.pending_queue.lock() {
-            queue.clear();
+        if let Ok(mut state) = self.queue_state.lock() {
+            state.aborted = true;
+            state.pending.clear();
         }
         if let Ok(mut guard) = self.abort_signal.0.lock() {
             *guard = true;
@@ -199,16 +215,18 @@ impl OsExecutor {
     }
 
     pub fn enqueue_sequence(&self, actions: Vec<OsAction>) {
-        if self.is_aborted() {
-            return;
-        }
-        if let Ok(mut queue) = self.pending_queue.lock() {
-            queue.push_back(actions);
+        if let Ok(mut state) = self.queue_state.lock() {
+            if !state.aborted && !self.is_aborted() {
+                state.pending.push_back(actions);
+            }
         }
     }
 
     pub fn pending_queue_len(&self) -> usize {
-        self.pending_queue.lock().map(|q| q.len()).unwrap_or(0)
+        self.queue_state
+            .lock()
+            .map(|s| s.pending.len())
+            .unwrap_or(0)
     }
 
     fn wait_interruptibly(&self, duration: Duration) -> Result<(), OsToolError> {
@@ -234,6 +252,13 @@ impl OsExecutor {
     }
 
     pub fn execute_sequence(&self, actions: Vec<OsAction>) -> Result<usize, OsToolError> {
+        // Serialize OS sequences so ComputerUseScopeGuard never overlaps across callers,
+        // while keeping `halt()` completely lock-free of `exec_lock`.
+        let _exec_guard = self
+            .exec_lock
+            .lock()
+            .map_err(|_| OsToolError::Aborted("OS executor lock poisoned".to_string()))?;
+
         if self.is_aborted() {
             return Err(OsToolError::Aborted("OS executor is halted".to_string()));
         }
@@ -262,17 +287,16 @@ impl OsExecutor {
     pub fn drain_and_execute_queued(&self) -> Result<usize, OsToolError> {
         let mut total_completed = 0usize;
         loop {
-            if self.is_aborted() {
-                if let Ok(mut queue) = self.pending_queue.lock() {
-                    queue.clear();
+            let next = {
+                let Ok(mut state) = self.queue_state.lock() else {
+                    return Err(OsToolError::Aborted("OS queue lock poisoned".to_string()));
+                };
+                if state.aborted || self.is_aborted() {
+                    state.pending.clear();
+                    return Err(OsToolError::Aborted("OS queue halted".to_string()));
                 }
-                return Err(OsToolError::Aborted("OS queue halted".to_string()));
-            }
-            let next = self
-                .pending_queue
-                .lock()
-                .ok()
-                .and_then(|mut q| q.pop_front());
+                state.pending.pop_front()
+            };
             let Some(actions) = next else {
                 break;
             };

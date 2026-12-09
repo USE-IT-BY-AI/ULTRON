@@ -121,8 +121,10 @@ impl PhysicalInputOverrideMonitor {
         // Check BOTH (user_data == session_nonce && source_pid == getpid()) before overriding.
         if event.user_data == self.session_nonce && event.source_pid == self.self_pid {
             if let TapInputKind::PointerMoved { x, y } = event.kind {
-                if let Ok(mut state) = self.pointer_state.lock() {
-                    state.last_position = Some((x, y));
+                if x.is_finite() && y.is_finite() {
+                    if let Ok(mut state) = self.pointer_state.lock() {
+                        state.last_position = Some((x, y));
+                    }
                 }
             }
             return OverrideDecision::IgnoredSelfSimulated;
@@ -142,17 +144,18 @@ impl PhysicalInputOverrideMonitor {
         }
 
         match event.kind {
-            TapInputKind::KeyDown => OverrideDecision::TriggerOverride(PhysicalOverrideReason::Keystroke),
-            TapInputKind::MouseDown => {
-                OverrideDecision::TriggerOverride(PhysicalOverrideReason::MouseClick)
-            }
-            TapInputKind::ScrollWheel => {
-                OverrideDecision::TriggerOverride(PhysicalOverrideReason::Scroll)
-            }
+            TapInputKind::KeyDown => self.disarm_on_override(PhysicalOverrideReason::Keystroke),
+            TapInputKind::MouseDown => self.disarm_on_override(PhysicalOverrideReason::MouseClick),
+            TapInputKind::ScrollWheel => self.disarm_on_override(PhysicalOverrideReason::Scroll),
             TapInputKind::PointerMoved { x, y } => {
                 let Ok(mut state) = self.pointer_state.lock() else {
                     return OverrideDecision::IgnoredInactive;
                 };
+                if !x.is_finite() || !y.is_finite() {
+                    return OverrideDecision::BelowThreshold {
+                        cumulative_distance_pt: state.cumulative_distance_pt,
+                    };
+                }
                 if let Some((lx, ly)) = state.last_position {
                     let delta = (x - lx).hypot(y - ly);
                     if delta.is_finite() {
@@ -160,17 +163,28 @@ impl PhysicalInputOverrideMonitor {
                     }
                 }
                 state.last_position = Some((x, y));
-                if state.cumulative_distance_pt > self.config.pointer_threshold_pt {
-                    OverrideDecision::TriggerOverride(PhysicalOverrideReason::PointerMoved {
-                        distance_pt: state.cumulative_distance_pt,
+                let cumulative_distance_pt = state.cumulative_distance_pt;
+                drop(state);
+                if cumulative_distance_pt > self.config.pointer_threshold_pt {
+                    self.disarm_on_override(PhysicalOverrideReason::PointerMoved {
+                        distance_pt: cumulative_distance_pt,
                     })
                 } else {
                     OverrideDecision::BelowThreshold {
-                        cumulative_distance_pt: state.cumulative_distance_pt,
+                        cumulative_distance_pt,
                     }
                 }
             }
             TapInputKind::KillSwitchChord => OverrideDecision::TriggerKillSwitch,
+        }
+    }
+
+    fn disarm_on_override(&self, reason: PhysicalOverrideReason) -> OverrideDecision {
+        // Atomically disarm so rapid trackpad/input bursts trigger at most one abort.
+        if self.active.swap(false, Ordering::SeqCst) {
+            OverrideDecision::TriggerOverride(reason)
+        } else {
+            OverrideDecision::IgnoredInactive
         }
     }
 }
@@ -281,7 +295,22 @@ mod tests {
             }
         );
 
-        // Crossing > 15.0 pt triggers Physical Input Override
+        // Non-finite coordinates must not poison last_position; re-arming happens once on override.
+        assert!(matches!(
+            monitor.evaluate_tap_event(TapInputEvent {
+                kind: TapInputKind::PointerMoved {
+                    x: f64::NAN,
+                    y: 500.0
+                },
+                user_data: 0,
+                source_pid: 0,
+            }),
+            OverrideDecision::BelowThreshold {
+                cumulative_distance_pt
+            } if (cumulative_distance_pt - 15.0).abs() < f64::EPSILON
+        ));
+
+        // Crossing > 15.0 pt triggers Physical Input Override once and disarms bursts
         assert_eq!(
             monitor.evaluate_tap_event(TapInputEvent {
                 kind: TapInputKind::PointerMoved { x: 516.0, y: 500.0 },
@@ -292,6 +321,14 @@ mod tests {
                 distance_pt: 16.0
             })
         );
+        assert_eq!(
+            monitor.evaluate_tap_event(TapInputEvent {
+                kind: TapInputKind::PointerMoved { x: 600.0, y: 500.0 },
+                user_data: 0,
+                source_pid: 0,
+            }),
+            OverrideDecision::IgnoredInactive
+        );
 
         // Physical keystroke, mouse click, and scroll trigger immediately
         for (kind, expected) in [
@@ -299,6 +336,7 @@ mod tests {
             (TapInputKind::MouseDown, PhysicalOverrideReason::MouseClick),
             (TapInputKind::ScrollWheel, PhysicalOverrideReason::Scroll),
         ] {
+            monitor.set_computer_use_active(true);
             assert_eq!(
                 monitor.evaluate_tap_event(TapInputEvent {
                     kind,

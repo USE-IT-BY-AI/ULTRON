@@ -18,7 +18,7 @@ use crate::keychain::{KeychainStore, MacOsKeychainAdapter};
 use crate::os_tools::{EnigoSimulatorFactory, OsExecutor};
 #[cfg(target_os = "macos")]
 use crate::safety::cgevent_tap::MacOsCgEventTapHandle;
-use crate::safety::kill_switch::GlobalHotkeyWatcher;
+use crate::safety::kill_switch::{GlobalHotkeyWatcher, KillSwitchMonitor, KillSwitchSource};
 use crate::safety::override_monitor::{
     generate_session_nonce, OverrideDecision, PhysicalInputOverrideMonitor,
 };
@@ -221,18 +221,28 @@ pub fn run() {
 
             // Register Cmd+Shift+Esc Kill Switch on the main thread (Carbon RegisterEventHotKey,
             // zero TCC required, continues firing even under EnableSecureEventInput()).
+            // Share one coalesced KillSwitchMonitor across Carbon, CGEventTap, and IOHIDManager
+            // so a single chord never triggers triple abort storms.
             let ks_host = host.clone();
+            let ks_callback: Arc<dyn Fn(KillSwitchSource) + Send + Sync> = Arc::new(move |_src| {
+                let abort_host = ks_host.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = abort_host.abort_with_reason(AbortReason::KillSwitch);
+                });
+            });
+            let coalesce_window = Duration::from_millis(250);
             let (kill_switch_watcher, kill_switch_monitor) =
-                match GlobalHotkeyWatcher::start_on_main_thread(Arc::new(move |_src| {
-                    let abort_host = ks_host.clone();
-                    tauri::async_runtime::spawn_blocking(move || {
-                        let _ = abort_host.abort_with_reason(AbortReason::KillSwitch);
-                    });
-                })) {
-                    Ok((watcher, monitor)) => (Some(watcher), Some(monitor)),
+                match GlobalHotkeyWatcher::start_on_main_thread(ks_callback.clone()) {
+                    Ok((watcher, monitor)) => {
+                        (Some(watcher), monitor.with_coalesce_window(coalesce_window))
+                    }
                     Err(err) => {
                         eprintln!("ULTRON Kill Switch Carbon hotkey registration failed: {err}");
-                        (None, None)
+                        (
+                            None,
+                            KillSwitchMonitor::new_mirror_only(ks_callback)
+                                .with_coalesce_window(coalesce_window),
+                        )
                     }
                 };
 
@@ -240,6 +250,7 @@ pub fn run() {
             let cgevent_tap = {
                 let tap_monitor = override_monitor.clone();
                 let tap_host = host.clone();
+                let tap_ks = kill_switch_monitor.clone();
                 match MacOsCgEventTapHandle::start(Arc::new(move |ev| {
                     match tap_monitor.evaluate_tap_event(ev) {
                         OverrideDecision::TriggerOverride(_) => {
@@ -250,10 +261,7 @@ pub fn run() {
                             });
                         }
                         OverrideDecision::TriggerKillSwitch => {
-                            let abort_host = tap_host.clone();
-                            tauri::async_runtime::spawn_blocking(move || {
-                                let _ = abort_host.abort_with_reason(AbortReason::KillSwitch);
-                            });
+                            tap_ks.trigger(KillSwitchSource::CgEventTapMirror);
                         }
                         OverrideDecision::IgnoredSelfSimulated
                         | OverrideDecision::IgnoredInactive
@@ -274,7 +282,7 @@ pub fn run() {
                 host.clone(),
                 &config_dir,
                 resource_dir.as_deref(),
-                kill_switch_monitor,
+                Some(kill_switch_monitor),
             ) {
                 Ok(pipeline) => Some(Arc::new(pipeline)),
                 Err(err) => {

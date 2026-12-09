@@ -212,6 +212,7 @@ pub struct VoicePipeline {
     audio_runtime: Arc<StandbyAudioRuntime>,
     voiceprint: Arc<VoiceprintGate>,
     wake_word_models_available: bool,
+    enrollment_lock: Mutex<()>,
     enrollment_draft: Mutex<Vec<Vec<f32>>>,
     ptt_monitor: Mutex<Option<PushToTalkMonitor>>,
     job_tx: Mutex<Option<mpsc::Sender<VoiceDispatchJob>>>,
@@ -366,6 +367,7 @@ impl VoicePipeline {
             audio_runtime,
             voiceprint,
             wake_word_models_available,
+            enrollment_lock: Mutex::new(()),
             enrollment_draft: Mutex::new(Vec::new()),
             ptt_monitor: Mutex::new(ptt_monitor),
             job_tx: Mutex::new(Some(job_tx)),
@@ -464,7 +466,17 @@ impl VoicePipeline {
         }
     }
 
+    fn clear_enrollment_draft(&self) {
+        if let Ok(mut draft) = self.enrollment_draft.lock() {
+            draft.clear();
+        }
+    }
+
     pub fn record_voiceprint_phrase(&self) -> Result<VoiceprintUiSnapshot, VoiceError> {
+        let _enroll_guard = self
+            .enrollment_lock
+            .lock()
+            .map_err(|_| AudioError::LockPoisoned)?;
         if !self.voiceprint.is_model_available() {
             return Err(VoiceError::Audio(AudioError::Onnx(
                 "WeSpeaker CAM++ model (voxceleb_CAM++.onnx) not installed".to_string(),
@@ -504,38 +516,23 @@ impl VoicePipeline {
         };
 
         if let Some(batch) = completed_embeddings {
-            let snap = self.voiceprint.enroll_embeddings(&batch)?;
+            let _ = self.voiceprint.enroll_embeddings(&batch)?;
             let wake_word_ready =
                 self.wake_word_models_available && self.voiceprint.can_use_wake_word();
             let _ = self.audio_runtime.set_wake_word_enabled(wake_word_ready);
-            if wake_word_ready {
-                pause_guard.restore_on_drop = false;
-                if self.audio_runtime.set_paused(false).is_ok() {
-                    let _ = self.host.sync_paused_state(false);
-                }
-            } else {
-                pause_guard.restore_on_drop = false;
-                let _ = self.host.sync_paused_state(true);
-            }
-            Ok(VoiceprintUiSnapshot {
-                status: snap.status,
-                enrolled_at_epoch_ms: snap.enrolled_at_epoch_ms,
-                phrases_required: snap.phrases_required,
-                phrases_recorded: snap.phrases_required,
-                standard_threshold: snap.standard_threshold,
-                strict_threshold: snap.strict_threshold,
-                model_available: snap.model_available,
-                wake_word_models_available: self.wake_word_models_available,
-            })
-        } else {
-            Ok(self.voiceprint_status())
+            pause_guard.restore_on_drop = false;
+            let resumed = wake_word_ready && self.audio_runtime.set_paused(false).is_ok();
+            let _ = self.host.sync_paused_state(!resumed);
         }
+        Ok(self.voiceprint_status())
     }
 
     pub fn cancel_voiceprint_enrollment(&self) -> Result<VoiceprintUiSnapshot, VoiceError> {
-        if let Ok(mut draft) = self.enrollment_draft.lock() {
-            draft.clear();
-        }
+        let _enroll_guard = self
+            .enrollment_lock
+            .lock()
+            .map_err(|_| AudioError::LockPoisoned)?;
+        self.clear_enrollment_draft();
         self.voiceprint.release_on_standby();
         Ok(self.voiceprint_status())
     }
@@ -548,18 +545,22 @@ impl VoicePipeline {
     }
 
     pub fn skip_voiceprint_enrollment(&self) -> Result<VoiceprintUiSnapshot, VoiceError> {
-        if let Ok(mut draft) = self.enrollment_draft.lock() {
-            draft.clear();
-        }
+        let _enroll_guard = self
+            .enrollment_lock
+            .lock()
+            .map_err(|_| AudioError::LockPoisoned)?;
+        self.clear_enrollment_draft();
         self.voiceprint.skip_enrollment()?;
         self.disable_wake_word_and_pause();
         Ok(self.voiceprint_status())
     }
 
     pub fn clear_voiceprint_enrollment(&self) -> Result<VoiceprintUiSnapshot, VoiceError> {
-        if let Ok(mut draft) = self.enrollment_draft.lock() {
-            draft.clear();
-        }
+        let _enroll_guard = self
+            .enrollment_lock
+            .lock()
+            .map_err(|_| AudioError::LockPoisoned)?;
+        self.clear_enrollment_draft();
         self.voiceprint.clear_enrollment()?;
         self.disable_wake_word_and_pause();
         Ok(self.voiceprint_status())

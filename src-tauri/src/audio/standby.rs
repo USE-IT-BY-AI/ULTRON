@@ -601,12 +601,18 @@ impl StandbyAudioRuntime {
                 all_events.extend(guard.machine.push_16khz_samples(&resampled)?);
             }
         }
+        let _ = Self::clear_follow_up_deadline_if_inactive(guard);
+        Ok(all_events)
+    }
+
+    fn clear_follow_up_deadline_if_inactive(guard: &mut RuntimeShared) -> bool {
         if guard.machine.mode() != StandbyListeningMode::FollowUpWindow
             || guard.machine.is_follow_up_speech_seen()
         {
             guard.follow_up_deadline = None;
+            return true;
         }
-        Ok(all_events)
+        false
     }
 
     fn check_follow_up_timeout_locked(
@@ -614,10 +620,7 @@ impl StandbyAudioRuntime {
         now: Instant,
     ) -> Option<StandbyAudioEvent> {
         let deadline = guard.follow_up_deadline?;
-        if guard.machine.mode() != StandbyListeningMode::FollowUpWindow
-            || guard.machine.is_follow_up_speech_seen()
-        {
-            guard.follow_up_deadline = None;
+        if Self::clear_follow_up_deadline_if_inactive(guard) {
             return None;
         }
         if now >= deadline {

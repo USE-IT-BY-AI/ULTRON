@@ -348,13 +348,9 @@ impl VoiceprintProfileStore {
 }
 
 fn normalize_loaded_profile(parsed: &mut PersistedVoiceprint) -> Result<(), AudioError> {
-    if !(0.0..=1.0).contains(&parsed.standard_threshold)
-        || !(0.0..=1.0).contains(&parsed.strict_threshold)
-        || parsed.strict_threshold < parsed.standard_threshold
-    {
-        parsed.standard_threshold = DEFAULT_STANDARD_THRESHOLD;
-        parsed.strict_threshold = DEFAULT_STRICT_THRESHOLD;
-    }
+    // Thresholds are security invariants fixed by the host build (ADR-0001), never weakened via JSON edits.
+    parsed.standard_threshold = DEFAULT_STANDARD_THRESHOLD;
+    parsed.strict_threshold = DEFAULT_STRICT_THRESHOLD;
     if parsed.status == VoiceprintStatus::Enrolled {
         match parsed.embedding {
             Some(ref emb) if emb.len() == WESPEAKER_EMBEDDING_DIM => {
@@ -499,14 +495,6 @@ impl VoiceprintGate {
             failure_limit: failure_limit.max(1),
             consecutive_failures: AtomicU32::new(0),
         }
-    }
-
-    pub fn profile(&self) -> &Arc<VoiceprintProfileStore> {
-        &self.profile
-    }
-
-    pub fn verifier(&self) -> &Arc<LazyVoiceprintVerifier> {
-        &self.verifier
     }
 
     pub fn snapshot(&self) -> VoiceprintSnapshot {
@@ -687,9 +675,16 @@ mod tests {
         let initial_centroid = store.enrolled_centroid().expect("centroid persisted");
         assert_eq!(initial_centroid.len(), WESPEAKER_EMBEDDING_DIM);
 
-        // Reloading from disk preserves exact centroid and thresholds
+        // Reloading from disk preserves exact centroid and ignores any tampered thresholds
+        let mut raw_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        raw_json["standard_threshold"] = serde_json::json!(0.0);
+        raw_json["strict_threshold"] = serde_json::json!(0.1);
+        std::fs::write(&path, serde_json::to_string(&raw_json).unwrap()).unwrap();
         let reloaded = VoiceprintProfileStore::load_or_default(&path).expect("reload");
         assert_eq!(reloaded.enrolled_centroid(), Some(initial_centroid.clone()));
+        assert_eq!(reloaded.threshold_for(VerificationTier::Standard), 0.60);
+        assert_eq!(reloaded.threshold_for(VerificationTier::Strict), 0.75);
 
         // Skip switches cleanly to PushToTalkOnly and clears enrolled centroid
         let skipped = reloaded.skip_enrollment(true).expect("skip enrollment");

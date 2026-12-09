@@ -1,3 +1,4 @@
+use super::kill_switch::KillSwitchMonitor;
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -98,6 +99,7 @@ struct PushToTalkState {
     hotkey: PushToTalkHotkey,
     held_keys: Mutex<HashSet<HidKeyUsage>>,
     pressed: AtomicBool,
+    kill_switch: Option<KillSwitchMonitor>,
 }
 
 impl PushToTalkState {
@@ -106,17 +108,29 @@ impl PushToTalkState {
             return None;
         }
 
-        let all_held = {
+        let (all_held, kill_switch_edge) = {
             let Ok(mut held) = self.held_keys.lock() else {
                 return None;
             };
-            if event.pressed {
-                held.insert(event.key);
-            } else {
-                held.remove(&event.key);
+            // Evaluate Kill Switch edge using the same physical `held` set before releasing lock.
+            let ks_edge = self.kill_switch.is_some()
+                && KillSwitchMonitor::detect_hid_combo_edge(&mut held, event);
+            if self.kill_switch.is_none() {
+                if event.pressed {
+                    held.insert(event.key);
+                } else {
+                    held.remove(&event.key);
+                }
             }
-            self.hotkey.keys.iter().all(|k| held.contains(k))
+            let all_held = self.hotkey.keys.iter().all(|k| held.contains(k));
+            (all_held, ks_edge)
         };
+
+        if kill_switch_edge {
+            if let Some(ref ks) = self.kill_switch {
+                ks.trigger(crate::safety::kill_switch::KillSwitchSource::IoHidMirror);
+            }
+        }
 
         if all_held {
             if !self.pressed.swap(true, Ordering::SeqCst) {
@@ -130,15 +144,26 @@ impl PushToTalkState {
 }
 
 impl PushToTalkMonitor {
+    #[cfg(test)]
     pub fn start(
         adapter: &dyn HidInputAdapter,
         hotkey: PushToTalkHotkey,
+        on_ptt: impl Fn(PushToTalkEvent) + Send + Sync + 'static,
+    ) -> Result<Self, SafetyError> {
+        Self::start_with_kill_switch(adapter, hotkey, None, on_ptt)
+    }
+
+    pub fn start_with_kill_switch(
+        adapter: &dyn HidInputAdapter,
+        hotkey: PushToTalkHotkey,
+        kill_switch: Option<KillSwitchMonitor>,
         on_ptt: impl Fn(PushToTalkEvent) + Send + Sync + 'static,
     ) -> Result<Self, SafetyError> {
         let state = Arc::new(PushToTalkState {
             hotkey,
             held_keys: Mutex::new(HashSet::new()),
             pressed: AtomicBool::new(false),
+            kill_switch,
         });
         let cb_state = state.clone();
         let handle = adapter.start_keyboard_listener(Arc::new(move |ev| {

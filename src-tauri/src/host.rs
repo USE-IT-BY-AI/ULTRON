@@ -3,11 +3,17 @@ use crate::audio::{
     AudioError, AudioOutputAdapter, NoopAudioOutputAdapter, PostVadAudioBuffer,
 };
 use crate::ipc::{
-    AudioEncoding, AudioReplyPayload, CommandResult, IpcError, IpcInbound, IpcOutbound,
-    IpcReceiver, IpcSender, IpcTransport, UiStateUpdate, UltronState,
+    AudioEncoding, AudioReplyPayload, CommandResult, IpcCapabilities, IpcError, IpcInbound,
+    IpcOutbound, IpcReceiver, IpcSender, IpcTransport, OsToolRequest, OsToolResponse, OsToolStatus,
+    UiStateUpdate, UltronState,
 };
 use crate::os_tools::OsExecutor;
-use crate::settings::{ByokSettingsManager, SettingsError};
+use crate::safety::{
+    classify_spoken_confirmation_intent, ConfirmationChannel, ConfirmationGateEngine,
+    GateOutcome, HidEventSource, LocalAuthenticationAuthenticator, PendingConfirmation,
+    SpokenConfirmationIntent,
+};
+use crate::settings::{ByokSettingsManager, SafetySettingsSnapshot, SettingsError};
 use crate::sidecar::{SidecarError, SidecarManager};
 use base64::Engine as _;
 use std::fmt;
@@ -85,6 +91,9 @@ pub trait AudioCaptureController: Send + Sync {
     fn begin_follow_up_window(&self) -> Result<(), AudioError> {
         Err(AudioError::Capture("follow-up window not active".to_string()))
     }
+    fn begin_confirmation_window(&self, _duration: Duration) -> Result<(), AudioError> {
+        self.begin_follow_up_window()
+    }
 }
 
 #[derive(Default)]
@@ -135,6 +144,30 @@ impl ConfirmationGate for NoopConfirmationGate {
     }
 }
 
+pub trait ToolExecutor: Send + Sync {
+    fn execute(&self, request: &OsToolRequest) -> Result<String, String>;
+}
+
+#[derive(Default)]
+pub struct NoopToolExecutor;
+
+impl ToolExecutor for NoopToolExecutor {
+    fn execute(&self, request: &OsToolRequest) -> Result<String, String> {
+        Ok(request.action_label.clone())
+    }
+}
+
+pub trait ConfirmationAnnouncer: Send + Sync {
+    fn announce(&self, pending: &PendingConfirmation);
+}
+
+#[derive(Default)]
+pub struct NoopConfirmationAnnouncer;
+
+impl ConfirmationAnnouncer for NoopConfirmationAnnouncer {
+    fn announce(&self, _pending: &PendingConfirmation) {}
+}
+
 pub struct UltronHost {
     sidecar: Mutex<SidecarManager>,
     command_gate: Mutex<()>,
@@ -145,6 +178,9 @@ pub struct UltronHost {
     audio_capture: Mutex<Arc<dyn AudioCaptureController>>,
     voiceprint_gate: Mutex<Option<Arc<VoiceprintGate>>>,
     confirmation_gate: Mutex<Arc<dyn ConfirmationGate>>,
+    confirmation_engine: Mutex<Arc<ConfirmationGateEngine>>,
+    tool_executor: Mutex<Arc<dyn ToolExecutor>>,
+    confirmation_announcer: Mutex<Arc<dyn ConfirmationAnnouncer>>,
     os_executor: Mutex<Option<Arc<OsExecutor>>>,
     settings: Option<Arc<ByokSettingsManager>>,
     synced_config_revision: Mutex<Option<u64>>,
@@ -185,6 +221,11 @@ impl UltronHost {
             audio_capture: Mutex::new(Arc::new(NoopAudioCaptureController)),
             voiceprint_gate: Mutex::new(None),
             confirmation_gate: Mutex::new(Arc::new(NoopConfirmationGate)),
+            confirmation_engine: Mutex::new(Arc::new(ConfirmationGateEngine::new(Arc::new(
+                LocalAuthenticationAuthenticator,
+            )))),
+            tool_executor: Mutex::new(Arc::new(NoopToolExecutor)),
+            confirmation_announcer: Mutex::new(Arc::new(NoopConfirmationAnnouncer)),
             os_executor: Mutex::new(None),
             settings: None,
             synced_config_revision: Mutex::new(None),
@@ -239,6 +280,7 @@ impl UltronHost {
     }
 
     pub fn abort_with_reason(&self, reason: AbortReason) -> Result<(), HostError> {
+        self.confirmation_engine().cancel_active(reason.as_str());
         self.audio_capture_controller().abort_capture();
         self.send_abort_signal_with_reason(reason.as_str())?;
         self.reset_to_resting_state()
@@ -271,6 +313,68 @@ impl UltronHost {
             .map_err(|_| HostError::LockPoisoned)?;
         *guard = gate;
         Ok(())
+    }
+
+    pub fn with_confirmation_engine(self, engine: Arc<ConfirmationGateEngine>) -> Self {
+        if let Ok(mut guard) = self.confirmation_engine.lock() {
+            *guard = engine;
+        }
+        self
+    }
+
+    pub fn confirmation_engine(&self) -> Arc<ConfirmationGateEngine> {
+        self.confirmation_engine
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| {
+                Arc::new(ConfirmationGateEngine::new(Arc::new(
+                    LocalAuthenticationAuthenticator,
+                )))
+            })
+    }
+
+    pub fn with_tool_executor(self, executor: Arc<dyn ToolExecutor>) -> Self {
+        if let Ok(mut guard) = self.tool_executor.lock() {
+            *guard = executor;
+        }
+        self
+    }
+
+    pub fn with_confirmation_announcer(self, announcer: Arc<dyn ConfirmationAnnouncer>) -> Self {
+        if let Ok(mut guard) = self.confirmation_announcer.lock() {
+            *guard = announcer;
+        }
+        self
+    }
+
+    pub fn submit_hud_confirmation(
+        &self,
+        action_id: &str,
+        approved: bool,
+    ) -> Result<bool, HostError> {
+        self.confirmation_engine()
+            .submit_hud_decision(action_id, approved)
+            .map_err(HostError::Protocol)
+    }
+
+    pub fn submit_confirm_hotkey(&self, source: HidEventSource) -> Result<bool, HostError> {
+        self.confirmation_engine()
+            .submit_confirm_hotkey(None, source)
+            .map_err(HostError::Protocol)
+    }
+
+    fn tool_executor(&self) -> Arc<dyn ToolExecutor> {
+        self.tool_executor
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| Arc::new(NoopToolExecutor))
+    }
+
+    fn confirmation_announcer(&self) -> Arc<dyn ConfirmationAnnouncer> {
+        self.confirmation_announcer
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| Arc::new(NoopConfirmationAnnouncer))
     }
 
     pub fn set_audio_capture_controller(
@@ -316,15 +420,41 @@ impl UltronHost {
         action_id: &str,
         samples_i16: &[i16],
     ) -> Result<bool, HostError> {
+        self.evaluate_voice_confirmation_with_transcript(action_id, samples_i16, None)
+    }
+
+    pub fn evaluate_voice_confirmation_with_transcript(
+        &self,
+        action_id: &str,
+        samples_i16: &[i16],
+        transcript: Option<&str>,
+    ) -> Result<bool, HostError> {
         let Some(gate) = self.voiceprint_gate() else {
             return Ok(false);
         };
         let outcome = gate.verify_command(samples_i16, VerificationTier::Strict);
         gate.release_on_standby();
         let outcome = outcome?;
+
+        if let Some(spoken) = transcript {
+            match classify_spoken_confirmation_intent(spoken) {
+                SpokenConfirmationIntent::Reject => {
+                    let _ = self
+                        .confirmation_engine()
+                        .submit_strict_voice(Some(action_id), outcome.passed, true);
+                    return Ok(false);
+                }
+                SpokenConfirmationIntent::Ambiguous => return Ok(false),
+                SpokenConfirmationIntent::Confirm => {}
+            }
+        }
+
         if !outcome.passed {
             return Ok(false);
         }
+        let _ = self
+            .confirmation_engine()
+            .submit_strict_voice(Some(action_id), true, false);
         let confirm_gate = self
             .confirmation_gate
             .lock()
@@ -349,6 +479,9 @@ impl UltronHost {
 
     pub fn interrupt_if_command_active(&self) -> Result<(), HostError> {
         let _ = self.audio_output.stop();
+        if self.confirmation_engine().active_pending().is_some() {
+            return Ok(());
+        }
         if self.command_gate.try_lock().is_ok() {
             return Ok(());
         }
@@ -369,6 +502,9 @@ impl UltronHost {
     }
 
     pub fn begin_voice_listening_and_prewarm(&self, detail: &str) -> Result<(), HostError> {
+        if self.confirmation_engine().active_pending().is_some() {
+            return Ok(());
+        }
         let _cmd_guard = self
             .command_gate
             .lock()
@@ -380,6 +516,9 @@ impl UltronHost {
     }
 
     pub fn cancel_voice_listening(&self) -> Result<(), HostError> {
+        if self.confirmation_engine().active_pending().is_some() {
+            return Ok(());
+        }
         let _cmd_guard = self
             .command_gate
             .lock()
@@ -549,6 +688,157 @@ impl UltronHost {
         result
     }
 
+    fn execute_allowed_tool(
+        &self,
+        req: &OsToolRequest,
+        session: &mut ToolSessionState,
+        confirmed_by: Option<ConfirmationChannel>,
+        touch_id_verified: Option<bool>,
+    ) -> OsToolResponse {
+        match self.tool_executor().execute(req) {
+            Ok(step_summary) => {
+                session.completed_steps.push(step_summary.clone());
+                session.response(
+                    req,
+                    OsToolStatus::Executed,
+                    step_summary,
+                    None,
+                    confirmed_by,
+                    touch_id_verified,
+                )
+            }
+            Err(err) => {
+                session.cancelled = true;
+                let summary = format!(
+                    "Tool '{}' failed: {err}. Completed before stopping: {}",
+                    req.action_label,
+                    session.completed_label()
+                );
+                session.response(
+                    req,
+                    OsToolStatus::Error,
+                    summary,
+                    None,
+                    confirmed_by,
+                    touch_id_verified,
+                )
+            }
+        }
+    }
+
+    fn handle_tool_request(
+        &self,
+        req: &OsToolRequest,
+        session: &mut ToolSessionState,
+    ) -> Result<OsToolResponse, HostError> {
+        if session.cancelled || self.is_aborted() {
+            let summary = format!(
+                "Cancelled '{}' (remaining steps halted). Completed before stopping: {}",
+                req.action_label,
+                session.completed_label()
+            );
+            return Ok(session.response(req, OsToolStatus::Rejected, summary, None, None, None));
+        }
+
+        let safety = match self.settings.as_ref() {
+            Some(mgr) => mgr.get_safety_settings()?,
+            None => SafetySettingsSnapshot::default(),
+        };
+        let transcript = self.current_state().transcript;
+        let announcer = self.confirmation_announcer();
+        let gate_outcome = self.confirmation_engine().evaluate_and_wait(
+            &req.to_action_target(),
+            &req.action_label,
+            &safety.category_locks,
+            safety.touch_id_enabled,
+            |pending| {
+                if !self.is_aborted() {
+                    let _ = self.apply_hud_state_update(UiStateUpdate::confirming(
+                        transcript.clone(),
+                        format!("Confirm action: {}", pending.action_label),
+                        pending.clone(),
+                    ));
+                    announcer.announce(pending);
+                    let _ = self
+                        .audio_capture_controller()
+                        .begin_confirmation_window(Duration::from_millis(pending.timeout_ms));
+                }
+            },
+        );
+
+        match gate_outcome {
+            GateOutcome::SafeAllowed => {
+                Ok(self.execute_allowed_tool(req, session, None, None))
+            }
+            GateOutcome::CategoryLocked { category, reason } => {
+                session.cancelled = true;
+                let summary = format!(
+                    "{reason}. Completed before stopping: {}",
+                    session.completed_label()
+                );
+                Ok(session.response(
+                    req,
+                    OsToolStatus::CategoryLocked,
+                    summary,
+                    Some(category),
+                    None,
+                    None,
+                ))
+            }
+            GateOutcome::Confirmed {
+                channel,
+                touch_id_verified,
+                ..
+            } => {
+                if !self.is_aborted() {
+                    let _ = self.apply_hud_state_update(UiStateUpdate::new(
+                        UltronState::Acting,
+                        transcript,
+                        req.action_label.clone(),
+                    ));
+                }
+                Ok(self.execute_allowed_tool(
+                    req,
+                    session,
+                    Some(channel),
+                    Some(touch_id_verified),
+                ))
+            }
+            GateOutcome::TimedOut { .. } => {
+                session.cancelled = true;
+                if !self.is_aborted() {
+                    let _ = self.apply_hud_state_update(UiStateUpdate::new(
+                        UltronState::Acting,
+                        transcript,
+                        "Confirmation timed out; remaining steps cancelled.",
+                    ));
+                }
+                let summary = format!(
+                    "Confirmation timed out for '{}'; cancelled remaining steps. Completed before stopping: {}",
+                    req.action_label,
+                    session.completed_label()
+                );
+                Ok(session.response(req, OsToolStatus::TimedOut, summary, None, None, None))
+            }
+            GateOutcome::Rejected { reason, .. } => {
+                session.cancelled = true;
+                if !self.is_aborted() {
+                    let _ = self.apply_hud_state_update(UiStateUpdate::new(
+                        UltronState::Acting,
+                        transcript,
+                        "Confirmation cancelled; remaining steps halted.",
+                    ));
+                }
+                let summary = format!(
+                    "Cancelled '{}' ({reason}); cancelled remaining steps. Completed before stopping: {}",
+                    req.action_label,
+                    session.completed_label()
+                );
+                Ok(session.response(req, OsToolStatus::Rejected, summary, None, None, None))
+            }
+        }
+    }
+
     fn run_command_session(
         &self,
         sender: &dyn IpcSender,
@@ -562,6 +852,7 @@ impl UltronHost {
         let mut audio_reply: Option<AudioReplyPayload> = None;
         let mut saw_resting_state = false;
         let mut eof = false;
+        let mut tool_session = ToolSessionState::default();
 
         loop {
             let Some(msg) = receiver.recv()? else {
@@ -588,6 +879,10 @@ impl UltronHost {
                         audio_reply = Some(payload);
                     }
                 }
+                IpcInbound::OsToolRequest(req) => {
+                    let response = self.handle_tool_request(&req, &mut tool_session)?;
+                    sender.send(&IpcOutbound::OsToolResponse(response))?;
+                }
                 IpcInbound::CommandResult(result) => {
                     if result.id == cmd_id {
                         command_result = Some(result);
@@ -608,9 +903,14 @@ impl UltronHost {
             HostError::Protocol(format!("sidecar closed before completing {cmd_id}"))
         })?;
 
+        let report_confirmation_outcome = result.error_code.as_deref().is_some_and(|code| {
+            code == "confirmation_timed_out" || code == "confirmation_rejected"
+        });
+        let should_present_reply =
+            !self.is_aborted() && (!result.aborted || report_confirmation_outcome);
         let mut reply_spoken = false;
         if let Some(reply) = audio_reply {
-            if !result.aborted && !self.is_aborted() {
+            if should_present_reply {
                 if let Ok(wav_bytes) =
                     base64::engine::general_purpose::STANDARD.decode(reply.audio_base64.trim())
                 {
@@ -620,7 +920,7 @@ impl UltronHost {
                     }
                 }
             }
-        } else if !result.aborted && self.standby_linger > Duration::ZERO && !self.is_aborted() {
+        } else if should_present_reply && self.standby_linger > Duration::ZERO {
             self.wait_interruptible_linger(self.standby_linger);
         }
 
@@ -843,6 +1143,9 @@ impl UltronHost {
             vision_computer_use: Box::new(runtime_cfg.vision_computer_use),
             stt: Box::new(runtime_cfg.stt),
             tts: Box::new(runtime_cfg.tts),
+            capabilities: Some(IpcCapabilities {
+                os_tool_bridge: true,
+            }),
         })?;
 
         loop {
@@ -970,6 +1273,42 @@ impl UltronHost {
         self.hud
             .emit_state_update(&update)
             .map_err(HostError::Hud)
+    }
+}
+
+#[derive(Default)]
+struct ToolSessionState {
+    completed_steps: Vec<String>,
+    cancelled: bool,
+}
+
+impl ToolSessionState {
+    fn completed_label(&self) -> String {
+        if self.completed_steps.is_empty() {
+            "none".to_string()
+        } else {
+            self.completed_steps.join(", ")
+        }
+    }
+
+    fn response(
+        &self,
+        req: &OsToolRequest,
+        status: OsToolStatus,
+        summary: String,
+        category: Option<crate::safety::CategoryLock>,
+        confirmed_by: Option<ConfirmationChannel>,
+        touch_id_verified: Option<bool>,
+    ) -> OsToolResponse {
+        OsToolResponse {
+            request_id: req.request_id.clone(),
+            status,
+            summary,
+            completed_steps: self.completed_steps.clone(),
+            category,
+            confirmed_by,
+            touch_id_verified,
+        }
     }
 }
 
@@ -1152,6 +1491,7 @@ mod tests {
                 IpcOutbound::SecurityAbort { id, .. } => {
                     emit_abort_response(&self.inbound_tx, id);
                 }
+                IpcOutbound::OsToolResponse(_) => {}
             }
             Ok(())
         }
@@ -2526,5 +2866,464 @@ mod tests {
             m,
             IpcOutbound::SecurityAbort { reason, .. } if reason == "physical_input_override"
         )));
+    }
+
+    #[test]
+    fn multi_step_command_executes_safe_then_cancels_remaining_on_confirmation_timeout_and_reports_completed_steps() {
+        use crate::safety::{DeviceAuthError, DeviceAuthenticator};
+
+        struct NoopAuth;
+        impl DeviceAuthenticator for NoopAuth {
+            fn authenticate_owner(&self, _reason: &str) -> Result<(), DeviceAuthError> {
+                Ok(())
+            }
+        }
+        struct RecordingToolExecutor(Mutex<Vec<String>>);
+        impl ToolExecutor for RecordingToolExecutor {
+            fn execute(&self, request: &OsToolRequest) -> Result<String, String> {
+                self.0.lock().unwrap().push(request.action_label.clone());
+                Ok(request.action_label.clone())
+            }
+        }
+        struct RecordingAnnouncer(Mutex<Vec<String>>);
+        impl ConfirmationAnnouncer for RecordingAnnouncer {
+            fn announce(&self, pending: &PendingConfirmation) {
+                self.0.lock().unwrap().push(pending.action_label.clone());
+            }
+        }
+
+        let engine = Arc::new(ConfirmationGateEngine::with_timeout(
+            Duration::from_millis(70),
+            Arc::new(NoopAuth),
+        ));
+        let executor = Arc::new(RecordingToolExecutor(Mutex::new(Vec::new())));
+        let announcer = Arc::new(RecordingAnnouncer(Mutex::new(Vec::new())));
+        let (transport, inbound_tx, outbound) = FakeTransport::with_manual_channel();
+        let sidecar = SidecarManager::new(Arc::new(FakeLauncher::new()), Arc::new(FakeClock::new()));
+        let hud = Arc::new(FakeHudHost::new());
+
+        let host = Arc::new(
+            UltronHost::new(sidecar, Arc::new(transport), hud.clone())
+                .with_confirmation_engine(engine)
+                .with_tool_executor(executor.clone())
+                .with_confirmation_announcer(announcer.clone()),
+        );
+
+        let cmd_host = host.clone();
+        let handle = std::thread::spawn(move || {
+            cmd_host.issue_command("Open Safari, trash secret.txt, then open Notes")
+        });
+
+        let dl = std::time::Instant::now() + Duration::from_secs(2);
+        let mut config_synced = false;
+        while !outbound
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| matches!(m, IpcOutbound::CommandExecute { .. }))
+            && std::time::Instant::now() < dl
+        {
+            if !config_synced
+                && outbound
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|m| matches!(m, IpcOutbound::ConfigSync { .. }))
+            {
+                let _ = inbound_tx.send(Ok(Some(IpcInbound::ConfigSynced)));
+                config_synced = true;
+            }
+            std::thread::yield_now();
+        }
+        let cmd_id = {
+            let guard = outbound.lock().unwrap();
+            match guard
+                .iter()
+                .find(|m| matches!(m, IpcOutbound::CommandExecute { .. }))
+                .unwrap()
+            {
+                IpcOutbound::CommandExecute { id, .. } => id.clone(),
+                _ => unreachable!(),
+            }
+        };
+
+        // Step 1: Safe Tool executes immediately without prompting
+        inbound_tx
+            .send(Ok(Some(IpcInbound::OsToolRequest(OsToolRequest {
+                request_id: "req-1".to_string(),
+                tool_name: "open_application".to_string(),
+                operation: None,
+                action_label: "Open Safari".to_string(),
+                element_label: None,
+                element_role: None,
+                key: None,
+                modifiers: vec![],
+                text_input_focused: false,
+                text: None,
+                arguments: None,
+            }))))
+            .unwrap();
+
+        let dl = std::time::Instant::now() + Duration::from_secs(2);
+        while !outbound.lock().unwrap().iter().any(|m| matches!(
+            m,
+            IpcOutbound::OsToolResponse(res) if res.request_id == "req-1"
+        )) && std::time::Instant::now() < dl
+        {
+            std::thread::yield_now();
+        }
+
+        // Step 2: Sensitive Tool enters confirming, announces pending action + HUD prompt, and times out on silence
+        inbound_tx
+            .send(Ok(Some(IpcInbound::OsToolRequest(OsToolRequest {
+                request_id: "req-2".to_string(),
+                tool_name: "trash_file".to_string(),
+                operation: None,
+                action_label: "Trash ~/Desktop/secret.txt".to_string(),
+                element_label: None,
+                element_role: None,
+                key: None,
+                modifiers: vec![],
+                text_input_focused: false,
+                text: None,
+                arguments: None,
+            }))))
+            .unwrap();
+
+        let dl = std::time::Instant::now() + Duration::from_secs(2);
+        while !outbound.lock().unwrap().iter().any(|m| matches!(
+            m,
+            IpcOutbound::OsToolResponse(res) if res.request_id == "req-2"
+        )) && std::time::Instant::now() < dl
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Step 3: Remaining step after cancellation is also deterministically cancelled
+        inbound_tx
+            .send(Ok(Some(IpcInbound::OsToolRequest(OsToolRequest {
+                request_id: "req-3".to_string(),
+                tool_name: "open_application".to_string(),
+                operation: None,
+                action_label: "Open Notes".to_string(),
+                element_label: None,
+                element_role: None,
+                key: None,
+                modifiers: vec![],
+                text_input_focused: false,
+                text: None,
+                arguments: None,
+            }))))
+            .unwrap();
+
+        let dl = std::time::Instant::now() + Duration::from_secs(2);
+        while !outbound.lock().unwrap().iter().any(|m| matches!(
+            m,
+            IpcOutbound::OsToolResponse(res) if res.request_id == "req-3"
+        )) && std::time::Instant::now() < dl
+        {
+            std::thread::yield_now();
+        }
+
+        emit_abort_response(&inbound_tx, &cmd_id);
+        let _ = handle.join().unwrap().expect("command completes cleanly");
+
+        assert_eq!(
+            *executor.0.lock().unwrap(),
+            vec!["Open Safari".to_string()],
+            "only Step 1 (Safe) should execute; Sensitive Step 2 and remaining Step 3 must not execute"
+        );
+        assert_eq!(
+            *announcer.0.lock().unwrap(),
+            vec!["Trash ~/Desktop/secret.txt".to_string()],
+            "pending sensitive action must be announced"
+        );
+
+        let sent = outbound.lock().unwrap();
+        let resp2 = sent
+            .iter()
+            .find_map(|m| match m {
+                IpcOutbound::OsToolResponse(r) if r.request_id == "req-2" => Some(r),
+                _ => None,
+            })
+            .expect("req-2 response");
+        assert_eq!(resp2.status, OsToolStatus::TimedOut);
+        assert_eq!(resp2.completed_steps, vec!["Open Safari".to_string()]);
+        assert!(resp2.summary.contains("Open Safari"));
+
+        let resp3 = sent
+            .iter()
+            .find_map(|m| match m {
+                IpcOutbound::OsToolResponse(r) if r.request_id == "req-3" => Some(r),
+                _ => None,
+            })
+            .expect("req-3 response");
+        assert_eq!(resp3.status, OsToolStatus::Rejected);
+
+        let updates = hud.updates.lock().unwrap();
+        assert!(updates
+            .iter()
+            .any(|(state, _)| *state == UltronState::Confirming));
+    }
+
+    #[test]
+    fn confirmation_gate_enforces_category_locks_hud_confirm_and_touch_id_on_host_seam() {
+        use crate::keychain::test_support::InMemoryKeychainAdapter;
+        use crate::keychain::KeychainStore;
+        use crate::safety::{CategoryLock, CategoryLocks, DeviceAuthError, DeviceAuthenticator};
+
+        struct RecordingTouchIdAuth(Mutex<Vec<String>>);
+        impl DeviceAuthenticator for RecordingTouchIdAuth {
+            fn authenticate_owner(&self, reason: &str) -> Result<(), DeviceAuthError> {
+                self.0.lock().unwrap().push(reason.to_string());
+                Ok(())
+            }
+        }
+        struct RecordingToolExecutor(Mutex<Vec<String>>);
+        impl ToolExecutor for RecordingToolExecutor {
+            fn execute(&self, request: &OsToolRequest) -> Result<String, String> {
+                self.0.lock().unwrap().push(request.action_label.clone());
+                Ok(request.action_label.clone())
+            }
+        }
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cfg_dir = std::env::temp_dir().join(format!("ultron-host-safety-{uniq}"));
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let settings = Arc::new(
+            ByokSettingsManager::load_or_default(
+                cfg_dir.join("byok_settings.json"),
+                KeychainStore::new(Arc::new(InMemoryKeychainAdapter::new())),
+            )
+            .unwrap(),
+        );
+        settings
+            .update_safety_settings(SafetySettingsSnapshot {
+                category_locks: CategoryLocks {
+                    file_deletion: true,
+                    ..CategoryLocks::default()
+                },
+                touch_id_enabled: true,
+            })
+            .unwrap();
+
+        let touch_id = Arc::new(RecordingTouchIdAuth(Mutex::new(Vec::new())));
+        let engine = Arc::new(ConfirmationGateEngine::with_timeout(
+            Duration::from_secs(2),
+            touch_id.clone(),
+        ));
+        let executor = Arc::new(RecordingToolExecutor(Mutex::new(Vec::new())));
+        let (transport, inbound_tx, outbound) = FakeTransport::with_manual_channel();
+        let sidecar = SidecarManager::new(Arc::new(FakeLauncher::new()), Arc::new(FakeClock::new()));
+        let hud = Arc::new(FakeHudHost::new());
+
+        let host = Arc::new(
+            UltronHost::new(sidecar, Arc::new(transport), hud.clone())
+                .with_settings(settings)
+                .with_confirmation_engine(engine.clone())
+                .with_tool_executor(executor.clone()),
+        );
+
+        let cmd_host = host.clone();
+        let handle = std::thread::spawn(move || cmd_host.issue_command("Trash & Send"));
+
+        let dl = std::time::Instant::now() + Duration::from_secs(2);
+        let mut config_synced = false;
+        while !outbound
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| matches!(m, IpcOutbound::CommandExecute { .. }))
+            && std::time::Instant::now() < dl
+        {
+            if !config_synced
+                && outbound
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|m| matches!(m, IpcOutbound::ConfigSync { .. }))
+            {
+                let _ = inbound_tx.send(Ok(Some(IpcInbound::ConfigSynced)));
+                config_synced = true;
+            }
+            std::thread::yield_now();
+        }
+        let cmd_id = {
+            let guard = outbound.lock().unwrap();
+            match guard
+                .iter()
+                .find(|m| matches!(m, IpcOutbound::CommandExecute { .. }))
+                .unwrap()
+            {
+                IpcOutbound::CommandExecute { id, .. } => id.clone(),
+                _ => unreachable!(),
+            }
+        };
+
+        // 1. FileDeletion Category Lock deterministically blocks trash_file immediately
+        inbound_tx
+            .send(Ok(Some(IpcInbound::OsToolRequest(OsToolRequest {
+                request_id: "lock-req".to_string(),
+                tool_name: "trash_file".to_string(),
+                operation: None,
+                action_label: "Trash report.pdf".to_string(),
+                element_label: None,
+                element_role: None,
+                key: None,
+                modifiers: vec![],
+                text_input_focused: false,
+                text: None,
+                arguments: None,
+            }))))
+            .unwrap();
+        let dl = std::time::Instant::now() + Duration::from_secs(2);
+        while !outbound.lock().unwrap().iter().any(|m| matches!(
+            m,
+            IpcOutbound::OsToolResponse(res) if res.request_id == "lock-req"
+        )) && std::time::Instant::now() < dl
+        {
+            std::thread::yield_now();
+        }
+        assert!(matches!(
+            outbound.lock().unwrap().iter().find_map(|m| match m {
+                IpcOutbound::OsToolResponse(r) if r.request_id == "lock-req" => Some(r),
+                _ => None,
+            }),
+            Some(r) if r.status == OsToolStatus::CategoryLocked && r.category == Some(CategoryLock::FileDeletion)
+        ));
+        inbound_tx
+            .send(Ok(Some(IpcInbound::UiStateUpdate(UiStateUpdate::new(
+                UltronState::Standby,
+                "",
+                "",
+            )))))
+            .unwrap();
+        inbound_tx
+            .send(Ok(Some(IpcInbound::CommandResult(CommandResult {
+                id: cmd_id,
+                handled_by: "router".to_string(),
+                action: "tool_call".to_string(),
+                language: "en".to_string(),
+                reply: "Locked.".to_string(),
+                aborted: false,
+                tool_name: None,
+                tool_arguments: None,
+                tool_tier: None,
+                slot_used: None,
+                error_code: None,
+                transcript: None,
+                tts_engine: None,
+                tts_fallback_used: None,
+            }))))
+            .unwrap();
+        let _ = handle.join().unwrap().unwrap();
+
+        // 2. Second Command: Unlocked Sensitive action enters confirming -> HUD Confirm + Touch ID allows execution
+        let cmd_host2 = host.clone();
+        let handle2 = std::thread::spawn(move || cmd_host2.issue_command("Send message"));
+        let dl = std::time::Instant::now() + Duration::from_secs(2);
+        while outbound
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| matches!(m, IpcOutbound::CommandExecute { .. }))
+            .count()
+            < 2
+            && std::time::Instant::now() < dl
+        {
+            std::thread::yield_now();
+        }
+        let cmd_id = {
+            let guard = outbound.lock().unwrap();
+            guard
+                .iter()
+                .filter_map(|m| match m {
+                    IpcOutbound::CommandExecute { id, .. } => Some(id.clone()),
+                    _ => None,
+                })
+                .next_back()
+                .unwrap()
+        };
+
+        inbound_tx
+            .send(Ok(Some(IpcInbound::OsToolRequest(OsToolRequest {
+                request_id: "send-req".to_string(),
+                tool_name: "send_message".to_string(),
+                operation: Some("send".to_string()),
+                action_label: "Send message to Team".to_string(),
+                element_label: None,
+                element_role: None,
+                key: None,
+                modifiers: vec![],
+                text_input_focused: false,
+                text: None,
+                arguments: None,
+            }))))
+            .unwrap();
+
+        let dl = std::time::Instant::now() + Duration::from_secs(2);
+        let action_id = loop {
+            if let Some(pending) = engine.active_pending() {
+                break pending.action_id;
+            }
+            assert!(std::time::Instant::now() < dl, "timed out waiting for confirming");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(host.submit_hud_confirmation(&action_id, true).unwrap());
+
+        let dl = std::time::Instant::now() + Duration::from_secs(2);
+        while !outbound.lock().unwrap().iter().any(|m| matches!(
+            m,
+            IpcOutbound::OsToolResponse(res) if res.request_id == "send-req"
+        )) && std::time::Instant::now() < dl
+        {
+            std::thread::yield_now();
+        }
+
+        let send_resp = outbound
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|m| match m {
+                IpcOutbound::OsToolResponse(r) if r.request_id == "send-req" => Some(r.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(send_resp.status, OsToolStatus::Executed);
+        assert_eq!(send_resp.touch_id_verified, Some(true));
+        assert_eq!(*touch_id.0.lock().unwrap(), vec!["confirm Send message to Team"]);
+        assert_eq!(*executor.0.lock().unwrap(), vec!["Send message to Team"]);
+
+        inbound_tx
+            .send(Ok(Some(IpcInbound::UiStateUpdate(UiStateUpdate::new(
+                UltronState::Standby,
+                "",
+                "",
+            )))))
+            .unwrap();
+        inbound_tx
+            .send(Ok(Some(IpcInbound::CommandResult(CommandResult {
+                id: cmd_id,
+                handled_by: "router".to_string(),
+                action: "tool_call".to_string(),
+                language: "en".to_string(),
+                reply: "Done.".to_string(),
+                aborted: false,
+                tool_name: None,
+                tool_arguments: None,
+                tool_tier: None,
+                slot_used: None,
+                error_code: None,
+                transcript: None,
+                tts_engine: None,
+                tts_fallback_used: None,
+            }))))
+            .unwrap();
+
+        let _ = handle2.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&cfg_dir);
     }
 }

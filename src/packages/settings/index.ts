@@ -1,8 +1,10 @@
 import {
+  buildDefaultSafetySettingsSnapshot,
   buildDefaultSnapshot,
   buildDefaultVoiceprintSnapshot,
   hasConfiguredKey,
   listApiKeyProviders,
+  listCategoryLocks,
   listProviders,
   listSttProviders,
   listTtsProviders,
@@ -14,9 +16,13 @@ import type {
   ApiKeyProviderId,
   ApiKeyProviderMetadata,
   ByokSettingsSnapshot,
+  CategoryLockId,
+  CategoryLockMetadata,
+  CategoryLocksSnapshot,
   LlmSlotConfig,
   ProviderId,
   ProviderMetadata,
+  SafetySettingsSnapshot,
   SlotValidationResult,
   SttConfig,
   SttProviderId,
@@ -32,9 +38,13 @@ export type {
   ApiKeyProviderId,
   ApiKeyProviderMetadata,
   ByokSettingsSnapshot,
+  CategoryLockId,
+  CategoryLockMetadata,
+  CategoryLocksSnapshot,
   LlmSlotConfig,
   ProviderId,
   ProviderMetadata,
+  SafetySettingsSnapshot,
   SlotValidationResult,
   SttConfig,
   SttProviderId,
@@ -74,6 +84,16 @@ export function createDefaultSettingsSnapshot(): ByokSettingsSnapshot {
 /** Returns the default Owner Voiceprint enrollment snapshot before hydration. */
 export function createDefaultVoiceprintSnapshot(): VoiceprintSnapshot {
   return buildDefaultVoiceprintSnapshot();
+}
+
+/** Returns all opt-in Sensitive Category Lock definitions. */
+export function getCategoryLockMetadata(): readonly CategoryLockMetadata[] {
+  return listCategoryLocks();
+}
+
+/** Returns default Safety Settings (all Category Locks off, Touch ID disabled). */
+export function createDefaultSafetySettingsSnapshot(): SafetySettingsSnapshot {
+  return buildDefaultSafetySettingsSnapshot();
 }
 
 /** Validates and normalizes a single LLM slot configuration. */

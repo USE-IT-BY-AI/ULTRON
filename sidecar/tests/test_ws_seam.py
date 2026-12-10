@@ -1758,6 +1758,241 @@ def test_ws_security_abort_cancels_inflight_loop_and_clears_pending_queue(
         assert executed_requests == ["hang forever"]
 
 
+def test_ws_multi_step_tool_plan_cancels_remaining_steps_on_confirmation_timeout_and_reports_completed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+    stub = _StubLlmServer()
+    stub.queue_response(
+        200,
+        {
+            "id": "chatcmpl-multi-step",
+            "object": "chat.completion",
+            "created": 1700000000,
+            "model": "gpt-4o-mini",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "open_application",
+                                    "arguments": json.dumps({"app_name": "Safari"}),
+                                },
+                            },
+                            {
+                                "id": "call_2",
+                                "type": "function",
+                                "function": {
+                                    "name": "trash_file",
+                                    "arguments": json.dumps({"path": "~/Desktop/secret.txt"}),
+                                },
+                            },
+                            {
+                                "id": "call_3",
+                                "type": "function",
+                                "function": {
+                                    "name": "open_application",
+                                    "arguments": json.dumps({"app_name": "Notes"}),
+                                },
+                            },
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+        },
+    )
+    client = TestClient(app)
+
+    try:
+        with client.websocket_connect(
+            "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+        ) as ws:
+            ws.send_json(
+                {
+                    "type": "config.sync",
+                    "fast_router": {
+                        "provider": "openai",
+                        "model": "router-fast-v1",
+                        "base_url": stub.base_url,
+                        "api_key": "sk-router-secret-123",
+                    },
+                    "vision_computer_use": {
+                        "provider": "openai",
+                        "model": "vision-v1",
+                        "base_url": stub.base_url,
+                        "api_key": "sk-vision-secret-456",
+                    },
+                    "capabilities": {"os_tool_bridge": True},
+                }
+            )
+            assert ws.receive_json() == {"type": "config.synced"}
+
+            ws.send_json(
+                {
+                    "type": "command.execute",
+                    "id": "cmd-multi-1",
+                    "text": "Open Safari, trash secret.txt, then open Notes",
+                }
+            )
+
+            assert ws.receive_json()["state"] == "listening"
+            assert ws.receive_json()["state"] == "thinking"
+
+            # Step 1: Safe open_application
+            req1 = ws.receive_json()
+            assert req1["type"] == "os.tool_request"
+            assert req1["tool_name"] == "open_application"
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": req1["request_id"],
+                    "status": "executed",
+                    "summary": "Opened Safari",
+                    "completed_steps": ["Opened Safari"],
+                }
+            )
+
+            # Step 2: Sensitive trash_file times out at Rust Confirmation Gate
+            req2 = ws.receive_json()
+            assert req2["type"] == "os.tool_request"
+            assert req2["tool_name"] == "trash_file"
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": req2["request_id"],
+                    "status": "timed_out",
+                    "summary": "Confirmation timed out for trash_file",
+                    "completed_steps": ["Opened Safari"],
+                }
+            )
+
+            # Step 3 (open_application Notes) MUST NEVER be requested!
+            final_messages = [ws.receive_json(), ws.receive_json(), ws.receive_json()]
+            tool_requests_after = [
+                m for m in final_messages if m.get("type") == "os.tool_request"
+            ]
+            assert tool_requests_after == []
+
+            results = [m for m in final_messages if m.get("type") == "command.result"]
+            assert len(results) == 1
+            res = results[0]
+            assert res["id"] == "cmd-multi-1"
+            assert res["aborted"] is True
+            assert res["error_code"] == "confirmation_timed_out"
+            assert "Opened Safari" in res["reply"]
+    finally:
+        stub.close()
+
+
+def test_ws_category_lock_and_confirmed_sensitive_execution_flow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+    stub = _StubLlmServer()
+    stub.queue_response(
+        200,
+        _chat_tool_call_response(
+            "send_message",
+            {"channel": "imessage", "recipient": "Bob", "body": "Running late"},
+        ),
+    )
+    stub.queue_response(
+        200,
+        _chat_tool_call_response("trash_file", {"path": "~/Desktop/secret.txt"}),
+    )
+    client = TestClient(app)
+
+    try:
+        with client.websocket_connect(
+            "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+        ) as ws:
+            ws.send_json(
+                {
+                    "type": "config.sync",
+                    "fast_router": {
+                        "provider": "openai",
+                        "model": "router-fast-v1",
+                        "base_url": stub.base_url,
+                        "api_key": "sk-router-secret-123",
+                    },
+                    "vision_computer_use": {
+                        "provider": "openai",
+                        "model": "vision-v1",
+                        "base_url": stub.base_url,
+                        "api_key": "sk-vision-secret-456",
+                    },
+                    "capabilities": {"os_tool_bridge": True},
+                }
+            )
+            assert ws.receive_json() == {"type": "config.synced"}
+
+            # 1. Sensitive action confirmed by Owner
+            ws.send_json(
+                {
+                    "type": "command.execute",
+                    "id": "cmd-confirm-ok",
+                    "text": "Send message to Bob",
+                }
+            )
+            assert ws.receive_json()["state"] == "listening"
+            assert ws.receive_json()["state"] == "thinking"
+            req = ws.receive_json()
+            assert req["type"] == "os.tool_request"
+            assert req["tool_name"] == "send_message"
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": req["request_id"],
+                    "status": "executed",
+                    "summary": "Sent message to Bob",
+                    "completed_steps": ["Sent message to Bob"],
+                    "confirmed_by": "hud_button",
+                    "touch_id_verified": True,
+                }
+            )
+            tail = [ws.receive_json(), ws.receive_json(), ws.receive_json()]
+            res_ok = next(m for m in tail if m.get("type") == "command.result")
+            assert res_ok["aborted"] is False
+            assert "Sent message to Bob" in res_ok["reply"]
+
+            # 2. Category Lock blocks execution deterministically
+            ws.send_json(
+                {
+                    "type": "command.execute",
+                    "id": "cmd-locked",
+                    "text": "Trash secret.txt",
+                }
+            )
+            assert ws.receive_json()["state"] == "listening"
+            assert ws.receive_json()["state"] == "thinking"
+            req_lock = ws.receive_json()
+            assert req_lock["type"] == "os.tool_request"
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": req_lock["request_id"],
+                    "status": "category_locked",
+                    "category": "file_deletion",
+                    "summary": "File Deletion is disabled by Category Lock.",
+                    "completed_steps": [],
+                }
+            )
+            tail_lock = [ws.receive_json(), ws.receive_json(), ws.receive_json()]
+            res_lock = next(m for m in tail_lock if m.get("type") == "command.result")
+            assert res_lock["error_code"] == "category_locked"
+            assert "File Deletion" in res_lock["reply"]
+    finally:
+        stub.close()
+
+
+
 
 
 

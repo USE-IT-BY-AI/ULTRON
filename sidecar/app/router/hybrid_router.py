@@ -2,7 +2,7 @@ from dataclasses import dataclass
 import re
 import unicodedata
 
-from app.brain.llm_client import BrainClient, BrainError, RuntimeLlmConfig
+from app.brain.llm_client import BrainClient, BrainError, RuntimeLlmConfig, ToolCallStep
 from app.speech.language import detect_dominant_language
 from app.tools.registry import ToolRegistry
 
@@ -223,6 +223,7 @@ class CommandOutcome:
     transcript: str | None = None
     tts_engine: str | None = None
     tts_fallback_used: bool | None = None
+    tool_steps: tuple[ToolCallStep, ...] = ()
 
     def to_ipc_payload(self, cmd_id: str) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -307,6 +308,7 @@ class HybridRouter:
                 tool_arguments=decision.tool_arguments,
                 tool_tier=decision.tool_tier,
                 slot_used=decision.slot_used,
+                tool_steps=decision.tool_steps,
             )
 
         return CommandOutcome(

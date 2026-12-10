@@ -17,7 +17,8 @@ use crate::host::{NoopAudioCaptureController, UltronHost};
 use crate::safety::iohid::MacOsIoHidAdapter;
 use crate::safety::kill_switch::KillSwitchMonitor;
 use crate::safety::ptt::{
-    HidInputAdapter, PushToTalkEvent, PushToTalkHotkey, PushToTalkMonitor, SafetyError,
+    ConfirmHotkey, HidInputAdapter, PushToTalkEvent, PushToTalkHotkey, PushToTalkMonitor,
+    SafetyError,
 };
 use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::HeapRb;
@@ -247,6 +248,14 @@ impl VoicePipeline {
                                 .begin_voice_listening_and_prewarm(listening_detail(trigger));
                         }
                         VoiceDispatchJob::HandleCapturedCommand { mut buffer, trigger } => {
+                            if let Some(pending) = dispatch_host.confirmation_engine().active_pending()
+                            {
+                                if let Ok(pcm) = buffer.to_i16_samples() {
+                                    let _ = dispatch_host
+                                        .evaluate_voice_confirmation(&pending.action_id, &pcm);
+                                }
+                                continue;
+                            }
                             match trigger {
                                 CommandTrigger::PushToTalk => {
                                     buffer.voiceprint_score = 1.0;
@@ -340,10 +349,15 @@ impl VoicePipeline {
         let ptt_monitor = match hid_adapter {
             Some(adapter) => {
                 let ptt_runtime = audio_runtime.clone();
-                match PushToTalkMonitor::start_with_kill_switch(
+                let confirm_host = host.clone();
+                let confirm_cb = Arc::new(move |source| {
+                    let _ = confirm_host.submit_confirm_hotkey(source);
+                });
+                match PushToTalkMonitor::start_with_safety_hooks(
                     adapter,
                     options.ptt_hotkey,
                     options.kill_switch,
+                    Some((ConfirmHotkey::default(), confirm_cb)),
                     move |ptt_event| match ptt_event {
                         PushToTalkEvent::Pressed => {
                             let _ = ptt_runtime.begin_push_to_talk();
@@ -808,7 +822,7 @@ mod tests {
                         UiStateUpdate::new(UltronState::Standby, "", ""),
                     ))));
                 }
-                IpcOutbound::CommandExecute { .. } => {}
+                IpcOutbound::CommandExecute { .. } | IpcOutbound::OsToolResponse(_) => {}
             }
             Ok(())
         }

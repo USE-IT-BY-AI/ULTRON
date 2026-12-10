@@ -11,7 +11,7 @@ mod tray;
 pub mod voice;
 
 use crate::audio::MacOsAudioOutputAdapter;
-use crate::host::{AbortReason, UltronHost};
+use crate::host::{AbortReason, ConfirmationAnnouncer, UltronHost};
 use crate::hud::TauriHudHost;
 use crate::ipc::{TungsteniteIpcTransport, UiStateUpdate};
 use crate::keychain::{KeychainStore, MacOsKeychainAdapter};
@@ -22,8 +22,10 @@ use crate::safety::kill_switch::{GlobalHotkeyWatcher, KillSwitchMonitor, KillSwi
 use crate::safety::override_monitor::{
     generate_session_nonce, OverrideDecision, PhysicalInputOverrideMonitor,
 };
+use crate::safety::PendingConfirmation;
 use crate::settings::{
-    ApiKeyProvider, ByokSettingsManager, ByokSettingsSnapshot, LlmSlotConfig, SttConfig, TtsConfig,
+    ApiKeyProvider, ByokSettingsManager, ByokSettingsSnapshot, LlmSlotConfig,
+    SafetySettingsSnapshot, SttConfig, TtsConfig,
 };
 use crate::sidecar::{PythonSidecarLauncher, SidecarManager, SystemClock};
 use crate::tray::setup_tray;
@@ -31,6 +33,33 @@ use crate::voice::{VoicePipeline, VoiceprintUiSnapshot};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{Manager, RunEvent};
+
+struct SystemVoiceConfirmationAnnouncer;
+
+impl ConfirmationAnnouncer for SystemVoiceConfirmationAnnouncer {
+    fn announce(&self, pending: &PendingConfirmation) {
+        let has_arabic = pending
+            .action_label
+            .chars()
+            .any(|c| ('\u{0600}'..='\u{06FF}').contains(&c));
+        let prompt = if has_arabic {
+            format!("تأكيد الإجراء: {}", pending.action_label)
+        } else {
+            format!("Confirm action: {}", pending.action_label)
+        };
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("/usr/bin/say")
+                .arg(prompt)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = prompt;
+    }
+}
 
 struct SafetyRuntimeGuards {
     _kill_switch_watcher: Option<GlobalHotkeyWatcher>,
@@ -157,6 +186,38 @@ fn skip_voiceprint_enrollment(
 }
 
 #[tauri::command]
+fn get_safety_settings(
+    state: tauri::State<'_, SharedHostState>,
+) -> Result<SafetySettingsSnapshot, String> {
+    state.settings.get_safety_settings().map_err(String::from)
+}
+
+#[tauri::command]
+fn update_safety_settings(
+    state: tauri::State<'_, SharedHostState>,
+    safety: SafetySettingsSnapshot,
+) -> Result<SafetySettingsSnapshot, String> {
+    state
+        .settings
+        .update_safety_settings(safety)
+        .map_err(String::from)
+}
+
+#[tauri::command]
+async fn respond_to_confirmation(
+    state: tauri::State<'_, SharedHostState>,
+    action_id: String,
+    approved: bool,
+) -> Result<bool, String> {
+    let host = state.host.clone();
+    // Touch ID (LAPolicy.deviceOwnerAuthentication) may prompt UI when approved, so offload from WebView IPC thread.
+    tauri::async_runtime::spawn_blocking(move || host.submit_hud_confirmation(&action_id, approved))
+        .await
+        .map_err(|err| format!("confirmation response task failed: {err}"))?
+        .map_err(String::from)
+}
+
+#[tauri::command]
 fn clear_voiceprint_enrollment(
     state: tauri::State<'_, SharedHostState>,
 ) -> Result<VoiceprintUiSnapshot, String> {
@@ -182,7 +243,10 @@ pub fn run() {
             record_voiceprint_phrase,
             cancel_voiceprint_enrollment,
             skip_voiceprint_enrollment,
-            clear_voiceprint_enrollment
+            clear_voiceprint_enrollment,
+            get_safety_settings,
+            update_safety_settings,
+            respond_to_confirmation
         ])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
@@ -216,6 +280,7 @@ pub fn run() {
                 )
                 .with_settings(settings.clone())
                 .with_audio_output(Arc::new(MacOsAudioOutputAdapter::new()))
+                .with_confirmation_announcer(Arc::new(SystemVoiceConfirmationAnnouncer))
                 .with_os_executor(os_executor),
             );
 

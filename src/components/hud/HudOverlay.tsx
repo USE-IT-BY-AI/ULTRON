@@ -1,20 +1,36 @@
+import { invoke } from "@tauri-apps/api/core";
 import { useUltronState } from "../../hooks/useUltronState";
 import type { HudStatus } from "../../packages/hud/index.ts";
+import { submitHudConfirmation } from "../../packages/hud/bridge.ts";
+import { ConfirmationPrompt } from "../confirmation/ConfirmationPrompt";
 
 const STATUS_BADGE: Record<HudStatus, string> = {
   standby: "Standby",
   listening: "Listening",
   thinking: "Thinking",
   acting: "Acting",
+  confirming: "Confirming",
   paused: "Paused",
 };
 
 export function HudOverlay() {
-  const { status, transcript, detail, visible, notice } = useUltronState();
+  const { status, transcript, detail, visible, notice, confirmation } =
+    useUltronState();
 
   if (!visible) {
     return null;
   }
+
+  const handleConfirmationDecision = (approved: boolean) => {
+    if (!confirmation) {
+      return;
+    }
+    void submitHudConfirmation(
+      (command, args) => invoke(command, args),
+      confirmation.action_id,
+      approved
+    );
+  };
 
   return (
     <div className="flex h-screen w-screen items-center justify-center bg-transparent">
@@ -36,6 +52,15 @@ export function HudOverlay() {
           <p dir="auto" className="mt-1 line-clamp-2 text-xs text-zinc-200">
             {detail}
           </p>
+        ) : null}
+        {status === "confirming" && confirmation ? (
+          <ConfirmationPrompt
+            actionLabel={confirmation.action_label}
+            reason={confirmation.reason}
+            touchIdRequired={confirmation.touch_id_required}
+            onConfirm={() => handleConfirmationDecision(true)}
+            onCancel={() => handleConfirmationDecision(false)}
+          />
         ) : null}
         {notice ? (
           <p

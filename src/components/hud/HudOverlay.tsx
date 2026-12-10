@@ -21,6 +21,17 @@ export function HudOverlay() {
     return null;
   }
 
+  const handleConfirmationDecision = (approved: boolean) => {
+    if (!confirmation) {
+      return;
+    }
+    void submitHudConfirmation(
+      (command, args) => invoke(command, args),
+      confirmation.action_id,
+      approved
+    );
+  };
+
   return (
     <div className="flex h-screen w-screen items-center justify-center bg-transparent">
       <div className="w-[480px] rounded-2xl border border-white/10 bg-zinc-950/90 px-5 py-3 text-sm text-zinc-100 shadow-2xl backdrop-blur-md">
@@ -47,20 +58,8 @@ export function HudOverlay() {
             actionLabel={confirmation.action_label}
             reason={confirmation.reason}
             touchIdRequired={confirmation.touch_id_required}
-            onConfirm={() => {
-              void submitHudConfirmation(
-                (command, args) => invoke(command, args),
-                confirmation.action_id,
-                true
-              );
-            }}
-            onCancel={() => {
-              void submitHudConfirmation(
-                (command, args) => invoke(command, args),
-                confirmation.action_id,
-                false
-              );
-            }}
+            onConfirm={() => handleConfirmationDecision(true)}
+            onCancel={() => handleConfirmationDecision(false)}
           />
         ) : null}
         {notice ? (

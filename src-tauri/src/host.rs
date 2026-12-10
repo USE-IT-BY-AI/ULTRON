@@ -4,13 +4,14 @@ use crate::audio::{
 };
 use crate::ipc::{
     AudioEncoding, AudioReplyPayload, CommandResult, IpcCapabilities, IpcError, IpcInbound,
-    IpcOutbound, IpcReceiver, IpcSender, IpcTransport, OsToolRequest, OsToolResponse,
+    IpcOutbound, IpcReceiver, IpcSender, IpcTransport, OsToolRequest, OsToolResponse, OsToolStatus,
     UiStateUpdate, UltronState,
 };
 use crate::os_tools::OsExecutor;
 use crate::safety::{
-    ConfirmationGateEngine, GateOutcome, HidEventSource, LocalAuthenticationAuthenticator,
-    PendingConfirmation,
+    classify_spoken_confirmation_intent, ConfirmationChannel, ConfirmationGateEngine,
+    GateOutcome, HidEventSource, LocalAuthenticationAuthenticator, PendingConfirmation,
+    SpokenConfirmationIntent,
 };
 use crate::settings::{ByokSettingsManager, SafetySettingsSnapshot, SettingsError};
 use crate::sidecar::{SidecarError, SidecarManager};
@@ -176,6 +177,7 @@ pub struct UltronHost {
     confirmation_gate: Mutex<Arc<dyn ConfirmationGate>>,
     confirmation_engine: Mutex<Arc<ConfirmationGateEngine>>,
     tool_executor: Mutex<Arc<dyn ToolActionExecutor>>,
+    has_custom_tool_executor: AtomicBool,
     confirmation_announcer: Mutex<Arc<dyn ConfirmationAnnouncer>>,
     os_executor: Mutex<Option<Arc<OsExecutor>>>,
     settings: Option<Arc<ByokSettingsManager>>,
@@ -221,6 +223,7 @@ impl UltronHost {
                 LocalAuthenticationAuthenticator,
             )))),
             tool_executor: Mutex::new(Arc::new(NoopToolActionExecutor)),
+            has_custom_tool_executor: AtomicBool::new(false),
             confirmation_announcer: Mutex::new(Arc::new(NoopConfirmationAnnouncer)),
             os_executor: Mutex::new(None),
             settings: None,
@@ -332,6 +335,7 @@ impl UltronHost {
     pub fn with_tool_executor(self, executor: Arc<dyn ToolActionExecutor>) -> Self {
         if let Ok(mut guard) = self.tool_executor.lock() {
             *guard = executor;
+            self.has_custom_tool_executor.store(true, Ordering::SeqCst);
         }
         self
     }
@@ -416,12 +420,35 @@ impl UltronHost {
         action_id: &str,
         samples_i16: &[i16],
     ) -> Result<bool, HostError> {
+        self.evaluate_voice_confirmation_with_transcript(action_id, samples_i16, None)
+    }
+
+    pub fn evaluate_voice_confirmation_with_transcript(
+        &self,
+        action_id: &str,
+        samples_i16: &[i16],
+        transcript: Option<&str>,
+    ) -> Result<bool, HostError> {
         let Some(gate) = self.voiceprint_gate() else {
             return Ok(false);
         };
         let outcome = gate.verify_command(samples_i16, VerificationTier::Strict);
         gate.release_on_standby();
         let outcome = outcome?;
+
+        if let Some(spoken) = transcript {
+            match classify_spoken_confirmation_intent(spoken) {
+                SpokenConfirmationIntent::Reject => {
+                    let _ = self
+                        .confirmation_engine()
+                        .submit_strict_voice(Some(action_id), outcome.passed, true);
+                    return Ok(false);
+                }
+                SpokenConfirmationIntent::Ambiguous => return Ok(false),
+                SpokenConfirmationIntent::Confirm => {}
+            }
+        }
+
         if !outcome.passed {
             return Ok(false);
         }
@@ -661,30 +688,60 @@ impl UltronHost {
         result
     }
 
+    fn execute_allowed_tool(
+        &self,
+        req: &OsToolRequest,
+        session: &mut ToolSessionState,
+        confirmed_by: Option<ConfirmationChannel>,
+        touch_id_verified: Option<bool>,
+    ) -> OsToolResponse {
+        match self.tool_executor().execute(req) {
+            Ok(step_summary) => {
+                session.completed_steps.push(step_summary.clone());
+                OsToolResponse {
+                    request_id: req.request_id.clone(),
+                    status: OsToolStatus::Executed,
+                    summary: step_summary,
+                    completed_steps: session.completed_steps.clone(),
+                    category: None,
+                    confirmed_by,
+                    touch_id_verified,
+                }
+            }
+            Err(err) => {
+                session.cancelled = true;
+                OsToolResponse {
+                    request_id: req.request_id.clone(),
+                    status: OsToolStatus::Error,
+                    summary: format!(
+                        "Tool '{}' failed: {err}. Completed before stopping: {}",
+                        req.action_label,
+                        session.completed_label()
+                    ),
+                    completed_steps: session.completed_steps.clone(),
+                    category: None,
+                    confirmed_by,
+                    touch_id_verified,
+                }
+            }
+        }
+    }
+
     fn handle_tool_request(
         &self,
         req: &OsToolRequest,
-        completed_steps: &mut Vec<String>,
-        command_cancelled: &mut bool,
+        session: &mut ToolSessionState,
     ) -> Result<OsToolResponse, HostError> {
-        let completed_label = || {
-            if completed_steps.is_empty() {
-                "none".to_string()
-            } else {
-                completed_steps.join(", ")
-            }
-        };
-
-        if *command_cancelled || self.is_aborted() {
+        if session.cancelled || self.is_aborted() {
             return Ok(OsToolResponse {
                 request_id: req.request_id.clone(),
-                status: "rejected".to_string(),
+                status: OsToolStatus::Rejected,
                 summary: format!(
                     "Cancelled '{}' (remaining steps halted). Completed before stopping: {}",
                     req.action_label,
-                    completed_label()
+                    session.completed_label()
                 ),
-                completed_steps: completed_steps.clone(),
+                completed_steps: session.completed_steps.clone(),
                 category: None,
                 confirmed_by: None,
                 touch_id_verified: None,
@@ -710,51 +767,25 @@ impl UltronHost {
                         pending.clone(),
                     ));
                     announcer.announce(pending);
+                    let _ = self.audio_capture_controller().begin_follow_up_window();
                 }
             },
         );
 
         match gate_outcome {
-            GateOutcome::SafeAllowed => match self.tool_executor().execute(req) {
-                Ok(step_summary) => {
-                    completed_steps.push(step_summary.clone());
-                    Ok(OsToolResponse {
-                        request_id: req.request_id.clone(),
-                        status: "executed".to_string(),
-                        summary: step_summary,
-                        completed_steps: completed_steps.clone(),
-                        category: None,
-                        confirmed_by: None,
-                        touch_id_verified: None,
-                    })
-                }
-                Err(err) => {
-                    *command_cancelled = true;
-                    Ok(OsToolResponse {
-                        request_id: req.request_id.clone(),
-                        status: "error".to_string(),
-                        summary: format!(
-                            "Tool '{}' failed: {err}. Completed before stopping: {}",
-                            req.action_label,
-                            completed_label()
-                        ),
-                        completed_steps: completed_steps.clone(),
-                        category: None,
-                        confirmed_by: None,
-                        touch_id_verified: None,
-                    })
-                }
-            },
+            GateOutcome::SafeAllowed => {
+                Ok(self.execute_allowed_tool(req, session, None, None))
+            }
             GateOutcome::CategoryLocked { category, reason } => {
-                *command_cancelled = true;
+                session.cancelled = true;
                 Ok(OsToolResponse {
                     request_id: req.request_id.clone(),
-                    status: "category_locked".to_string(),
+                    status: OsToolStatus::CategoryLocked,
                     summary: format!(
                         "{reason}. Completed before stopping: {}",
-                        completed_label()
+                        session.completed_label()
                     ),
-                    completed_steps: completed_steps.clone(),
+                    completed_steps: session.completed_steps.clone(),
                     category: Some(category),
                     confirmed_by: None,
                     touch_id_verified: None,
@@ -772,39 +803,15 @@ impl UltronHost {
                         req.action_label.clone(),
                     ));
                 }
-                match self.tool_executor().execute(req) {
-                    Ok(step_summary) => {
-                        completed_steps.push(step_summary.clone());
-                        Ok(OsToolResponse {
-                            request_id: req.request_id.clone(),
-                            status: "executed".to_string(),
-                            summary: step_summary,
-                            completed_steps: completed_steps.clone(),
-                            category: None,
-                            confirmed_by: Some(channel),
-                            touch_id_verified: Some(touch_id_verified),
-                        })
-                    }
-                    Err(err) => {
-                        *command_cancelled = true;
-                        Ok(OsToolResponse {
-                            request_id: req.request_id.clone(),
-                            status: "error".to_string(),
-                            summary: format!(
-                                "Tool '{}' failed: {err}. Completed before stopping: {}",
-                                req.action_label,
-                                completed_label()
-                            ),
-                            completed_steps: completed_steps.clone(),
-                            category: None,
-                            confirmed_by: Some(channel),
-                            touch_id_verified: Some(touch_id_verified),
-                        })
-                    }
-                }
+                Ok(self.execute_allowed_tool(
+                    req,
+                    session,
+                    Some(channel),
+                    Some(touch_id_verified),
+                ))
             }
             GateOutcome::TimedOut { .. } => {
-                *command_cancelled = true;
+                session.cancelled = true;
                 if !self.is_aborted() {
                     let _ = self.apply_hud_state_update(UiStateUpdate::new(
                         UltronState::Acting,
@@ -814,20 +821,20 @@ impl UltronHost {
                 }
                 Ok(OsToolResponse {
                     request_id: req.request_id.clone(),
-                    status: "timed_out".to_string(),
+                    status: OsToolStatus::TimedOut,
                     summary: format!(
                         "Confirmation timed out for '{}'; cancelled remaining steps. Completed before stopping: {}",
                         req.action_label,
-                        completed_label()
+                        session.completed_label()
                     ),
-                    completed_steps: completed_steps.clone(),
+                    completed_steps: session.completed_steps.clone(),
                     category: None,
                     confirmed_by: None,
                     touch_id_verified: None,
                 })
             }
             GateOutcome::Rejected { reason, .. } => {
-                *command_cancelled = true;
+                session.cancelled = true;
                 if !self.is_aborted() {
                     let _ = self.apply_hud_state_update(UiStateUpdate::new(
                         UltronState::Acting,
@@ -837,13 +844,13 @@ impl UltronHost {
                 }
                 Ok(OsToolResponse {
                     request_id: req.request_id.clone(),
-                    status: "rejected".to_string(),
+                    status: OsToolStatus::Rejected,
                     summary: format!(
                         "Cancelled '{}' ({reason}); cancelled remaining steps. Completed before stopping: {}",
                         req.action_label,
-                        completed_label()
+                        session.completed_label()
                     ),
-                    completed_steps: completed_steps.clone(),
+                    completed_steps: session.completed_steps.clone(),
                     category: None,
                     confirmed_by: None,
                     touch_id_verified: None,
@@ -865,8 +872,7 @@ impl UltronHost {
         let mut audio_reply: Option<AudioReplyPayload> = None;
         let mut saw_resting_state = false;
         let mut eof = false;
-        let mut completed_steps: Vec<String> = Vec::new();
-        let mut command_cancelled = false;
+        let mut tool_session = ToolSessionState::default();
 
         loop {
             let Some(msg) = receiver.recv()? else {
@@ -894,11 +900,7 @@ impl UltronHost {
                     }
                 }
                 IpcInbound::OsToolRequest(req) => {
-                    let response = self.handle_tool_request(
-                        &req,
-                        &mut completed_steps,
-                        &mut command_cancelled,
-                    )?;
+                    let response = self.handle_tool_request(&req, &mut tool_session)?;
                     sender.send(&IpcOutbound::OsToolResponse(response))?;
                 }
                 IpcInbound::CommandResult(result) => {
@@ -921,9 +923,14 @@ impl UltronHost {
             HostError::Protocol(format!("sidecar closed before completing {cmd_id}"))
         })?;
 
+        let report_confirmation_outcome = result.error_code.as_deref().is_some_and(|code| {
+            code == "confirmation_timed_out" || code == "confirmation_rejected"
+        });
+        let should_present_reply =
+            !self.is_aborted() && (!result.aborted || report_confirmation_outcome);
         let mut reply_spoken = false;
         if let Some(reply) = audio_reply {
-            if !result.aborted && !self.is_aborted() {
+            if should_present_reply {
                 if let Ok(wav_bytes) =
                     base64::engine::general_purpose::STANDARD.decode(reply.audio_base64.trim())
                 {
@@ -933,7 +940,7 @@ impl UltronHost {
                     }
                 }
             }
-        } else if !result.aborted && self.standby_linger > Duration::ZERO && !self.is_aborted() {
+        } else if should_present_reply && self.standby_linger > Duration::ZERO {
             self.wait_interruptible_linger(self.standby_linger);
         }
 
@@ -1151,14 +1158,19 @@ impl UltronHost {
             return Ok(SessionSyncOutcome::Synced);
         }
 
+        let capabilities = if self.has_custom_tool_executor.load(Ordering::SeqCst) {
+            Some(IpcCapabilities {
+                os_tool_bridge: true,
+            })
+        } else {
+            None
+        };
         sender.send(&IpcOutbound::ConfigSync {
             fast_router: Box::new(runtime_cfg.fast_router),
             vision_computer_use: Box::new(runtime_cfg.vision_computer_use),
             stt: Box::new(runtime_cfg.stt),
             tts: Box::new(runtime_cfg.tts),
-            capabilities: Some(IpcCapabilities {
-                os_tool_bridge: true,
-            }),
+            capabilities,
         })?;
 
         loop {
@@ -1286,6 +1298,22 @@ impl UltronHost {
         self.hud
             .emit_state_update(&update)
             .map_err(HostError::Hud)
+    }
+}
+
+#[derive(Default)]
+struct ToolSessionState {
+    completed_steps: Vec<String>,
+    cancelled: bool,
+}
+
+impl ToolSessionState {
+    fn completed_label(&self) -> String {
+        if self.completed_steps.is_empty() {
+            "none".to_string()
+        } else {
+            self.completed_steps.join(", ")
+        }
     }
 }
 
@@ -3024,7 +3052,7 @@ mod tests {
                 _ => None,
             })
             .expect("req-2 response");
-        assert_eq!(resp2.status, "timed_out");
+        assert_eq!(resp2.status, OsToolStatus::TimedOut);
         assert_eq!(resp2.completed_steps, vec!["Open Safari".to_string()]);
         assert!(resp2.summary.contains("Open Safari"));
 
@@ -3035,7 +3063,7 @@ mod tests {
                 _ => None,
             })
             .expect("req-3 response");
-        assert_eq!(resp3.status, "rejected");
+        assert_eq!(resp3.status, OsToolStatus::Rejected);
 
         let updates = hud.updates.lock().unwrap();
         assert!(updates
@@ -3169,7 +3197,7 @@ mod tests {
                 IpcOutbound::OsToolResponse(r) if r.request_id == "lock-req" => Some(r),
                 _ => None,
             }),
-            Some(r) if r.status == "category_locked" && r.category == Some(CategoryLock::FileDeletion)
+            Some(r) if r.status == OsToolStatus::CategoryLocked && r.category == Some(CategoryLock::FileDeletion)
         ));
         inbound_tx
             .send(Ok(Some(IpcInbound::UiStateUpdate(UiStateUpdate::new(
@@ -3269,7 +3297,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert_eq!(send_resp.status, "executed");
+        assert_eq!(send_resp.status, OsToolStatus::Executed);
         assert_eq!(send_resp.touch_id_verified, Some(true));
         assert_eq!(*touch_id.0.lock().unwrap(), vec!["confirm Send message to Team"]);
         assert_eq!(*executor.0.lock().unwrap(), vec!["Send message to Team"]);

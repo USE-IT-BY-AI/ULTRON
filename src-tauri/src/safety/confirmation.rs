@@ -1,6 +1,5 @@
 use crate::safety::ptt::HidEventSource;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -63,13 +62,6 @@ impl CategoryLocks {
             CategoryLock::ComputerUseSensitive => self.computer_use_sensitive = locked,
         }
     }
-
-    pub fn to_map(&self) -> BTreeMap<CategoryLock, bool> {
-        CategoryLock::ALL
-            .into_iter()
-            .map(|cat| (cat, self.is_locked(cat)))
-            .collect()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +102,11 @@ const DELETION_KEYWORDS: &[&str] = &[
     "uninstall",
     "empty trash",
     "permanently",
+    "axdelete",
+    "supprimer",
+    "effacer",
+    "löschen",
+    "eliminar",
     "حذف",
     "مسح",
     "سلة المهملات",
@@ -127,7 +124,9 @@ const MESSAGING_KEYWORDS: &[&str] = &[
     "reply",
     "call",
     "dial",
-    "mail",
+    "envoyer",
+    "enviar",
+    "senden",
     "ارسال",
     "إرسال",
     "نشر",
@@ -166,6 +165,9 @@ const COMPUTER_USE_SENSITIVE_KEYWORDS: &[&str] = &[
     "approve",
     "confirm",
     "grant",
+    "pagar",
+    "payer",
+    "bezahlen",
     "دفع",
     "شراء",
     "تحويل",
@@ -252,7 +254,8 @@ pub fn classify_action_risk(target: &SensitiveActionTarget) -> ActionRisk {
             {
                 return ActionRisk::Safe;
             }
-            if let Some((category, reason)) = classify_keywords(&lowered) {
+            let combined = format!("{lowered} {}", element_role.trim().to_ascii_lowercase());
+            if let Some((category, reason)) = classify_keywords(&combined) {
                 return ActionRisk::Sensitive {
                     category,
                     reason: format!("{reason} on {element_role} '{element_label}'"),
@@ -272,7 +275,7 @@ pub fn classify_action_risk(target: &SensitiveActionTarget) -> ActionRisk {
                 .unwrap_or_default();
 
             match tool.as_str() {
-                "trash_file" | "delete_file" => ActionRisk::Sensitive {
+                "trash_file" => ActionRisk::Sensitive {
                     category: CategoryLock::FileDeletion,
                     reason: format!("deleting/trashing '{target_summary}'"),
                 },
@@ -280,7 +283,7 @@ pub fn classify_action_risk(target: &SensitiveActionTarget) -> ActionRisk {
                     category: CategoryLock::SystemAndSecurity,
                     reason: format!("quitting application '{target_summary}'"),
                 },
-                "send_message" | "send_email" | "place_call" => {
+                "send_message" => {
                     if !op.is_empty() && is_read_only_message_op(&op) {
                         ActionRisk::Safe
                     } else {
@@ -301,10 +304,17 @@ pub fn classify_action_risk(target: &SensitiveActionTarget) -> ActionRisk {
                         ActionRisk::Safe
                     }
                 }
-                "shell" | "run_command" | "execute_command" => ActionRisk::Sensitive {
-                    category: CategoryLock::SystemAndSecurity,
-                    reason: format!("executing shell command ({target_summary})"),
-                },
+                "computer_use" => {
+                    let combined = format!("{op} {}", target_summary.to_ascii_lowercase());
+                    if let Some((category, reason)) = classify_keywords(&combined) {
+                        ActionRisk::Sensitive {
+                            category,
+                            reason: format!("{reason} in Computer Use ({target_summary})"),
+                        }
+                    } else {
+                        ActionRisk::Safe
+                    }
+                }
                 _ => {
                     if let Some((category, reason)) = classify_keywords(&op) {
                         ActionRisk::Sensitive {
@@ -318,6 +328,40 @@ pub fn classify_action_risk(target: &SensitiveActionTarget) -> ActionRisk {
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpokenConfirmationIntent {
+    Confirm,
+    Reject,
+    Ambiguous,
+}
+
+/// Classifies spoken EN/AR confirmation phrases so explicit rejections ("no", "cancel",
+/// "لا", "إلغاء") cancel the Confirmation Gate even when voiceprint matches Strict Threshold.
+pub fn classify_spoken_confirmation_intent(transcript: &str) -> SpokenConfirmationIntent {
+    let norm = transcript.trim().to_ascii_lowercase();
+    let reject_terms = [
+        "no", "cancel", "stop", "abort", "reject", "deny", "don't", "dont", "never mind",
+        "لا", "إلغاء", "الغاء", "الغي", "قف", "توقف", "رفض", "ارفض",
+    ];
+    if reject_terms
+        .iter()
+        .any(|t| norm == *t || norm.split_whitespace().any(|w| w == *t))
+    {
+        return SpokenConfirmationIntent::Reject;
+    }
+    let confirm_terms = [
+        "yes", "confirm", "approve", "proceed", "go ahead", "ok", "okay", "do it",
+        "نعم", "تأكيد", "تاكيد", "موافق", "نفذ", "أيوه", "ايوه", "اه",
+    ];
+    if confirm_terms
+        .iter()
+        .any(|t| norm == *t || norm.split_whitespace().any(|w| w == *t))
+    {
+        return SpokenConfirmationIntent::Confirm;
+    }
+    SpokenConfirmationIntent::Ambiguous
 }
 
 pub const DEFAULT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(15);
@@ -361,7 +405,7 @@ impl DeviceAuthenticator for LocalAuthenticationAuthenticator {
         use block2::RcBlock;
         use objc2::runtime::Bool;
         use objc2_foundation::{NSError, NSString};
-        use objc2_local_authentication::LAContext;
+        use objc2_local_authentication::{LAContext, LAError};
 
         let context = unsafe { LAContext::new() };
         let policy = Self::policy();
@@ -379,7 +423,10 @@ impl DeviceAuthenticator for LocalAuthenticationAuthenticator {
             } else if !error_ptr.is_null() {
                 let desc = unsafe { (&*error_ptr).localizedDescription().to_string() };
                 let code = unsafe { (&*error_ptr).code() };
-                if code == -2 || code == -4 || code == -9 {
+                if code == LAError::UserCancel.0
+                    || code == LAError::SystemCancel.0
+                    || code == LAError::AppCancel.0
+                {
                     Err(DeviceAuthError::Cancelled)
                 } else {
                     Err(DeviceAuthError::Failed(desc))
@@ -956,5 +1003,21 @@ mod tests {
             handle2.join().unwrap(),
             GateOutcome::Rejected { .. }
         ));
+
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            LocalAuthenticationAuthenticator::policy(),
+            objc2_local_authentication::LAPolicy::DeviceOwnerAuthentication,
+            "Touch ID must use LAPolicy.deviceOwnerAuthentication for automatic password/Apple Watch fallback"
+        );
+
+        assert_eq!(
+            classify_spoken_confirmation_intent("no cancel"),
+            SpokenConfirmationIntent::Reject
+        );
+        assert_eq!(
+            classify_spoken_confirmation_intent("نعم تأكيد"),
+            SpokenConfirmationIntent::Confirm
+        );
     }
 }

@@ -108,12 +108,18 @@ impl Default for ConfirmHotkey {
     }
 }
 
+#[cfg(test)]
 pub type ConfirmHotkeyCallback = Arc<dyn Fn(HidEventSource) + Send + Sync>;
 
+#[cfg(not(test))]
+pub(crate) type ConfirmHotkeyCallback = Arc<dyn Fn(HidEventSource) + Send + Sync>;
+
+#[cfg(test)]
 pub struct ConfirmHotkeyMonitor {
     _handle: Box<dyn HidListenerHandle>,
 }
 
+#[cfg(test)]
 impl ConfirmHotkeyMonitor {
     pub fn start(
         adapter: &dyn HidInputAdapter,

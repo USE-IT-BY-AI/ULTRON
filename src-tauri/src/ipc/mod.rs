@@ -230,10 +230,20 @@ impl OsToolRequest {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OsToolStatus {
+    Executed,
+    CategoryLocked,
+    Rejected,
+    TimedOut,
+    Error,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OsToolResponse {
     pub request_id: String,
-    pub status: String,
+    pub status: OsToolStatus,
     pub summary: String,
     #[serde(default)]
     pub completed_steps: Vec<String>,

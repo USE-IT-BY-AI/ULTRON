@@ -11,7 +11,7 @@ mod tray;
 pub mod voice;
 
 use crate::audio::MacOsAudioOutputAdapter;
-use crate::host::{AbortReason, UltronHost};
+use crate::host::{AbortReason, ConfirmationAnnouncer, UltronHost};
 use crate::hud::TauriHudHost;
 use crate::ipc::{TungsteniteIpcTransport, UiStateUpdate};
 use crate::keychain::{KeychainStore, MacOsKeychainAdapter};
@@ -22,6 +22,7 @@ use crate::safety::kill_switch::{GlobalHotkeyWatcher, KillSwitchMonitor, KillSwi
 use crate::safety::override_monitor::{
     generate_session_nonce, OverrideDecision, PhysicalInputOverrideMonitor,
 };
+use crate::safety::PendingConfirmation;
 use crate::settings::{
     ApiKeyProvider, ByokSettingsManager, ByokSettingsSnapshot, LlmSlotConfig,
     SafetySettingsSnapshot, SttConfig, TtsConfig,
@@ -32,6 +33,25 @@ use crate::voice::{VoicePipeline, VoiceprintUiSnapshot};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{Manager, RunEvent};
+
+struct SystemVoiceConfirmationAnnouncer;
+
+impl ConfirmationAnnouncer for SystemVoiceConfirmationAnnouncer {
+    fn announce(&self, pending: &PendingConfirmation) {
+        let prompt = format!("Confirm action: {}", pending.action_label);
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("/usr/bin/say")
+                .arg(prompt)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = prompt;
+    }
+}
 
 struct SafetyRuntimeGuards {
     _kill_switch_watcher: Option<GlobalHotkeyWatcher>,
@@ -252,6 +272,7 @@ pub fn run() {
                 )
                 .with_settings(settings.clone())
                 .with_audio_output(Arc::new(MacOsAudioOutputAdapter::new()))
+                .with_confirmation_announcer(Arc::new(SystemVoiceConfirmationAnnouncer))
                 .with_os_executor(os_executor),
             );
 

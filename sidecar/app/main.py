@@ -170,18 +170,28 @@ class _WsSession:
         completed_steps: list[str] = []
         for index, step in enumerate(outcome.tool_steps, start=1):
             label = self._format_step_label(step)
-            raw_op = step.tool_arguments.get("operation")
+            args = step.tool_arguments
+            raw_op = args.get("operation")
             operation = str(raw_op) if raw_op is not None else None
-            response = await self._request_os_tool(
-                {
-                    "type": "os.tool_request",
-                    "request_id": f"{cmd_id}-step-{index}",
-                    "tool_name": step.tool_name,
-                    "operation": operation,
-                    "action_label": label,
-                    "arguments": step.tool_arguments,
-                }
-            )
+            tool_req_payload: dict[str, object] = {
+                "type": "os.tool_request",
+                "request_id": f"{cmd_id}-step-{index}",
+                "tool_name": step.tool_name,
+                "operation": operation,
+                "action_label": label,
+                "arguments": args,
+            }
+            for optional_key in (
+                "element_label",
+                "element_role",
+                "key",
+                "modifiers",
+                "text_input_focused",
+                "text",
+            ):
+                if optional_key in args and args[optional_key] is not None:
+                    tool_req_payload[optional_key] = args[optional_key]
+            response = await self._request_os_tool(tool_req_payload)
             status_str = str(response.get("status", "error"))
             summary = str(response.get("summary") or label)
             if status_str == "executed":

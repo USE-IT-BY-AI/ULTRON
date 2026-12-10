@@ -91,6 +91,9 @@ pub trait AudioCaptureController: Send + Sync {
     fn begin_follow_up_window(&self) -> Result<(), AudioError> {
         Err(AudioError::Capture("follow-up window not active".to_string()))
     }
+    fn begin_confirmation_window(&self, _duration: Duration) -> Result<(), AudioError> {
+        self.begin_follow_up_window()
+    }
 }
 
 #[derive(Default)]
@@ -141,14 +144,14 @@ impl ConfirmationGate for NoopConfirmationGate {
     }
 }
 
-pub trait ToolActionExecutor: Send + Sync {
+pub trait ToolExecutor: Send + Sync {
     fn execute(&self, request: &OsToolRequest) -> Result<String, String>;
 }
 
 #[derive(Default)]
-pub struct NoopToolActionExecutor;
+pub struct NoopToolExecutor;
 
-impl ToolActionExecutor for NoopToolActionExecutor {
+impl ToolExecutor for NoopToolExecutor {
     fn execute(&self, request: &OsToolRequest) -> Result<String, String> {
         Ok(request.action_label.clone())
     }
@@ -176,8 +179,7 @@ pub struct UltronHost {
     voiceprint_gate: Mutex<Option<Arc<VoiceprintGate>>>,
     confirmation_gate: Mutex<Arc<dyn ConfirmationGate>>,
     confirmation_engine: Mutex<Arc<ConfirmationGateEngine>>,
-    tool_executor: Mutex<Arc<dyn ToolActionExecutor>>,
-    has_custom_tool_executor: AtomicBool,
+    tool_executor: Mutex<Arc<dyn ToolExecutor>>,
     confirmation_announcer: Mutex<Arc<dyn ConfirmationAnnouncer>>,
     os_executor: Mutex<Option<Arc<OsExecutor>>>,
     settings: Option<Arc<ByokSettingsManager>>,
@@ -222,8 +224,7 @@ impl UltronHost {
             confirmation_engine: Mutex::new(Arc::new(ConfirmationGateEngine::new(Arc::new(
                 LocalAuthenticationAuthenticator,
             )))),
-            tool_executor: Mutex::new(Arc::new(NoopToolActionExecutor)),
-            has_custom_tool_executor: AtomicBool::new(false),
+            tool_executor: Mutex::new(Arc::new(NoopToolExecutor)),
             confirmation_announcer: Mutex::new(Arc::new(NoopConfirmationAnnouncer)),
             os_executor: Mutex::new(None),
             settings: None,
@@ -332,10 +333,9 @@ impl UltronHost {
             })
     }
 
-    pub fn with_tool_executor(self, executor: Arc<dyn ToolActionExecutor>) -> Self {
+    pub fn with_tool_executor(self, executor: Arc<dyn ToolExecutor>) -> Self {
         if let Ok(mut guard) = self.tool_executor.lock() {
             *guard = executor;
-            self.has_custom_tool_executor.store(true, Ordering::SeqCst);
         }
         self
     }
@@ -363,11 +363,11 @@ impl UltronHost {
             .map_err(HostError::Protocol)
     }
 
-    fn tool_executor(&self) -> Arc<dyn ToolActionExecutor> {
+    fn tool_executor(&self) -> Arc<dyn ToolExecutor> {
         self.tool_executor
             .lock()
             .map(|g| g.clone())
-            .unwrap_or_else(|_| Arc::new(NoopToolActionExecutor))
+            .unwrap_or_else(|_| Arc::new(NoopToolExecutor))
     }
 
     fn confirmation_announcer(&self) -> Arc<dyn ConfirmationAnnouncer> {
@@ -698,31 +698,30 @@ impl UltronHost {
         match self.tool_executor().execute(req) {
             Ok(step_summary) => {
                 session.completed_steps.push(step_summary.clone());
-                OsToolResponse {
-                    request_id: req.request_id.clone(),
-                    status: OsToolStatus::Executed,
-                    summary: step_summary,
-                    completed_steps: session.completed_steps.clone(),
-                    category: None,
+                session.response(
+                    req,
+                    OsToolStatus::Executed,
+                    step_summary,
+                    None,
                     confirmed_by,
                     touch_id_verified,
-                }
+                )
             }
             Err(err) => {
                 session.cancelled = true;
-                OsToolResponse {
-                    request_id: req.request_id.clone(),
-                    status: OsToolStatus::Error,
-                    summary: format!(
-                        "Tool '{}' failed: {err}. Completed before stopping: {}",
-                        req.action_label,
-                        session.completed_label()
-                    ),
-                    completed_steps: session.completed_steps.clone(),
-                    category: None,
+                let summary = format!(
+                    "Tool '{}' failed: {err}. Completed before stopping: {}",
+                    req.action_label,
+                    session.completed_label()
+                );
+                session.response(
+                    req,
+                    OsToolStatus::Error,
+                    summary,
+                    None,
                     confirmed_by,
                     touch_id_verified,
-                }
+                )
             }
         }
     }
@@ -733,19 +732,12 @@ impl UltronHost {
         session: &mut ToolSessionState,
     ) -> Result<OsToolResponse, HostError> {
         if session.cancelled || self.is_aborted() {
-            return Ok(OsToolResponse {
-                request_id: req.request_id.clone(),
-                status: OsToolStatus::Rejected,
-                summary: format!(
-                    "Cancelled '{}' (remaining steps halted). Completed before stopping: {}",
-                    req.action_label,
-                    session.completed_label()
-                ),
-                completed_steps: session.completed_steps.clone(),
-                category: None,
-                confirmed_by: None,
-                touch_id_verified: None,
-            });
+            let summary = format!(
+                "Cancelled '{}' (remaining steps halted). Completed before stopping: {}",
+                req.action_label,
+                session.completed_label()
+            );
+            return Ok(session.response(req, OsToolStatus::Rejected, summary, None, None, None));
         }
 
         let safety = match self.settings.as_ref() {
@@ -767,7 +759,9 @@ impl UltronHost {
                         pending.clone(),
                     ));
                     announcer.announce(pending);
-                    let _ = self.audio_capture_controller().begin_follow_up_window();
+                    let _ = self
+                        .audio_capture_controller()
+                        .begin_confirmation_window(Duration::from_millis(pending.timeout_ms));
                 }
             },
         );
@@ -778,18 +772,18 @@ impl UltronHost {
             }
             GateOutcome::CategoryLocked { category, reason } => {
                 session.cancelled = true;
-                Ok(OsToolResponse {
-                    request_id: req.request_id.clone(),
-                    status: OsToolStatus::CategoryLocked,
-                    summary: format!(
-                        "{reason}. Completed before stopping: {}",
-                        session.completed_label()
-                    ),
-                    completed_steps: session.completed_steps.clone(),
-                    category: Some(category),
-                    confirmed_by: None,
-                    touch_id_verified: None,
-                })
+                let summary = format!(
+                    "{reason}. Completed before stopping: {}",
+                    session.completed_label()
+                );
+                Ok(session.response(
+                    req,
+                    OsToolStatus::CategoryLocked,
+                    summary,
+                    Some(category),
+                    None,
+                    None,
+                ))
             }
             GateOutcome::Confirmed {
                 channel,
@@ -819,19 +813,12 @@ impl UltronHost {
                         "Confirmation timed out; remaining steps cancelled.",
                     ));
                 }
-                Ok(OsToolResponse {
-                    request_id: req.request_id.clone(),
-                    status: OsToolStatus::TimedOut,
-                    summary: format!(
-                        "Confirmation timed out for '{}'; cancelled remaining steps. Completed before stopping: {}",
-                        req.action_label,
-                        session.completed_label()
-                    ),
-                    completed_steps: session.completed_steps.clone(),
-                    category: None,
-                    confirmed_by: None,
-                    touch_id_verified: None,
-                })
+                let summary = format!(
+                    "Confirmation timed out for '{}'; cancelled remaining steps. Completed before stopping: {}",
+                    req.action_label,
+                    session.completed_label()
+                );
+                Ok(session.response(req, OsToolStatus::TimedOut, summary, None, None, None))
             }
             GateOutcome::Rejected { reason, .. } => {
                 session.cancelled = true;
@@ -842,19 +829,12 @@ impl UltronHost {
                         "Confirmation cancelled; remaining steps halted.",
                     ));
                 }
-                Ok(OsToolResponse {
-                    request_id: req.request_id.clone(),
-                    status: OsToolStatus::Rejected,
-                    summary: format!(
-                        "Cancelled '{}' ({reason}); cancelled remaining steps. Completed before stopping: {}",
-                        req.action_label,
-                        session.completed_label()
-                    ),
-                    completed_steps: session.completed_steps.clone(),
-                    category: None,
-                    confirmed_by: None,
-                    touch_id_verified: None,
-                })
+                let summary = format!(
+                    "Cancelled '{}' ({reason}); cancelled remaining steps. Completed before stopping: {}",
+                    req.action_label,
+                    session.completed_label()
+                );
+                Ok(session.response(req, OsToolStatus::Rejected, summary, None, None, None))
             }
         }
     }
@@ -1158,19 +1138,14 @@ impl UltronHost {
             return Ok(SessionSyncOutcome::Synced);
         }
 
-        let capabilities = if self.has_custom_tool_executor.load(Ordering::SeqCst) {
-            Some(IpcCapabilities {
-                os_tool_bridge: true,
-            })
-        } else {
-            None
-        };
         sender.send(&IpcOutbound::ConfigSync {
             fast_router: Box::new(runtime_cfg.fast_router),
             vision_computer_use: Box::new(runtime_cfg.vision_computer_use),
             stt: Box::new(runtime_cfg.stt),
             tts: Box::new(runtime_cfg.tts),
-            capabilities,
+            capabilities: Some(IpcCapabilities {
+                os_tool_bridge: true,
+            }),
         })?;
 
         loop {
@@ -1313,6 +1288,26 @@ impl ToolSessionState {
             "none".to_string()
         } else {
             self.completed_steps.join(", ")
+        }
+    }
+
+    fn response(
+        &self,
+        req: &OsToolRequest,
+        status: OsToolStatus,
+        summary: String,
+        category: Option<crate::safety::CategoryLock>,
+        confirmed_by: Option<ConfirmationChannel>,
+        touch_id_verified: Option<bool>,
+    ) -> OsToolResponse {
+        OsToolResponse {
+            request_id: req.request_id.clone(),
+            status,
+            summary,
+            completed_steps: self.completed_steps.clone(),
+            category,
+            confirmed_by,
+            touch_id_verified,
         }
     }
 }
@@ -2884,7 +2879,7 @@ mod tests {
             }
         }
         struct RecordingToolExecutor(Mutex<Vec<String>>);
-        impl ToolActionExecutor for RecordingToolExecutor {
+        impl ToolExecutor for RecordingToolExecutor {
             fn execute(&self, request: &OsToolRequest) -> Result<String, String> {
                 self.0.lock().unwrap().push(request.action_label.clone());
                 Ok(request.action_label.clone())
@@ -3085,7 +3080,7 @@ mod tests {
             }
         }
         struct RecordingToolExecutor(Mutex<Vec<String>>);
-        impl ToolActionExecutor for RecordingToolExecutor {
+        impl ToolExecutor for RecordingToolExecutor {
             fn execute(&self, request: &OsToolRequest) -> Result<String, String> {
                 self.0.lock().unwrap().push(request.action_label.clone());
                 Ok(request.action_label.clone())

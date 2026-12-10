@@ -38,7 +38,15 @@ struct SystemVoiceConfirmationAnnouncer;
 
 impl ConfirmationAnnouncer for SystemVoiceConfirmationAnnouncer {
     fn announce(&self, pending: &PendingConfirmation) {
-        let prompt = format!("Confirm action: {}", pending.action_label);
+        let has_arabic = pending
+            .action_label
+            .chars()
+            .any(|c| ('\u{0600}'..='\u{06FF}').contains(&c));
+        let prompt = if has_arabic {
+            format!("تأكيد الإجراء: {}", pending.action_label)
+        } else {
+            format!("Confirm action: {}", pending.action_label)
+        };
         #[cfg(target_os = "macos")]
         {
             let _ = std::process::Command::new("/usr/bin/say")

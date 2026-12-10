@@ -261,6 +261,11 @@ impl StandbyAudioMachine {
         Ok(())
     }
 
+    pub fn begin_confirmation_window(&mut self) {
+        self.reset_detectors();
+        self.phase = CapturePhase::FollowUpWindow;
+    }
+
     pub fn expire_follow_up_window(&mut self) -> Option<StandbyAudioEvent> {
         if self.phase != CapturePhase::FollowUpWindow || self.capture.speech_seen {
             return None;
@@ -610,6 +615,9 @@ impl StandbyAudioRuntime {
             || guard.machine.is_follow_up_speech_seen()
         {
             guard.follow_up_deadline = None;
+            if guard.machine.is_paused() && guard.machine.mode() == StandbyListeningMode::Paused {
+                guard.active_stream = None;
+            }
             return true;
         }
         false
@@ -625,7 +633,11 @@ impl StandbyAudioRuntime {
         }
         if now >= deadline {
             guard.follow_up_deadline = None;
-            return guard.machine.expire_follow_up_window();
+            let event = guard.machine.expire_follow_up_window();
+            if guard.machine.is_paused() {
+                guard.active_stream = None;
+            }
+            return event;
         }
         None
     }
@@ -717,6 +729,16 @@ impl StandbyAudioRuntime {
         guard.follow_up_deadline = Some(Instant::now() + guard.machine.follow_up_duration());
         Ok(())
     }
+
+    pub fn begin_confirmation_window(&self, duration: Duration) -> Result<(), AudioError> {
+        let mut guard = self.shared.lock().map_err(|_| AudioError::LockPoisoned)?;
+        if guard.active_stream.is_none() {
+            guard.active_stream = Some(Self::open_audio_stream(&*self.adapter)?);
+        }
+        guard.machine.begin_confirmation_window();
+        guard.follow_up_deadline = Some(Instant::now() + duration);
+        Ok(())
+    }
 }
 
 impl crate::host::AudioCaptureController for StandbyAudioRuntime {
@@ -730,6 +752,10 @@ impl crate::host::AudioCaptureController for StandbyAudioRuntime {
 
     fn begin_follow_up_window(&self) -> Result<(), AudioError> {
         StandbyAudioRuntime::begin_follow_up_window(self)
+    }
+
+    fn begin_confirmation_window(&self, duration: Duration) -> Result<(), AudioError> {
+        StandbyAudioRuntime::begin_confirmation_window(self, duration)
     }
 }
 

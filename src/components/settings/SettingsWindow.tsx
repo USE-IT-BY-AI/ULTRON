@@ -217,6 +217,17 @@ export function SettingsWindow() {
       setStatusMessage(feedback);
     });
 
+  const saveSafetySettings = (
+    nextSafety: SafetySettingsSnapshot,
+    feedback: string
+  ) =>
+    void runBusyAction(async () => {
+      const saved = await client.updateSafetySettings(nextSafety);
+      setSafetySettings(saved);
+      setStatusMessage(feedback);
+      setErrorMessage(null);
+    });
+
   const handleSaveSlots = async () => {
     const check = validateDualSlots(fastSlot, visionSlot);
     if (!check.valid) {
@@ -759,16 +770,13 @@ export function SettingsWindow() {
                 disabled={busy}
                 checked={safetySettings.touch_id_enabled}
                 onChange={(event) => {
-                  const nextSafety: SafetySettingsSnapshot = {
-                    ...safetySettings,
-                    touch_id_enabled: event.target.checked,
-                  };
-                  void runBusyAction(async () => {
-                    const saved = await client.updateSafetySettings(nextSafety);
-                    setSafetySettings(saved);
-                    setStatusMessage("Updated Touch ID Confirmation setting.");
-                    setErrorMessage(null);
-                  });
+                  saveSafetySettings(
+                    {
+                      ...safetySettings,
+                      touch_id_enabled: event.target.checked,
+                    },
+                    "Updated Touch ID Confirmation setting."
+                  );
                 }}
                 className="mt-1 h-4 w-4 accent-emerald-500"
               />
@@ -796,22 +804,16 @@ export function SettingsWindow() {
                       disabled={busy}
                       checked={locked}
                       onChange={(event) => {
-                        const nextSafety: SafetySettingsSnapshot = {
-                          ...safetySettings,
-                          category_locks: {
-                            ...safetySettings.category_locks,
-                            [lockDef.id]: event.target.checked,
+                        saveSafetySettings(
+                          {
+                            ...safetySettings,
+                            category_locks: {
+                              ...safetySettings.category_locks,
+                              [lockDef.id]: event.target.checked,
+                            },
                           },
-                        };
-                        void runBusyAction(async () => {
-                          const saved =
-                            await client.updateSafetySettings(nextSafety);
-                          setSafetySettings(saved);
-                          setStatusMessage(
-                            `Updated ${lockDef.label} Category Lock.`
-                          );
-                          setErrorMessage(null);
-                        });
+                          `Updated ${lockDef.label} Category Lock.`
+                        );
                       }}
                       className="mt-1 h-4 w-4 accent-amber-500"
                     />

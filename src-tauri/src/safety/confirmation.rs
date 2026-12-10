@@ -103,10 +103,6 @@ const DELETION_KEYWORDS: &[&str] = &[
     "empty trash",
     "permanently",
     "axdelete",
-    "supprimer",
-    "effacer",
-    "löschen",
-    "eliminar",
     "حذف",
     "مسح",
     "سلة المهملات",
@@ -124,9 +120,6 @@ const MESSAGING_KEYWORDS: &[&str] = &[
     "reply",
     "call",
     "dial",
-    "envoyer",
-    "enviar",
-    "senden",
     "ارسال",
     "إرسال",
     "نشر",
@@ -165,9 +158,6 @@ const COMPUTER_USE_SENSITIVE_KEYWORDS: &[&str] = &[
     "approve",
     "confirm",
     "grant",
-    "pagar",
-    "payer",
-    "bezahlen",
     "دفع",
     "شراء",
     "تحويل",
@@ -175,6 +165,52 @@ const COMPUTER_USE_SENSITIVE_KEYWORDS: &[&str] = &[
     "تأكيد",
     "تاكيد",
 ];
+
+fn active_system_language_code() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(output) = std::process::Command::new("/usr/bin/defaults")
+            .args(["read", "-g", "AppleLanguages"])
+            .output()
+        {
+            if output.status.success() {
+                let raw = String::from_utf8_lossy(&output.stdout);
+                for line in raw.lines() {
+                    let trimmed = line.trim().trim_matches(|c| c == '"' || c == ',' || c == '(' || c == ')');
+                    if !trimmed.is_empty() {
+                        if let Some(code) = trimmed.split(['-', '_']).next() {
+                            return Some(code.to_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::env::var("LANG")
+        .ok()
+        .and_then(|v| v.split(['.', '_', '-']).next().map(str::to_lowercase))
+}
+
+fn active_locale_extra_keywords() -> &'static [(CategoryLock, &'static [&'static str], &'static str)] {
+    match active_system_language_code().as_deref() {
+        Some("fr") => &[
+            (CategoryLock::FileDeletion, &["supprimer", "effacer", "corbeille"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["envoyer", "publier"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["payer", "acheter", "confirmer"], "sensitive GUI authorization or transaction action"),
+        ],
+        Some("de") => &[
+            (CategoryLock::FileDeletion, &["löschen", "entfernen", "papierkorb"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["senden", "veröffentlichen"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["bezahlen", "kaufen", "bestätigen"], "sensitive GUI authorization or transaction action"),
+        ],
+        Some("es") => &[
+            (CategoryLock::FileDeletion, &["eliminar", "borrar", "papelera"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["enviar", "publicar"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["pagar", "comprar", "confirmar"], "sensitive GUI authorization or transaction action"),
+        ],
+        _ => &[],
+    }
+}
 
 fn contains_keyword(haystack: &str, keywords: &[&str]) -> bool {
     keywords.iter().any(|kw| haystack.contains(kw))
@@ -203,7 +239,10 @@ fn classify_keywords(lowered_label: &str) -> Option<(CategoryLock, &'static str)
             "sensitive GUI authorization or transaction action",
         ),
     ];
-    for (category, keywords, reason) in RULES {
+    for (category, keywords, reason) in RULES
+        .iter()
+        .chain(active_locale_extra_keywords().iter())
+    {
         if contains_keyword(lowered_label, keywords) {
             return Some((*category, *reason));
         }
@@ -220,7 +259,7 @@ fn is_read_only_message_op(op_lower: &str) -> bool {
 
 fn is_return_key(key: &str) -> bool {
     matches!(
-        key.trim().to_ascii_lowercase().as_str(),
+        key.trim().to_lowercase().as_str(),
         "return" | "enter" | "kp_enter" | "\r" | "\n"
     )
 }
@@ -248,13 +287,13 @@ pub fn classify_action_risk(target: &SensitiveActionTarget) -> ActionRisk {
             element_label,
             element_role,
         } => {
-            let lowered = element_label.trim().to_ascii_lowercase();
+            let lowered = element_label.trim().to_lowercase();
             // Do not gate benign dismissal controls like "Cancel" / "إلغاء"
             if matches!(lowered.as_str(), "cancel" | "back" | "close" | "إلغاء" | "الغاء" | "رجوع")
             {
                 return ActionRisk::Safe;
             }
-            let combined = format!("{lowered} {}", element_role.trim().to_ascii_lowercase());
+            let combined = format!("{lowered} {}", element_role.trim().to_lowercase());
             if let Some((category, reason)) = classify_keywords(&combined) {
                 return ActionRisk::Sensitive {
                     category,
@@ -268,10 +307,10 @@ pub fn classify_action_risk(target: &SensitiveActionTarget) -> ActionRisk {
             operation,
             target_summary,
         } => {
-            let tool = name.trim().to_ascii_lowercase();
+            let tool = name.trim().to_lowercase();
             let op = operation
                 .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase())
+                .map(|s| s.trim().to_lowercase())
                 .unwrap_or_default();
 
             match tool.as_str() {
@@ -294,7 +333,7 @@ pub fn classify_action_risk(target: &SensitiveActionTarget) -> ActionRisk {
                     }
                 }
                 "set_system_setting" => {
-                    let combined = format!("{op} {}", target_summary.to_ascii_lowercase());
+                    let combined = format!("{op} {}", target_summary.to_lowercase());
                     if contains_keyword(&combined, SYSTEM_SECURITY_KEYWORDS) {
                         ActionRisk::Sensitive {
                             category: CategoryLock::SystemAndSecurity,
@@ -305,7 +344,7 @@ pub fn classify_action_risk(target: &SensitiveActionTarget) -> ActionRisk {
                     }
                 }
                 "computer_use" => {
-                    let combined = format!("{op} {}", target_summary.to_ascii_lowercase());
+                    let combined = format!("{op} {}", target_summary.to_lowercase());
                     if let Some((category, reason)) = classify_keywords(&combined) {
                         ActionRisk::Sensitive {
                             category,
@@ -340,7 +379,7 @@ pub enum SpokenConfirmationIntent {
 /// Classifies spoken EN/AR confirmation phrases so explicit rejections ("no", "cancel",
 /// "لا", "إلغاء") cancel the Confirmation Gate even when voiceprint matches Strict Threshold.
 pub fn classify_spoken_confirmation_intent(transcript: &str) -> SpokenConfirmationIntent {
-    let norm = transcript.trim().to_ascii_lowercase();
+    let norm = transcript.trim().to_lowercase();
     let reject_terms = [
         "no", "cancel", "stop", "abort", "reject", "deny", "don't", "dont", "never mind",
         "لا", "إلغاء", "الغاء", "الغي", "قف", "توقف", "رفض", "ارفض",
@@ -820,6 +859,27 @@ mod tests {
             }),
             ActionRisk::Sensitive {
                 category: CategoryLock::FileDeletion,
+                ..
+            }
+        ));
+        assert!(matches!(
+            classify_action_risk(&SensitiveActionTarget::ComputerUseClick {
+                element_label: "Confirm".to_string(),
+                element_role: "AXDeleteButton".to_string(),
+            }),
+            ActionRisk::Sensitive {
+                category: CategoryLock::FileDeletion,
+                ..
+            }
+        ));
+        assert!(matches!(
+            classify_action_risk(&SensitiveActionTarget::Tool {
+                name: "computer_use".to_string(),
+                operation: None,
+                target_summary: "Buy subscription ($20)".to_string(),
+            }),
+            ActionRisk::Sensitive {
+                category: CategoryLock::ComputerUseSensitive,
                 ..
             }
         ));

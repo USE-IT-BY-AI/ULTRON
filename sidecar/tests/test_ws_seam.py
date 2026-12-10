@@ -2085,6 +2085,13 @@ def test_ws_ambiguous_targets_ask_at_most_one_clarifying_question_and_rankable_s
             {"channel": "imessage", "recipient": "Ahmed", "body": "Hello"},
         ),
     )
+    llm_stub.queue_response(
+        200,
+        _chat_tool_call_response(
+            "send_message",
+            {"channel": "imessage", "recipient": "Ahmed Hassan", "body": "Hello"},
+        ),
+    )
 
     pcm_b64 = base64.b64encode(_build_pcm16_samples(640)).decode("ascii")
     client = TestClient(app)
@@ -2233,7 +2240,8 @@ def test_ws_ambiguous_targets_ask_at_most_one_clarifying_question_and_rankable_s
             resolved_tail = _drain_audio_command(ws)
             res_resolved = next(m for m in resolved_tail if m.get("type") == "command.result")
             assert res_resolved["action"] == "tool_call"
-            assert res_resolved["chosen_target"] == "Ahmed Hassan"
+            assert res_resolved["tool_arguments"]["recipient"] == "Ahmed Hassan"
+            assert "Sent message to Ahmed Hassan" in res_resolved["reply"]
             assert res_resolved.get("needs_follow_up") is None
     finally:
         stt_stub.close()
@@ -2388,12 +2396,20 @@ def test_ws_llm_clarifying_question_enforces_at_most_one_question_and_rankable_s
         _chat_tool_call_response(
             "ask_clarifying_question",
             {
-                "question": "Delete report-2025.pdf or report-2026.pdf?",
-                "target_tool": "trash_file",
-                "is_safe_rankable": False,
+                "question": "Create reminder on Personal or Work list?",
+                "target_tool": "calendar_and_reminders",
+                "is_safe_rankable": True,
                 "candidates": [
-                    {"label": "report-2025.pdf"},
-                    {"label": "report-2026.pdf"},
+                    {
+                        "label": "Personal",
+                        "score": 0.9,
+                        "arguments": {"operation": "create", "title": "Pay rent"},
+                    },
+                    {
+                        "label": "Work",
+                        "score": 0.4,
+                        "arguments": {"operation": "create", "title": "Pay rent"},
+                    },
                 ],
             },
         ),
@@ -2411,6 +2427,7 @@ def test_ws_llm_clarifying_question_enforces_at_most_one_question_and_rankable_s
             ws.send_json(
                 {
                     "type": "config.sync",
+                    "capabilities": {"os_tool_bridge": True},
                     "fast_router": {
                         "provider": "custom",
                         "model": "router-fast-v1",
@@ -2427,30 +2444,70 @@ def test_ws_llm_clarifying_question_enforces_at_most_one_question_and_rankable_s
             )
             assert ws.receive_json() == {"type": "config.synced"}
 
+            # 1) Rankable Safe with os_tool_bridge enabled preserves Chosen announcement
             ws.send_json({"type": "command.execute", "id": "cmd-llm-safe", "text": "Open Notes"})
-            msgs_safe = [ws.receive_json() for _ in range(5)]
+            assert ws.receive_json()["state"] == "listening"
+            assert ws.receive_json()["state"] == "thinking"
+            req_open = ws.receive_json()
+            assert req_open["type"] == "os.tool_request"
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": req_open["request_id"],
+                    "status": "executed",
+                    "summary": "Opened Notes",
+                }
+            )
+            msgs_safe = [ws.receive_json() for _ in range(3)]
             res_safe = next(m for m in msgs_safe if m["type"] == "command.result")
             assert res_safe["action"] == "tool_call"
             assert res_safe["tool_name"] == "open_application"
             assert res_safe["chosen_target"] == "Notes (Personal)"
             assert "Notes (Personal)" in res_safe["reply"]
 
+            # 2) Mutating calendar_and_reminders(create) asks Clarifying Question even if flagged rankable
             ws.send_json(
-                {"type": "command.execute", "id": "cmd-llm-c1", "text": "Delete report"}
+                {"type": "command.execute", "id": "cmd-llm-c1", "text": "Add reminder Pay rent"}
             )
             msgs_c1 = [ws.receive_json() for _ in range(5)]
             res_c1 = next(m for m in msgs_c1 if m["type"] == "command.result")
             assert res_c1["action"] == "clarifying_question"
             assert res_c1["needs_follow_up"] is True
 
+            # 3) Follow-up rejected by Confirmation Gate still clears stale pending_clarification & logs verified_strict if confirmed via voice vs rejected
             ws.send_json(
-                {"type": "command.execute", "id": "cmd-llm-c2", "text": "report-2026.pdf"}
+                {
+                    "type": "command.execute",
+                    "id": "cmd-llm-c2",
+                    "text": "report-2026.pdf",
+                    "voiceprint_status": "verified_standard",
+                }
             )
-            msgs_c2 = [ws.receive_json() for _ in range(5)]
+            assert ws.receive_json()["state"] == "listening"
+            assert ws.receive_json()["state"] == "thinking"
+            req_trash = ws.receive_json()
+            assert req_trash["type"] == "os.tool_request"
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": req_trash["request_id"],
+                    "status": "executed",
+                    "summary": "Moved report-2026.pdf to Trash",
+                    "confirmed_by": "voice",
+                }
+            )
+            msgs_c2 = [ws.receive_json() for _ in range(3)]
             res_c2 = next(m for m in msgs_c2 if m["type"] == "command.result")
             assert res_c2["action"] == "tool_call"
-            assert res_c2["tool_name"] == "trash_file"
             assert res_c2.get("needs_follow_up") is None
+
+            ws.send_json({"type": "session.status"})
+            sess = ws.receive_json()
+            assert sess["has_pending_clarification"] is False
+
+            ws.send_json({"type": "audit.query", "id": "q-strict", "tool_name": "trash_file"})
+            q_strict = ws.receive_json()
+            assert q_strict["entries"][0]["voiceprint_status"] == "verified_strict"
     finally:
         llm_stub.close()
 

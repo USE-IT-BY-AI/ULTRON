@@ -102,9 +102,6 @@ def test_audit_log_redacts_secrets_and_binary_enforces_append_only_and_supports_
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute("DELETE FROM audit_log WHERE cmd_id = 'cmd-1'")
 
-    with pytest.raises(PermissionError):
-        store.purge_audit_entries(scope="all", owner_authorized=False)
-
     # Search and filter
     filtered = store.query_audit_entries(
         search="draft",
@@ -119,7 +116,6 @@ def test_audit_log_redacts_secrets_and_binary_enforces_append_only_and_supports_
         scope="date_range",
         start_at="2023-11-14",
         end_at="2023-11-14",
-        owner_authorized=True,
     )
     assert deleted_range == 1
     remaining_after_range = store.query_audit_entries()
@@ -127,7 +123,7 @@ def test_audit_log_redacts_secrets_and_binary_enforces_append_only_and_supports_
     assert remaining_after_range.entries[0].cmd_id == "cmd-2"
 
     # Owner complete purge
-    deleted_all = store.purge_audit_entries(scope="all", owner_authorized=True)
+    deleted_all = store.purge_audit_entries(scope="all")
     assert deleted_all == 1
     assert store.query_audit_entries().total_count == 0
 

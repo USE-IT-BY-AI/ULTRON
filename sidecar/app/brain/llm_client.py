@@ -5,7 +5,7 @@ from typing import Literal
 
 import httpx
 
-from app.memory.store import PendingClarification, SessionTurn
+from app.memory.store import ClarificationCandidate, PendingClarification, SessionTurn
 from app.speech.http_utils import is_valid_http_url, sanitize_secret
 from app.tools.registry import ToolRegistry
 
@@ -41,16 +41,25 @@ ROUTING AND TOOL RULES:
 - If no tool is needed, reply concisely in the dominant language of the Owner's Command (use simplified Modern Standard Arabic for Arabic replies)."""
 
 _CLARIFY_VIRTUAL_TOOL_NAME = "ask_clarifying_question"
-_SAFE_RANKABLE_TOOLS = frozenset(
+_SAFE_ALWAYS_TOOLS = frozenset(
     {
         "open_application",
         "search_files",
         "open_url",
         "manage_window",
         "media_control",
-        "calendar_and_reminders",
     }
 )
+_READ_ONLY_CALENDAR_OPS = frozenset({"list", "query", "search", "get", "read", "show", "check"})
+
+
+def _is_safe_rankable_tool(tool_name: str, args: dict[str, object] | None) -> bool:
+    if tool_name in _SAFE_ALWAYS_TOOLS:
+        return True
+    if tool_name == "calendar_and_reminders" and isinstance(args, dict):
+        op = str(args.get("operation") or "").strip().lower()
+        return op in _READ_ONLY_CALENDAR_OPS
+    return False
 _CLARIFY_VIRTUAL_TOOL_SCHEMA: dict[str, object] = {
     "type": "function",
     "function": {
@@ -278,11 +287,7 @@ def _build_conversation_messages(
             messages.append({"role": "assistant", "content": assistant_summary})
 
     if pending_clarification is not None:
-        candidate_labels = ", ".join(
-            str(c.get("label", ""))
-            for c in pending_clarification.candidates
-            if c.get("label")
-        )
+        candidate_labels = ", ".join(c.label for c in pending_clarification.candidates)
         messages.append(
             {
                 "role": "system",
@@ -301,19 +306,11 @@ def _build_conversation_messages(
 
 
 def _pick_top_candidate(
-    candidates: Sequence[dict[str, object]],
-) -> dict[str, object] | None:
+    candidates: Sequence[ClarificationCandidate],
+) -> ClarificationCandidate | None:
     if not candidates:
         return None
-    best = candidates[0]
-    best_score = float(best.get("score", 0.0) or 0.0) if isinstance(best.get("score"), (int, float)) else 0.0
-    for cand in candidates[1:]:
-        raw_score = cand.get("score")
-        score = float(raw_score) if isinstance(raw_score, (int, float)) else 0.0
-        if score > best_score:
-            best = cand
-            best_score = score
-    return best
+    return max(candidates, key=lambda cand: cand.score)
 
 
 def _decode_raw_args(raw_args: object) -> dict[str, object]:
@@ -422,6 +419,32 @@ class BrainClient:
         )
 
 
+def _build_candidate_tool_decision(
+    top: ClarificationCandidate,
+    tool_def: object,
+    *,
+    reply_prefix: str,
+) -> RouterDecision:
+    cand_args = dict(top.arguments) if isinstance(top.arguments, dict) else {}
+    tool_name = getattr(tool_def, "name")
+    tool_tier = getattr(tool_def, "tier")
+    step = ToolCallStep(
+        tool_name=tool_name,
+        tool_arguments=cand_args,
+        tool_tier=tool_tier,
+    )
+    return RouterDecision(
+        kind="tool_call",
+        reply=f"{reply_prefix}: {top.label}.",
+        slot_used="fast_router",
+        tool_name=step.tool_name,
+        tool_arguments=step.tool_arguments,
+        tool_tier=step.tool_tier,
+        tool_steps=(step,),
+        chosen_target=top.label,
+    )
+
+
 def _handle_clarify_virtual_call(
     *,
     command_text: str,
@@ -432,8 +455,12 @@ def _handle_clarify_virtual_call(
     parsed = _decode_raw_args(raw_args)
     question = str(parsed.get("question") or "").strip() or "Which option do you mean?"
     raw_candidates = parsed.get("candidates")
-    candidates: list[dict[str, object]] = (
-        [c for c in raw_candidates if isinstance(c, dict)]
+    candidates: list[ClarificationCandidate] = (
+        [
+            c
+            for raw_c in raw_candidates
+            if (c := ClarificationCandidate.from_raw(raw_c)) is not None
+        ]
         if isinstance(raw_candidates, list)
         else []
     )
@@ -442,56 +469,23 @@ def _handle_clarify_virtual_call(
     tool_def = tools.get(target_tool) if target_tool else None
 
     # Rankable Safe targets execute top candidate directly and state which target was chosen.
+    top = _pick_top_candidate(candidates)
     if (
         is_safe_rankable
         and tool_def is not None
-        and target_tool in _SAFE_RANKABLE_TOOLS
-        and candidates
+        and top is not None
+        and _is_safe_rankable_tool(tool_def.name, top.arguments)
     ):
-        top = _pick_top_candidate(candidates)
-        if top is not None:
-            top_label = str(top.get("label") or "").strip()
-            raw_cand_args = top.get("arguments")
-            cand_args = dict(raw_cand_args) if isinstance(raw_cand_args, dict) else {}
-            step = ToolCallStep(
-                tool_name=tool_def.name,
-                tool_arguments=cand_args,
-                tool_tier=tool_def.tier,
-            )
-            return RouterDecision(
-                kind="tool_call",
-                reply=f"Chosen top match: {top_label}.",
-                slot_used="fast_router",
-                tool_name=step.tool_name,
-                tool_arguments=step.tool_arguments,
-                tool_tier=step.tool_tier,
-                tool_steps=(step,),
-                chosen_target=top_label or None,
-            )
+        return _build_candidate_tool_decision(
+            top, tool_def, reply_prefix="Chosen top match"
+        )
 
     # At most one Clarifying Question is permitted for a command.
     if pending_clarification is not None:
-        if tool_def is not None and candidates:
-            top = _pick_top_candidate(candidates)
-            if top is not None:
-                top_label = str(top.get("label") or "").strip()
-                raw_cand_args = top.get("arguments")
-                cand_args = dict(raw_cand_args) if isinstance(raw_cand_args, dict) else {}
-                step = ToolCallStep(
-                    tool_name=tool_def.name,
-                    tool_arguments=cand_args,
-                    tool_tier=tool_def.tier,
-                )
-                return RouterDecision(
-                    kind="tool_call",
-                    reply=f"Proceeding with {top_label}.",
-                    slot_used="fast_router",
-                    tool_name=step.tool_name,
-                    tool_arguments=step.tool_arguments,
-                    tool_tier=step.tool_tier,
-                    tool_steps=(step,),
-                    chosen_target=top_label or None,
-                )
+        if tool_def is not None and top is not None:
+            return _build_candidate_tool_decision(
+                top, tool_def, reply_prefix="Proceeding with"
+            )
         return RouterDecision(
             kind="reply",
             reply="Please repeat the exact target you want to use.",

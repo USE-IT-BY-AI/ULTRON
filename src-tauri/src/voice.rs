@@ -13,6 +13,7 @@ use crate::audio::voiceprint::{
 use crate::audio::wakeword::{NoopWakeWordDetector, OpenWakeWordDetector, WakeWordDetector};
 use crate::audio::{AudioError, PostVadAudioBuffer};
 use crate::host::{NoopAudioCaptureController, UltronHost};
+use crate::settings::audit::AuditAppendRequest;
 #[cfg(target_os = "macos")]
 use crate::safety::iohid::MacOsIoHidAdapter;
 use crate::safety::kill_switch::KillSwitchMonitor;
@@ -277,7 +278,23 @@ impl VoicePipeline {
                                                 Some("verified_standard"),
                                             );
                                         }
-                                        _ => {
+                                        Err(_) | Ok(_) => {
+                                            let failed_score = match outcome {
+                                                Ok(v) => Some(f64::from(v.score)),
+                                                Err(_) => None,
+                                            };
+                                            dispatch_host.record_audit_event(AuditAppendRequest {
+                                                cmd_id: "wake_word_rejected".to_string(),
+                                                command_text: "[voiceprint_rejected]".to_string(),
+                                                voiceprint_status: "failed".to_string(),
+                                                voiceprint_score: failed_score,
+                                                handled_by: "voiceprint_gate".to_string(),
+                                                action: "voiceprint_check".to_string(),
+                                                outcome: "rejected".to_string(),
+                                                reply_text: "Voiceprint below Standard Threshold."
+                                                    .to_string(),
+                                                error_code: None,
+                                            });
                                             let (_count, hit_limit) =
                                                 dispatch_voiceprint.record_failure();
                                             dispatch_voiceprint.release_on_standby();

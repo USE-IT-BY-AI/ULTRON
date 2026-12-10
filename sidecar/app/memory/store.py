@@ -120,14 +120,43 @@ class SessionTurn:
 
 
 @dataclass(frozen=True)
+class ClarificationCandidate:
+    label: str
+    score: float = 0.0
+    arguments: dict[str, object] | None = None
+
+    @classmethod
+    def from_raw(cls, raw: object) -> "ClarificationCandidate | None":
+        if not isinstance(raw, dict):
+            return None
+        label = str(raw.get("label") or "").strip()
+        if not label:
+            return None
+        raw_score = raw.get("score")
+        score = (
+            float(raw_score)
+            if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool)
+            else 0.0
+        )
+        raw_args = raw.get("arguments")
+        args = dict(raw_args) if isinstance(raw_args, dict) else None
+        return cls(label=label, score=score, arguments=args)
+
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {"label": self.label, "score": self.score}
+        if self.arguments is not None:
+            payload["arguments"] = self.arguments
+        return payload
+
+
+@dataclass(frozen=True)
 class PendingClarification:
     original_command: str
     question: str
-    candidates: tuple[dict[str, object], ...]
+    candidates: tuple[ClarificationCandidate, ...]
     tool_name: str | None = None
     tool_arguments: dict[str, object] | None = None
     language: str = "en"
-    clarification_count: int = 1
     created_at_ms: int = 0
 
 
@@ -286,13 +315,12 @@ class MemoryStore:
         self,
         conn: sqlite3.Connection,
         *,
-        session_key: str,
         idle_timeout_seconds: float,
         now_ms: int,
     ) -> bool:
         row = conn.execute(
             "SELECT last_activity_ms FROM session_state WHERE session_key = ?",
-            (session_key,),
+            (_DEFAULT_SESSION_KEY,),
         ).fetchone()
         if row is None:
             return False
@@ -301,11 +329,11 @@ class MemoryStore:
         if timeout_ms == 0 or elapsed_ms > timeout_ms:
             conn.execute(
                 "DELETE FROM session_turns WHERE session_key = ?",
-                (session_key,),
+                (_DEFAULT_SESSION_KEY,),
             )
             conn.execute(
                 "DELETE FROM session_state WHERE session_key = ?",
-                (session_key,),
+                (_DEFAULT_SESSION_KEY,),
             )
             return True
         return False
@@ -314,13 +342,11 @@ class MemoryStore:
         self,
         *,
         idle_timeout_seconds: float = DEFAULT_SESSION_TIMEOUT_SECONDS,
-        session_key: str = _DEFAULT_SESSION_KEY,
     ) -> list[SessionTurn]:
         now_ms = self._clock_ms()
         with self._lock, self._connect() as conn:
             expired = self._expire_if_idle_conn(
                 conn,
-                session_key=session_key,
                 idle_timeout_seconds=idle_timeout_seconds,
                 now_ms=now_ms,
             )
@@ -335,7 +361,7 @@ class MemoryStore:
                 ORDER BY id DESC
                 LIMIT ?
                 """,
-                (session_key, MAX_SESSION_TURNS),
+                (_DEFAULT_SESSION_KEY, MAX_SESSION_TURNS),
             ).fetchall()
         return [
             SessionTurn(
@@ -358,7 +384,6 @@ class MemoryStore:
         tool_name: str | None = None,
         target_summary: str | None = None,
         idle_timeout_seconds: float = DEFAULT_SESSION_TIMEOUT_SECONDS,
-        session_key: str = _DEFAULT_SESSION_KEY,
     ) -> None:
         now_ms = self._clock_ms()
         clean_cmd = sanitize_audit_text(command_text)
@@ -367,7 +392,6 @@ class MemoryStore:
         with self._lock, self._connect() as conn:
             self._expire_if_idle_conn(
                 conn,
-                session_key=session_key,
                 idle_timeout_seconds=idle_timeout_seconds,
                 now_ms=now_ms,
             )
@@ -378,7 +402,7 @@ class MemoryStore:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    session_key,
+                    _DEFAULT_SESSION_KEY,
                     cmd_id,
                     clean_cmd,
                     clean_reply,
@@ -398,7 +422,7 @@ class MemoryStore:
                       LIMIT ?
                   )
                 """,
-                (session_key, session_key, MAX_SESSION_TURNS),
+                (_DEFAULT_SESSION_KEY, _DEFAULT_SESSION_KEY, MAX_SESSION_TURNS),
             )
             conn.execute(
                 """
@@ -406,7 +430,7 @@ class MemoryStore:
                 VALUES (?, ?, NULL)
                 ON CONFLICT(session_key) DO UPDATE SET last_activity_ms = excluded.last_activity_ms
                 """,
-                (session_key, now_ms),
+                (_DEFAULT_SESSION_KEY, now_ms),
             )
             conn.commit()
 
@@ -415,7 +439,6 @@ class MemoryStore:
         clarification: PendingClarification | None,
         *,
         idle_timeout_seconds: float = DEFAULT_SESSION_TIMEOUT_SECONDS,
-        session_key: str = _DEFAULT_SESSION_KEY,
     ) -> None:
         now_ms = self._clock_ms()
         serialized = (
@@ -423,11 +446,10 @@ class MemoryStore:
                 {
                     "original_command": sanitize_audit_text(clarification.original_command),
                     "question": sanitize_audit_text(clarification.question),
-                    "candidates": list(clarification.candidates),
+                    "candidates": [c.to_dict() for c in clarification.candidates],
                     "tool_name": clarification.tool_name,
                     "tool_arguments": clarification.tool_arguments,
                     "language": clarification.language,
-                    "clarification_count": clarification.clarification_count,
                     "created_at_ms": clarification.created_at_ms or now_ms,
                 }
             )
@@ -437,7 +459,6 @@ class MemoryStore:
         with self._lock, self._connect() as conn:
             self._expire_if_idle_conn(
                 conn,
-                session_key=session_key,
                 idle_timeout_seconds=idle_timeout_seconds,
                 now_ms=now_ms,
             )
@@ -449,7 +470,7 @@ class MemoryStore:
                     last_activity_ms = excluded.last_activity_ms,
                     pending_clarification_json = excluded.pending_clarification_json
                 """,
-                (session_key, now_ms, serialized),
+                (_DEFAULT_SESSION_KEY, now_ms, serialized),
             )
             conn.commit()
 
@@ -457,13 +478,11 @@ class MemoryStore:
         self,
         *,
         idle_timeout_seconds: float = DEFAULT_SESSION_TIMEOUT_SECONDS,
-        session_key: str = _DEFAULT_SESSION_KEY,
     ) -> PendingClarification | None:
         now_ms = self._clock_ms()
         with self._lock, self._connect() as conn:
             expired = self._expire_if_idle_conn(
                 conn,
-                session_key=session_key,
                 idle_timeout_seconds=idle_timeout_seconds,
                 now_ms=now_ms,
             )
@@ -472,26 +491,30 @@ class MemoryStore:
                 return None
             row = conn.execute(
                 "SELECT pending_clarification_json FROM session_state WHERE session_key = ?",
-                (session_key,),
+                (_DEFAULT_SESSION_KEY,),
             ).fetchone()
         if row is None or not row["pending_clarification_json"]:
             return None
         parsed = json.loads(str(row["pending_clarification_json"]))
+        cands = tuple(
+            c
+            for raw_c in (parsed.get("candidates") or ())
+            if (c := ClarificationCandidate.from_raw(raw_c)) is not None
+        )
         return PendingClarification(
             original_command=str(parsed.get("original_command", "")),
             question=str(parsed.get("question", "")),
-            candidates=tuple(parsed.get("candidates") or ()),
+            candidates=cands,
             tool_name=parsed.get("tool_name"),
             tool_arguments=parsed.get("tool_arguments"),
             language=str(parsed.get("language", "en")),
-            clarification_count=int(parsed.get("clarification_count", 1)),
             created_at_ms=int(parsed.get("created_at_ms", 0)),
         )
 
-    def clear_session_memory(self, *, session_key: str = _DEFAULT_SESSION_KEY) -> None:
+    def clear_session_memory(self) -> None:
         with self._lock, self._connect() as conn:
-            conn.execute("DELETE FROM session_turns WHERE session_key = ?", (session_key,))
-            conn.execute("DELETE FROM session_state WHERE session_key = ?", (session_key,))
+            conn.execute("DELETE FROM session_turns WHERE session_key = ?", (_DEFAULT_SESSION_KEY,))
+            conn.execute("DELETE FROM session_state WHERE session_key = ?", (_DEFAULT_SESSION_KEY,))
             conn.commit()
 
     def append_audit_entry(
@@ -573,6 +596,20 @@ class MemoryStore:
             error_code=sanitize_audit_text(error_code) if error_code else None,
         )
 
+    @staticmethod
+    def _append_date_range_clauses(
+        clauses: list[str],
+        params: list[object],
+        start_at: str | None,
+        end_at: str | None,
+    ) -> None:
+        if start_at and start_at.strip():
+            clauses.append("created_at_ms >= ?")
+            params.append(parse_iso_timestamp_ms(start_at, end_of_day_if_date=False))
+        if end_at and end_at.strip():
+            clauses.append("created_at_ms <= ?")
+            params.append(parse_iso_timestamp_ms(end_at, end_of_day_if_date=True))
+
     def query_audit_entries(
         self,
         *,
@@ -604,12 +641,7 @@ class MemoryStore:
         if tool_name and tool_name.strip():
             clauses.append("tool_name = ?")
             params.append(tool_name.strip())
-        if start_at and start_at.strip():
-            clauses.append("created_at_ms >= ?")
-            params.append(parse_iso_timestamp_ms(start_at, end_of_day_if_date=False))
-        if end_at and end_at.strip():
-            clauses.append("created_at_ms <= ?")
-            params.append(parse_iso_timestamp_ms(end_at, end_of_day_if_date=True))
+        self._append_date_range_clauses(clauses, params, start_at, end_at)
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         clamped_limit = max(1, min(limit, 500))
@@ -669,23 +701,14 @@ class MemoryStore:
         scope: AuditPurgeScope,
         start_at: str | None = None,
         end_at: str | None = None,
-        owner_authorized: bool = True,
     ) -> int:
-        if not owner_authorized:
-            raise PermissionError("Audit Log purge is restricted to Owner settings actions.")
-
         if scope == "all":
             where_sql = ""
             params: list[object] = []
         elif scope == "date_range":
             clauses: list[str] = []
             params = []
-            if start_at and start_at.strip():
-                clauses.append("created_at_ms >= ?")
-                params.append(parse_iso_timestamp_ms(start_at, end_of_day_if_date=False))
-            if end_at and end_at.strip():
-                clauses.append("created_at_ms <= ?")
-                params.append(parse_iso_timestamp_ms(end_at, end_of_day_if_date=True))
+            self._append_date_range_clauses(clauses, params, start_at, end_at)
             if not clauses:
                 raise ValueError(
                     "Date-range purge requires at least start_at or end_at."

@@ -27,6 +27,17 @@ def main(argv: list[str] | None = None) -> int:
     purge_p.add_argument("--start-at", default=None)
     purge_p.add_argument("--end-at", default=None)
 
+    append_p = sub.add_parser("append")
+    append_p.add_argument("--cmd-id", required=True)
+    append_p.add_argument("--command-text", required=True)
+    append_p.add_argument("--voiceprint-status", required=True)
+    append_p.add_argument("--voiceprint-score", type=float, default=None)
+    append_p.add_argument("--handled-by", required=True)
+    append_p.add_argument("--action", required=True)
+    append_p.add_argument("--outcome", required=True)
+    append_p.add_argument("--reply-text", default="")
+    append_p.add_argument("--error-code", default=None)
+
     args = parser.parse_args(argv)
     store = MemoryStore(db_path=args.db)
 
@@ -50,9 +61,23 @@ def main(argv: list[str] | None = None) -> int:
             scope=scope,
             start_at=args.start_at,
             end_at=args.end_at,
-            owner_authorized=True,
         )
         print(json.dumps({"deleted": deleted, "scope": scope}))
+        return 0
+
+    if args.subcommand == "append":
+        entry = store.append_audit_entry(
+            cmd_id=args.cmd_id,
+            command_text=args.command_text,
+            voiceprint_status=args.voiceprint_status,
+            voiceprint_score=args.voiceprint_score,
+            handled_by=args.handled_by,
+            action=args.action,
+            outcome=args.outcome,
+            reply_text=args.reply_text,
+            error_code=args.error_code,
+        )
+        print(json.dumps(entry.to_dict()))
         return 0
 
     return 1

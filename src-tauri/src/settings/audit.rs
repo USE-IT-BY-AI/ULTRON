@@ -80,10 +80,28 @@ pub struct AuditPurgeResult {
     pub deleted: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditAppendRequest {
+    pub cmd_id: String,
+    pub command_text: String,
+    pub voiceprint_status: String,
+    #[serde(default)]
+    pub voiceprint_score: Option<f64>,
+    pub handled_by: String,
+    pub action: String,
+    pub outcome: String,
+    pub reply_text: String,
+    #[serde(default)]
+    pub error_code: Option<String>,
+}
+
 /// Read/purge interface for the local SQLite Audit Log used by Settings without waking Sidecar.
 pub trait AuditLogStore: Send + Sync {
     fn query_entries(&self, query: &AuditLogQuery) -> Result<AuditLogPage, SettingsError>;
     fn purge_entries(&self, request: &AuditPurgeRequest) -> Result<AuditPurgeResult, SettingsError>;
+    fn append_entry(&self, _request: &AuditAppendRequest) -> Result<(), SettingsError> {
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -224,5 +242,35 @@ impl AuditLogStore for SidecarCliAuditStore {
         let stdout = self.run_cli(&args)?;
         serde_json::from_str::<AuditPurgeResult>(&stdout)
             .map_err(|e| SettingsError::Serialization(format!("failed to parse purge result: {e}")))
+    }
+
+    fn append_entry(&self, request: &AuditAppendRequest) -> Result<(), SettingsError> {
+        let mut args = vec![
+            "append".to_string(),
+            "--cmd-id".to_string(),
+            request.cmd_id.clone(),
+            "--command-text".to_string(),
+            request.command_text.clone(),
+            "--voiceprint-status".to_string(),
+            request.voiceprint_status.clone(),
+            "--handled-by".to_string(),
+            request.handled_by.clone(),
+            "--action".to_string(),
+            request.action.clone(),
+            "--outcome".to_string(),
+            request.outcome.clone(),
+            "--reply-text".to_string(),
+            request.reply_text.clone(),
+        ];
+        if let Some(score) = request.voiceprint_score {
+            args.push("--voiceprint-score".to_string());
+            args.push(score.to_string());
+        }
+        if let Some(err_code) = &request.error_code {
+            args.push("--error-code".to_string());
+            args.push(err_code.clone());
+        }
+        let _ = self.run_cli(&args)?;
+        Ok(())
     }
 }

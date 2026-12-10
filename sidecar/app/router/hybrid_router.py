@@ -263,57 +263,6 @@ class CommandOutcome:
         return payload
 
 
-_ORDINAL_INDICES: dict[str, int] = {
-    "1": 0,
-    "first": 0,
-    "one": 0,
-    "الاول": 0,
-    "اول": 0,
-    "2": 1,
-    "second": 1,
-    "two": 1,
-    "الثاني": 1,
-    "التاني": 1,
-    "تاني": 1,
-    "3": 2,
-    "third": 2,
-    "three": 2,
-    "الثالث": 2,
-    "التالت": 2,
-    "تالت": 2,
-}
-
-
-def _match_pending_clarification_candidate(
-    text: str, pending: PendingClarification
-) -> dict[str, object] | None:
-    if not pending.candidates or not pending.tool_name:
-        return None
-    normalized = _normalize_text(text)
-    if not normalized:
-        return None
-
-    # Exact or substring label match against provided candidates (with arguments).
-    for candidate in pending.candidates:
-        label = str(candidate.get("label") or "").strip()
-        cand_args = candidate.get("arguments")
-        if not label or not isinstance(cand_args, dict):
-            continue
-        norm_label = _normalize_text(label)
-        if norm_label and (norm_label == normalized or norm_label in normalized):
-            return candidate
-
-    tokens = normalized.split()
-    if len(tokens) <= 4:
-        for tok in tokens:
-            idx = _ORDINAL_INDICES.get(tok)
-            if idx is not None and 0 <= idx < len(pending.candidates):
-                candidate = pending.candidates[idx]
-                if isinstance(candidate.get("arguments"), dict):
-                    return candidate
-    return None
-
-
 class HybridRouter:
     """Routes Commands via Fast-Path first, then via the single litellm-core Router."""
 
@@ -345,41 +294,6 @@ class HybridRouter:
             )
 
         lang = detect_dominant_language(text, detected_language)
-
-        if pending_clarification is not None and pending_clarification.tool_name:
-            matched_candidate = _match_pending_clarification_candidate(
-                text, pending_clarification
-            )
-            tool_def = self._tools.get(pending_clarification.tool_name)
-            if matched_candidate is not None and tool_def is not None:
-                merged_args = dict(pending_clarification.tool_arguments or {})
-                raw_cand_args = matched_candidate.get("arguments")
-                if isinstance(raw_cand_args, dict):
-                    merged_args.update(raw_cand_args)
-                label = str(matched_candidate.get("label") or "").strip()
-                step = ToolCallStep(
-                    tool_name=tool_def.name,
-                    tool_arguments=merged_args,
-                    tool_tier=tool_def.tier,
-                )
-                reply = (
-                    f"تم اختيار {label}."
-                    if lang == "ar"
-                    else f"Selected {label}."
-                )
-                return CommandOutcome(
-                    handled_by="router",
-                    action="tool_call",
-                    language=lang,
-                    reply=reply,
-                    aborted=False,
-                    tool_name=step.tool_name,
-                    tool_arguments=step.tool_arguments,
-                    tool_tier=step.tool_tier,
-                    slot_used="session_clarification",
-                    tool_steps=(step,),
-                    chosen_target=label or None,
-                )
 
         try:
             decision = await self._brain.route_command(

@@ -13,7 +13,7 @@ import sys
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, status
 import uvicorn
 
-from app.brain.llm_client import BrainError, RuntimeLlmConfig, ToolCallStep, _pick_top_candidate
+from app.brain.llm_client import BrainError, RuntimeLlmConfig, ToolCallStep, pick_top_candidate
 from app.memory.store import (
     DEFAULT_SESSION_TIMEOUT_SECONDS,
     ClarificationCandidate,
@@ -290,20 +290,11 @@ class _WsSession:
             summary = str(response.get("summary") or label)
 
             if status_str == "ambiguous":
-                raw_candidates = response.get("candidates")
-                candidates = (
-                    [
-                        c
-                        for raw_c in raw_candidates
-                        if (c := ClarificationCandidate.from_raw(raw_c)) is not None
-                    ]
-                    if isinstance(raw_candidates, list)
-                    else []
-                )
+                candidates = list(ClarificationCandidate.parse_list(response.get("candidates")))
                 is_safe = bool(response.get("is_safe"))
                 rankable = bool(response.get("rankable"))
                 if is_safe and (rankable or pending_clarification is not None) and candidates:
-                    top = _pick_top_candidate(candidates)
+                    top = pick_top_candidate(candidates)
                     if top is not None:
                         top_label = top.label or label
                         cand_args = dict(args)
@@ -567,6 +558,12 @@ class _WsSession:
                 self._format_step_label(step) for step in outcome.tool_steps
             )
 
+        tool_name = outcome.tool_name
+        tool_tier = outcome.tool_tier
+        if len(outcome.tool_steps) > 1:
+            tool_name = ", ".join(dict.fromkeys(step.tool_name for step in outcome.tool_steps))
+            tool_tier = max(step.tool_tier for step in outcome.tool_steps)
+
         audit_outcome = self._derive_audit_outcome(outcome)
         self._memory.append_audit_entry(
             cmd_id=cmd_id,
@@ -575,8 +572,8 @@ class _WsSession:
             voiceprint_score=voiceprint_score,
             handled_by=outcome.handled_by,
             action=outcome.action,
-            tool_tier=outcome.tool_tier,
-            tool_name=outcome.tool_name,
+            tool_tier=tool_tier,
+            tool_name=tool_name,
             action_summary=target_summary,
             outcome=audit_outcome,
             reply_text=outcome.reply,
@@ -641,9 +638,6 @@ class _WsSession:
             "turn_count": len(turns),
             "has_pending_clarification": pending is not None,
         }
-
-    def clear_session(self) -> None:
-        self._memory.clear_session_memory()
 
     def query_audit_payload(self, payload: dict[str, object]) -> dict[str, object]:
         res = self._memory.query_audit_entries(
@@ -756,6 +750,19 @@ class _WsSession:
             voiceprint_score=item.voiceprint_score,
         )
         await self.send_state("acting", transcript=text, detail=outcome.reply)
+        if outcome.action == "clarifying_question":
+            audio = await self._try_synthesize_reply(
+                outcome.reply,
+                language=outcome.language,
+                force_local_piper=False,
+            )
+            if audio is not None:
+                outcome = replace(
+                    outcome,
+                    tts_engine=audio.engine,
+                    tts_fallback_used=audio.fallback_used,
+                )
+                await self.send_json(audio.to_ipc_payload(cmd_id, outcome.reply))
         await self.send_json(outcome.to_ipc_payload(cmd_id))
         await self.send_state("standby")
 
@@ -906,11 +913,6 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
             if msg_type == "session.status":
                 await session.send_json(session.get_session_status_payload())
-                continue
-
-            if msg_type == "session.clear":
-                session.clear_session()
-                await session.send_json({"type": "session.cleared"})
                 continue
 
             if msg_type == "audit.query":

@@ -142,6 +142,12 @@ class ClarificationCandidate:
         args = dict(raw_args) if isinstance(raw_args, dict) else None
         return cls(label=label, score=score, arguments=args)
 
+    @classmethod
+    def parse_list(cls, raw: object) -> tuple["ClarificationCandidate", ...]:
+        if not isinstance(raw, list):
+            return ()
+        return tuple(c for item in raw if (c := cls.from_raw(item)) is not None)
+
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {"label": self.label, "score": self.score}
         if self.arguments is not None:
@@ -178,6 +184,12 @@ class AuditLogEntry:
     reply_text: str
     error_code: str | None
 
+    @classmethod
+    def parse_list(cls, raw: object) -> tuple["ClarificationCandidate", ...]:
+        if not isinstance(raw, list):
+            return ()
+        return tuple(c for item in raw if (c := cls.from_raw(item)) is not None)
+
     def to_dict(self) -> dict[str, object]:
         return {
             "id": self.id,
@@ -202,6 +214,12 @@ class AuditLogEntry:
 class AuditQueryResult:
     entries: tuple[AuditLogEntry, ...]
     total_count: int
+
+    @classmethod
+    def parse_list(cls, raw: object) -> tuple["ClarificationCandidate", ...]:
+        if not isinstance(raw, list):
+            return ()
+        return tuple(c for item in raw if (c := cls.from_raw(item)) is not None)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -496,11 +514,7 @@ class MemoryStore:
         if row is None or not row["pending_clarification_json"]:
             return None
         parsed = json.loads(str(row["pending_clarification_json"]))
-        cands = tuple(
-            c
-            for raw_c in (parsed.get("candidates") or ())
-            if (c := ClarificationCandidate.from_raw(raw_c)) is not None
-        )
+        cands = ClarificationCandidate.parse_list(parsed.get("candidates"))
         return PendingClarification(
             original_command=str(parsed.get("original_command", "")),
             question=str(parsed.get("question", "")),

@@ -305,7 +305,7 @@ def _build_conversation_messages(
     return messages
 
 
-def _pick_top_candidate(
+def pick_top_candidate(
     candidates: Sequence[ClarificationCandidate],
 ) -> ClarificationCandidate | None:
     if not candidates:
@@ -455,21 +455,13 @@ def _handle_clarify_virtual_call(
     parsed = _decode_raw_args(raw_args)
     question = str(parsed.get("question") or "").strip() or "Which option do you mean?"
     raw_candidates = parsed.get("candidates")
-    candidates: list[ClarificationCandidate] = (
-        [
-            c
-            for raw_c in raw_candidates
-            if (c := ClarificationCandidate.from_raw(raw_c)) is not None
-        ]
-        if isinstance(raw_candidates, list)
-        else []
-    )
+    candidates = list(ClarificationCandidate.parse_list(parsed.get("candidates")))
     target_tool = str(parsed.get("target_tool") or "").strip() or None
     is_safe_rankable = bool(parsed.get("is_safe_rankable"))
     tool_def = tools.get(target_tool) if target_tool else None
 
     # Rankable Safe targets execute top candidate directly and state which target was chosen.
-    top = _pick_top_candidate(candidates)
+    top = pick_top_candidate(candidates)
     if (
         is_safe_rankable
         and tool_def is not None

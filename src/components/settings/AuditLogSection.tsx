@@ -250,11 +250,11 @@ export function AuditLogSection({
 
             <button
               type="button"
-              disabled={busy || auditPage.total_count === 0}
+              disabled={busy}
               onClick={() => handlePurge("all")}
               className="rounded-lg border border-red-500/40 bg-red-950/40 px-2.5 py-1 text-xs font-medium text-red-200 hover:bg-red-900/50 disabled:opacity-50"
             >
-              Purge All ({auditPage.total_count})
+              Purge All Logs
             </button>
           </div>
 

@@ -210,20 +210,30 @@ struct ReadyEvent {
 
 pub struct PythonSidecarLauncher {
     explicit: Option<(PathBuf, PathBuf)>,
+    memory_db_path: Option<PathBuf>,
 }
 
 impl PythonSidecarLauncher {
     pub fn new(sidecar_dir: PathBuf, python_bin: PathBuf) -> Self {
         Self {
             explicit: Some((sidecar_dir, python_bin)),
+            memory_db_path: None,
         }
     }
 
     pub fn lazy() -> Self {
-        Self { explicit: None }
+        Self {
+            explicit: None,
+            memory_db_path: None,
+        }
     }
 
-    fn discover_paths() -> Result<(PathBuf, PathBuf), SidecarError> {
+    pub fn with_memory_db_path(mut self, path: PathBuf) -> Self {
+        self.memory_db_path = Some(path);
+        self
+    }
+
+    pub fn discover_paths() -> Result<(PathBuf, PathBuf), SidecarError> {
         if let (Ok(dir), Ok(bin)) = (
             std::env::var("ULTRON_SIDECAR_DIR"),
             std::env::var("ULTRON_PYTHON_BIN"),
@@ -337,10 +347,14 @@ impl SidecarLauncher for PythonSidecarLauncher {
             None => Self::discover_paths()?,
         };
 
-        let mut child = Command::new(&python_bin)
-            .args(["-m", "app.main", "--port", "0"])
+        let mut cmd = Command::new(&python_bin);
+        cmd.args(["-m", "app.main", "--port", "0"])
             .current_dir(&sidecar_dir)
-            .env("ULTRON_IPC_TOKEN", token)
+            .env("ULTRON_IPC_TOKEN", token);
+        if let Some(db_path) = &self.memory_db_path {
+            cmd.env("ULTRON_MEMORY_DB_PATH", db_path);
+        }
+        let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -495,12 +509,22 @@ pub(crate) mod test_support {
     }
 
     pub fn dev_sidecar_launcher() -> PythonSidecarLauncher {
+        static NEXT_DB_SEQ: AtomicUsize = AtomicUsize::new(1);
         let sidecar_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .join("sidecar");
         let python_bin = sidecar_dir.join(".venv/bin/python");
-        PythonSidecarLauncher::new(sidecar_dir, python_bin)
+        let seq = NEXT_DB_SEQ.fetch_add(1, Ordering::SeqCst);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let test_db = std::env::temp_dir().join(format!(
+            "ultron-dev-sidecar-{}-{seq}-{nanos}.db",
+            std::process::id()
+        ));
+        PythonSidecarLauncher::new(sidecar_dir, python_bin).with_memory_db_path(test_db)
     }
 }
 

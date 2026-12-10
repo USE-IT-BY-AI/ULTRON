@@ -144,6 +144,10 @@ pub struct CommandResult {
     pub tts_engine: Option<String>,
     #[serde(default)]
     pub tts_fallback_used: Option<bool>,
+    #[serde(default)]
+    pub needs_follow_up: bool,
+    #[serde(default)]
+    pub chosen_target: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +275,7 @@ pub enum IpcOutbound {
         tts: Box<RuntimeTtsConfig>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         capabilities: Option<IpcCapabilities>,
+        session_timeout_seconds: u64,
     },
     #[serde(rename = "command.execute")]
     CommandExecute { id: String, text: String },
@@ -282,6 +287,8 @@ pub enum IpcOutbound {
         sample_rate: u32,
         channels: u8,
         voiceprint_score: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voiceprint_status: Option<String>,
     },
     #[serde(rename = "os.tool_response")]
     OsToolResponse(OsToolResponse),

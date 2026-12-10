@@ -1,3 +1,5 @@
+pub mod audit;
+
 use crate::keychain::{KeychainError, KeychainStore};
 use crate::safety::CategoryLocks;
 use serde::{Deserialize, Serialize};
@@ -5,6 +7,13 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+
+pub const DEFAULT_SESSION_TIMEOUT_SECONDS: u64 = 300;
+pub const MAX_SESSION_TIMEOUT_SECONDS: u64 = 86_400;
+
+fn default_session_timeout_seconds() -> u64 {
+    DEFAULT_SESSION_TIMEOUT_SECONDS
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -176,12 +185,27 @@ struct ByokPersistedSettings {
     category_locks: CategoryLocks,
     #[serde(default)]
     touch_id_enabled: bool,
+    #[serde(default = "default_session_timeout_seconds")]
+    session_timeout_seconds: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct SafetySettingsSnapshot {
     pub category_locks: CategoryLocks,
     pub touch_id_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemorySettingsSnapshot {
+    pub session_timeout_seconds: u64,
+}
+
+impl Default for MemorySettingsSnapshot {
+    fn default() -> Self {
+        Self {
+            session_timeout_seconds: DEFAULT_SESSION_TIMEOUT_SECONDS,
+        }
+    }
 }
 
 impl Default for ByokPersistedSettings {
@@ -202,6 +226,7 @@ impl Default for ByokPersistedSettings {
             tts: TtsConfig::default(),
             category_locks: CategoryLocks::default(),
             touch_id_enabled: false,
+            session_timeout_seconds: DEFAULT_SESSION_TIMEOUT_SECONDS,
         }
     }
 }
@@ -285,6 +310,8 @@ pub struct RuntimeConfig {
     pub vision_computer_use: RuntimeSlotConfig,
     pub stt: RuntimeSttConfig,
     pub tts: RuntimeTtsConfig,
+    #[serde(default = "default_session_timeout_seconds")]
+    pub session_timeout_seconds: u64,
 }
 
 impl fmt::Debug for RuntimeConfig {
@@ -294,6 +321,7 @@ impl fmt::Debug for RuntimeConfig {
             .field("vision_computer_use", &self.vision_computer_use)
             .field("stt", &self.stt)
             .field("tts", &self.tts)
+            .field("session_timeout_seconds", &self.session_timeout_seconds)
             .finish()
     }
 }
@@ -429,6 +457,15 @@ fn normalize_and_validate_tts(tts: TtsConfig) -> Result<TtsConfig, SettingsError
     })
 }
 
+fn normalize_and_validate_session_timeout(seconds: u64) -> Result<u64, SettingsError> {
+    if seconds > MAX_SESSION_TIMEOUT_SECONDS {
+        return Err(SettingsError::Validation(format!(
+            "Session timeout must be between 0 and {MAX_SESSION_TIMEOUT_SECONDS} seconds"
+        )));
+    }
+    Ok(seconds)
+}
+
 fn write_json_atomic(path: &Path, json: &str) -> Result<(), SettingsError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -468,6 +505,9 @@ impl ByokSettingsManager {
                 tts: normalize_and_validate_tts(parsed.tts)?,
                 category_locks: parsed.category_locks,
                 touch_id_enabled: parsed.touch_id_enabled,
+                session_timeout_seconds: normalize_and_validate_session_timeout(
+                    parsed.session_timeout_seconds,
+                )?,
             }
         } else {
             ByokPersistedSettings::default()
@@ -541,6 +581,7 @@ impl ByokSettingsManager {
             tts: guard.tts.clone(),
             category_locks: guard.category_locks.clone(),
             touch_id_enabled: guard.touch_id_enabled,
+            session_timeout_seconds: guard.session_timeout_seconds,
         };
         self.persist_and_snapshot(&mut guard, next)
     }
@@ -562,6 +603,7 @@ impl ByokSettingsManager {
             tts: normalized_tts,
             category_locks: guard.category_locks.clone(),
             touch_id_enabled: guard.touch_id_enabled,
+            session_timeout_seconds: guard.session_timeout_seconds,
         };
         self.persist_and_snapshot(&mut guard, next)
     }
@@ -587,9 +629,39 @@ impl ByokSettingsManager {
             tts: guard.tts.clone(),
             category_locks: safety.category_locks.clone(),
             touch_id_enabled: safety.touch_id_enabled,
+            session_timeout_seconds: guard.session_timeout_seconds,
         };
         self.persist_settings(&mut guard, next)?;
         Ok(safety)
+    }
+
+    pub fn get_memory_settings(&self) -> Result<MemorySettingsSnapshot, SettingsError> {
+        let guard = self.state.lock().map_err(|_| SettingsError::LockPoisoned)?;
+        Ok(MemorySettingsSnapshot {
+            session_timeout_seconds: guard.session_timeout_seconds,
+        })
+    }
+
+    pub fn update_memory_settings(
+        &self,
+        memory: MemorySettingsSnapshot,
+    ) -> Result<MemorySettingsSnapshot, SettingsError> {
+        let timeout = normalize_and_validate_session_timeout(memory.session_timeout_seconds)?;
+        let mut guard = self.state.lock().map_err(|_| SettingsError::LockPoisoned)?;
+        let next = ByokPersistedSettings {
+            version: guard.version,
+            fast_router: guard.fast_router.clone(),
+            vision_computer_use: guard.vision_computer_use.clone(),
+            stt: guard.stt.clone(),
+            tts: guard.tts.clone(),
+            category_locks: guard.category_locks.clone(),
+            touch_id_enabled: guard.touch_id_enabled,
+            session_timeout_seconds: timeout,
+        };
+        self.persist_settings(&mut guard, next)?;
+        Ok(MemorySettingsSnapshot {
+            session_timeout_seconds: timeout,
+        })
     }
 
     pub fn set_provider_api_key(
@@ -657,6 +729,7 @@ impl ByokSettingsManager {
                     model: guard.tts.model.clone(),
                     api_key: tts_key,
                 },
+                session_timeout_seconds: guard.session_timeout_seconds,
             },
         ))
     }
@@ -969,6 +1042,7 @@ mod tests {
                 model: Some("eleven_multilingual_v2".to_string()),
                 api_key: Some("el-super-secret-tts-000".to_string()),
             },
+            session_timeout_seconds: DEFAULT_SESSION_TIMEOUT_SECONDS,
         };
 
         let formatted = format!("{cfg:?}");
@@ -1008,6 +1082,41 @@ mod tests {
 
         next.touch_id_enabled = false;
         let _ = reloaded.update_safety_settings(next).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_settings_default_to_five_minutes_and_persist_with_validation() {
+        let dir = unique_temp_dir("memory-timeout");
+        let config_path = dir.join("byok_settings.json");
+
+        let (mgr, _) = new_test_manager(config_path.clone());
+        let defaults = mgr.get_memory_settings().expect("default memory settings");
+        assert_eq!(defaults.session_timeout_seconds, DEFAULT_SESSION_TIMEOUT_SECONDS);
+        assert_eq!(defaults.session_timeout_seconds, 300);
+
+        let err = mgr
+            .update_memory_settings(MemorySettingsSnapshot {
+                session_timeout_seconds: 90_000,
+            })
+            .expect_err("must reject excessive session timeout");
+        assert!(matches!(err, SettingsError::Validation(_)));
+
+        let saved = mgr
+            .update_memory_settings(MemorySettingsSnapshot {
+                session_timeout_seconds: 120,
+            })
+            .expect("update memory settings");
+        assert_eq!(saved.session_timeout_seconds, 120);
+
+        let (_rev, runtime) = mgr.resolve_runtime_config().expect("runtime config");
+        assert_eq!(runtime.session_timeout_seconds, 120);
+
+        let (reloaded, _) = new_test_manager(config_path);
+        assert_eq!(
+            reloaded.get_memory_settings().unwrap().session_timeout_seconds,
+            120
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

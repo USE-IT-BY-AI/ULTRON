@@ -13,6 +13,10 @@ use crate::safety::{
     GateOutcome, HidEventSource, LocalAuthenticationAuthenticator, PendingConfirmation,
     SpokenConfirmationIntent,
 };
+use crate::settings::audit::{
+    AuditLogPage, AuditLogQuery, AuditLogStore, AuditPurgeRequest, AuditPurgeResult,
+    NoopAuditLogStore,
+};
 use crate::settings::{ByokSettingsManager, SafetySettingsSnapshot, SettingsError};
 use crate::sidecar::{SidecarError, SidecarManager};
 use base64::Engine as _;
@@ -182,6 +186,7 @@ pub struct UltronHost {
     tool_executor: Mutex<Arc<dyn ToolExecutor>>,
     confirmation_announcer: Mutex<Arc<dyn ConfirmationAnnouncer>>,
     os_executor: Mutex<Option<Arc<OsExecutor>>>,
+    audit_store: Mutex<Arc<dyn AuditLogStore>>,
     settings: Option<Arc<ByokSettingsManager>>,
     synced_config_revision: Mutex<Option<u64>>,
     session_sender: Mutex<Option<Arc<dyn IpcSender>>>,
@@ -227,6 +232,7 @@ impl UltronHost {
             tool_executor: Mutex::new(Arc::new(NoopToolExecutor)),
             confirmation_announcer: Mutex::new(Arc::new(NoopConfirmationAnnouncer)),
             os_executor: Mutex::new(None),
+            audit_store: Mutex::new(Arc::new(NoopAuditLogStore)),
             settings: None,
             synced_config_revision: Mutex::new(None),
             session_sender: Mutex::new(None),
@@ -250,6 +256,31 @@ impl UltronHost {
     pub fn with_audio_output(mut self, audio_output: Arc<dyn AudioOutputAdapter>) -> Self {
         self.audio_output = audio_output;
         self
+    }
+
+    pub fn with_audit_store(self, store: Arc<dyn AuditLogStore>) -> Self {
+        if let Ok(mut guard) = self.audit_store.lock() {
+            *guard = store;
+        }
+        self
+    }
+
+    pub fn query_audit_logs(&self, query: &AuditLogQuery) -> Result<AuditLogPage, HostError> {
+        let store = self
+            .audit_store
+            .lock()
+            .map_err(|_| HostError::LockPoisoned)?
+            .clone();
+        Ok(store.query_entries(query)?)
+    }
+
+    pub fn purge_audit_logs(&self, request: &AuditPurgeRequest) -> Result<AuditPurgeResult, HostError> {
+        let store = self
+            .audit_store
+            .lock()
+            .map_err(|_| HostError::LockPoisoned)?
+            .clone();
+        Ok(store.purge_entries(request)?)
     }
 
     pub fn with_voiceprint_gate(self, gate: Arc<VoiceprintGate>) -> Self {
@@ -562,10 +593,19 @@ impl UltronHost {
     }
 
     pub fn issue_audio_command(&self, audio: PostVadAudioBuffer) -> Result<CommandResult, HostError> {
+        self.issue_audio_command_with_status(audio, None)
+    }
+
+    pub fn issue_audio_command_with_status(
+        &self,
+        audio: PostVadAudioBuffer,
+        voiceprint_status: Option<&str>,
+    ) -> Result<CommandResult, HostError> {
         let audio_base64 = base64::engine::general_purpose::STANDARD.encode(&audio.pcm_s16le);
         let sample_rate = audio.sample_rate;
         let channels = audio.channels;
         let voiceprint_score = audio.voiceprint_score;
+        let vp_status = voiceprint_status.map(str::to_string);
         self.execute_with_session(|cmd_id| IpcOutbound::AudioCommandStream {
             id: cmd_id.to_string(),
             audio_base64,
@@ -573,6 +613,7 @@ impl UltronHost {
             sample_rate,
             channels,
             voiceprint_score,
+            voiceprint_status: vp_status,
         })
     }
 
@@ -649,6 +690,8 @@ impl UltronHost {
                     transcript: None,
                     tts_engine: None,
                     tts_fallback_used: None,
+                    needs_follow_up: false,
+                    chosen_target: None,
                 });
             }
 
@@ -927,12 +970,12 @@ impl UltronHost {
         let wake_word_enrolled = self
             .voiceprint_gate()
             .is_some_and(|gate| gate.can_use_wake_word());
-        if reply_spoken
+        if (reply_spoken || result.needs_follow_up)
             && !result.aborted
             && result.action != "abort"
             && !self.is_aborted()
             && !self.is_paused()
-            && wake_word_enrolled
+            && (wake_word_enrolled || result.needs_follow_up)
             && self
                 .audio_capture_controller()
                 .begin_follow_up_window()
@@ -1146,6 +1189,7 @@ impl UltronHost {
             capabilities: Some(IpcCapabilities {
                 os_tool_bridge: true,
             }),
+            session_timeout_seconds: runtime_cfg.session_timeout_seconds,
         })?;
 
         loop {
@@ -1371,6 +1415,8 @@ mod tests {
             transcript: None,
             tts_engine: None,
             tts_fallback_used: None,
+            needs_follow_up: false,
+            chosen_target: None,
         }))));
     }
 
@@ -1431,6 +1477,8 @@ mod tests {
                             transcript: None,
                             tts_engine: None,
                             tts_fallback_used: None,
+                            needs_follow_up: false,
+                            chosen_target: None,
                         },
                     ))));
                     let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
@@ -1482,6 +1530,8 @@ mod tests {
                             transcript: Some("Who created you?".to_string()),
                             tts_engine: Some("piper".to_string()),
                             tts_fallback_used: Some(false),
+                            needs_follow_up: false,
+                            chosen_target: None,
                         },
                     ))));
                     let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
@@ -1979,6 +2029,8 @@ mod tests {
             transcript: None,
             tts_engine: None,
             tts_fallback_used: None,
+            needs_follow_up: false,
+            chosen_target: None,
         }))));
         let _ = inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(UiStateUpdate::new(
             UltronState::Standby,
@@ -2244,6 +2296,8 @@ mod tests {
             transcript: Some("افتح Safari".to_string()),
             tts_engine: Some("piper".to_string()),
             tts_fallback_used: Some(false),
+            needs_follow_up: false,
+            chosen_target: None,
         }))));
         let _ = inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(UiStateUpdate::new(
             UltronState::Standby,
@@ -3217,6 +3271,8 @@ mod tests {
                 transcript: None,
                 tts_engine: None,
                 tts_fallback_used: None,
+                needs_follow_up: false,
+                chosen_target: None,
             }))))
             .unwrap();
         let _ = handle.join().unwrap().unwrap();
@@ -3320,10 +3376,202 @@ mod tests {
                 transcript: None,
                 tts_engine: None,
                 tts_fallback_used: None,
+                needs_follow_up: false,
+                chosen_target: None,
             }))))
             .unwrap();
 
         let _ = handle2.join().unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[test]
+    fn clarifying_question_command_opens_follow_up_window_and_syncs_session_timeout() {
+        use crate::keychain::test_support::InMemoryKeychainAdapter;
+        use crate::settings::{ByokSettingsManager, MemorySettingsSnapshot};
+
+        struct RecordingFollowUpController {
+            follow_up_calls: AtomicUsize,
+        }
+
+        impl AudioCaptureController for RecordingFollowUpController {
+            fn set_paused(&self, _paused: bool) -> Result<(), AudioError> {
+                Ok(())
+            }
+            fn abort_capture(&self) {}
+            fn begin_follow_up_window(&self) -> Result<(), AudioError> {
+                self.follow_up_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cfg_dir = std::env::temp_dir().join(format!("ultron-host-clarify-{uniq}"));
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let settings = Arc::new(
+            ByokSettingsManager::load_or_default(
+                cfg_dir.join("byok_settings.json"),
+                crate::keychain::KeychainStore::new(Arc::new(InMemoryKeychainAdapter::new())),
+            )
+            .unwrap(),
+        );
+        settings
+            .update_memory_settings(MemorySettingsSnapshot {
+                session_timeout_seconds: 180,
+            })
+            .unwrap();
+
+        let (transport, inbound_tx, outbound) = FakeTransport::with_manual_channel();
+        let sidecar = SidecarManager::new(Arc::new(FakeLauncher::new()), Arc::new(FakeClock::new()));
+        let hud = Arc::new(FakeHudHost::new());
+        let capture = Arc::new(RecordingFollowUpController {
+            follow_up_calls: AtomicUsize::new(0),
+        });
+        let host = Arc::new(
+            UltronHost::new(sidecar, Arc::new(transport), hud.clone())
+                .with_settings(settings),
+        );
+        host.set_audio_capture_controller(capture.clone()).unwrap();
+
+        let cmd_host = host.clone();
+        let handle = std::thread::spawn(move || cmd_host.issue_command("Send message to Ahmed"));
+
+        let dl = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !outbound
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| matches!(m, IpcOutbound::ConfigSync { .. }))
+            && std::time::Instant::now() < dl
+        {
+            std::thread::yield_now();
+        }
+        let _ = inbound_tx.send(Ok(Some(IpcInbound::ConfigSynced)));
+
+        while !outbound
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| matches!(m, IpcOutbound::CommandExecute { .. }))
+            && std::time::Instant::now() < dl
+        {
+            std::thread::yield_now();
+        }
+        let cmd_id = outbound
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|m| match m {
+                IpcOutbound::CommandExecute { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .unwrap();
+
+        inbound_tx
+            .send(Ok(Some(IpcInbound::UiStateUpdate(UiStateUpdate::new(
+                UltronState::Standby,
+                "",
+                "",
+            )))))
+            .unwrap();
+        inbound_tx
+            .send(Ok(Some(IpcInbound::CommandResult(CommandResult {
+                id: cmd_id,
+                handled_by: "router".to_string(),
+                action: "clarifying_question".to_string(),
+                language: "en".to_string(),
+                reply: "Which Ahmed: Ahmed Ali or Ahmed Hassan?".to_string(),
+                aborted: false,
+                tool_name: Some("send_message".to_string()),
+                tool_arguments: None,
+                tool_tier: Some(2),
+                slot_used: Some("fast_router".to_string()),
+                error_code: None,
+                transcript: None,
+                tts_engine: None,
+                tts_fallback_used: None,
+                needs_follow_up: true,
+                chosen_target: None,
+            }))))
+            .unwrap();
+
+        let res = handle.join().unwrap().unwrap();
+        assert!(res.needs_follow_up);
+        assert_eq!(capture.follow_up_calls.load(Ordering::SeqCst), 1);
+
+        let sent = outbound.lock().unwrap();
+        assert!(matches!(
+            &sent[0],
+            IpcOutbound::ConfigSync {
+                session_timeout_seconds: 180,
+                ..
+            }
+        ));
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[test]
+    fn host_queries_and_purges_audit_logs_via_cli_without_spawning_sidecar() {
+        use crate::settings::audit::{
+            AuditLogQuery, AuditPurgeRequest, AuditPurgeScope, SidecarCliAuditStore,
+        };
+
+        let launcher = Arc::new(FakeLauncher::new());
+        let sidecar = SidecarManager::new(launcher.clone(), Arc::new(FakeClock::new()));
+        let hud = Arc::new(FakeHudHost::new());
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_dir = std::env::temp_dir().join(format!("ultron-audit-host-{uniq}"));
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let db_path = db_dir.join("ultron_memory.db");
+
+        let (sidecar_dir, python_bin) =
+            crate::sidecar::PythonSidecarLauncher::discover_paths().unwrap();
+        let seed = std::process::Command::new(&python_bin)
+            .args([
+                "-c",
+                "import sys; from app.memory.store import MemoryStore; s = MemoryStore(sys.argv[1]); s.append_audit_entry(cmd_id='cmd-r1', command_text='Open Notes', voiceprint_status='verified_standard', voiceprint_score=0.72, handled_by='router', action='tool_call', tool_tier=1, tool_name='open_application', action_summary='Notes', outcome='success', reply_text='Opened Notes.')",
+                db_path.to_str().unwrap(),
+            ])
+            .current_dir(&sidecar_dir)
+            .status()
+            .unwrap();
+        assert!(seed.success());
+
+        let host = UltronHost::new(sidecar, Arc::new(FakeTransport::auto()), hud).with_audit_store(
+            Arc::new(SidecarCliAuditStore::with_paths(
+                db_path,
+                sidecar_dir,
+                python_bin,
+            )),
+        );
+
+        let page = host
+            .query_audit_logs(&AuditLogQuery {
+                search: Some("Notes".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.total_count, 1);
+        assert_eq!(page.entries[0].cmd_id, "cmd-r1");
+        assert_eq!(page.entries[0].voiceprint_status, "verified_standard");
+
+        let purged = host
+            .purge_audit_logs(&AuditPurgeRequest {
+                scope: AuditPurgeScope::All,
+                start_at: None,
+                end_at: None,
+            })
+            .unwrap();
+        assert_eq!(purged.deleted, 1);
+        assert_eq!(launcher.spawn_count(), 0);
+
+        let _ = std::fs::remove_dir_all(&db_dir);
     }
 }

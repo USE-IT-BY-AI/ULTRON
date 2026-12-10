@@ -1,11 +1,15 @@
 import {
+  createDefaultMemorySettingsSnapshot,
   createDefaultSettingsSnapshot,
+  createEmptyAuditLogPage,
   getApiKeyProviders,
   getSupportedProviders,
   getSupportedSttProviders,
   getSupportedTtsProviders,
   isProviderKeyConfigured,
+  validateAuditPurge,
   validateDualSlots,
+  validateMemorySettingsConfig,
   validateSlotConfig,
   validateSpeechConfig,
   type LlmSlotConfig,
@@ -378,4 +382,160 @@ export async function runSettingsTests(): Promise<void> {
     "updates file_deletion Category Lock"
   );
   assertEqual(updatedSafety.touch_id_enabled, true, "enables Touch ID setting");
+
+  // 8. Session Memory timeout & Owner-purgeable Audit Log viewer
+  const defaultMem = createDefaultMemorySettingsSnapshot();
+  assertEqual(
+    defaultMem.session_timeout_seconds,
+    300,
+    "Session Memory idle timeout defaults to 300 seconds (5 minutes)"
+  );
+  assertEqual(
+    validateMemorySettingsConfig({ session_timeout_seconds: -5 }).valid,
+    false,
+    "rejects negative session timeout"
+  );
+  assertEqual(
+    validateMemorySettingsConfig({ session_timeout_seconds: 90_000 }).valid,
+    false,
+    "rejects session timeout exceeding 24h"
+  );
+  assertEqual(
+    validateAuditPurge({ scope: "date_range", start_at: "", end_at: "" }).valid,
+    false,
+    "date_range purge requires at least start_at or end_at"
+  );
+  assertEqual(
+    createEmptyAuditLogPage().total_count,
+    0,
+    "empty audit page starts at 0"
+  );
+
+  let memoryTimeout = 300;
+  let auditRows = [
+    {
+      id: 1,
+      created_at: "2026-12-09T10:00:00.000Z",
+      created_at_ms: 1765274400000,
+      cmd_id: "cmd-1",
+      command_text: "Open Safari",
+      voiceprint_status: "verified_standard",
+      voiceprint_score: 0.72,
+      handled_by: "router",
+      action: "tool_call",
+      tool_tier: 1,
+      tool_name: "open_application",
+      action_summary: "Safari",
+      outcome: "success",
+      reply_text: "Opened Safari.",
+      error_code: null,
+    },
+    {
+      id: 2,
+      created_at: "2026-12-10T10:00:00.000Z",
+      created_at_ms: 1765360800000,
+      cmd_id: "cmd-2",
+      command_text: "Send message to Ahmed",
+      voiceprint_status: "verified_strict",
+      voiceprint_score: 0.89,
+      handled_by: "router",
+      action: "clarifying_question",
+      tool_tier: 2,
+      tool_name: "send_message",
+      action_summary: "Ahmed",
+      outcome: "clarifying_question",
+      reply_text: "Which Ahmed: Ahmed Ali or Ahmed Hassan?",
+      error_code: null,
+    },
+  ];
+
+  const auditClient = createSettingsClient(
+    async <T>(command: string, args?: Record<string, unknown>) => {
+      if (command === "get_memory_settings") {
+        return { session_timeout_seconds: memoryTimeout } as T;
+      }
+      if (command === "update_memory_settings") {
+        const mem = args?.memory as { session_timeout_seconds: number };
+        memoryTimeout = mem.session_timeout_seconds;
+        return { session_timeout_seconds: memoryTimeout } as T;
+      }
+      if (command === "query_audit_logs") {
+        const query = (args?.query ?? {}) as Record<string, unknown>;
+        const search = String(query.search ?? "").toLowerCase();
+        const outcome = String(query.outcome ?? "");
+        const filtered = auditRows.filter((row) => {
+          if (search && !row.command_text.toLowerCase().includes(search)) {
+            return false;
+          }
+          if (outcome && row.outcome !== outcome) {
+            return false;
+          }
+          return true;
+        });
+        return { entries: filtered, total_count: filtered.length } as T;
+      }
+      if (command === "purge_audit_logs") {
+        const req = args?.request as {
+          scope: "all" | "date_range";
+          start_at?: string;
+          end_at?: string;
+        };
+        if (req.scope === "all") {
+          const deleted = auditRows.length;
+          auditRows = [];
+          return { scope: "all", deleted } as T;
+        }
+        const before = auditRows.length;
+        auditRows = auditRows.filter((row) => {
+          const day = row.created_at.slice(0, 10);
+          return !(
+            (!req.start_at || day >= req.start_at) &&
+            (!req.end_at || day <= req.end_at)
+          );
+        });
+        return { scope: "date_range", deleted: before - auditRows.length } as T;
+      }
+      throw new Error(`unexpected audit/memory command: ${command}`);
+    }
+  );
+
+  const memSaved = await auditClient.updateMemorySettings({
+    session_timeout_seconds: 180,
+  });
+  assertEqual(memSaved.session_timeout_seconds, 180, "updates session timeout");
+
+  const searchRes = await auditClient.queryAuditLogs({
+    search: "Ahmed",
+    outcome: "clarifying_question",
+  });
+  assertEqual(
+    searchRes.total_count,
+    1,
+    "filters audit logs by keyword and outcome"
+  );
+  assertEqual(
+    searchRes.entries[0]?.voiceprint_status,
+    "verified_strict",
+    "preserves voiceprint verification status"
+  );
+
+  const rangePurge = await auditClient.purgeAuditLogs({
+    scope: "date_range",
+    start_at: "2026-12-09",
+    end_at: "2026-12-09",
+  });
+  assertEqual(rangePurge.deleted, 1, "date-range purge removes matching day");
+  assertEqual(
+    (await auditClient.queryAuditLogs({})).total_count,
+    1,
+    "leaves out-of-range row intact"
+  );
+
+  const fullPurge = await auditClient.purgeAuditLogs({ scope: "all" });
+  assertEqual(fullPurge.deleted, 1, "complete purge removes remaining rows");
+  assertEqual(
+    (await auditClient.queryAuditLogs({})).total_count,
+    0,
+    "Audit Log is empty after full Owner purge"
+  );
 }

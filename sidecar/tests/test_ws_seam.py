@@ -1992,6 +1992,475 @@ def test_ws_category_lock_and_confirmed_sensitive_execution_flow(
         stub.close()
 
 
+def test_ws_session_memory_resolves_followup_and_clears_after_idle_expiry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import time
+
+    db_path = tmp_path / "session_ws.db"
+    monkeypatch.setenv("ULTRON_MEMORY_DB_PATH", str(db_path))
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+
+    stub = _StubLlmServer()
+    stub.queue_response(200, _chat_tool_call_response("open_application", {"app_name": "Safari"}))
+    stub.queue_response(200, _chat_tool_call_response("quit_application", {"app_name": "Safari"}))
+    stub.queue_response(200, _chat_tool_call_response("open_application", {"app_name": "Notes"}))
+    client = TestClient(app)
+
+    try:
+        with client.websocket_connect(
+            "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+        ) as ws:
+            ws.send_json(
+                {
+                    "type": "config.sync",
+                    "session_timeout_seconds": 0.08,
+                    "fast_router": {
+                        "provider": "custom",
+                        "model": "router-fast-v1",
+                        "base_url": stub.base_url,
+                        "api_key": "sk-router-secret",
+                    },
+                    "vision_computer_use": {
+                        "provider": "custom",
+                        "model": "vision-v1",
+                        "base_url": stub.base_url,
+                        "api_key": "sk-vision-secret",
+                    },
+                }
+            )
+            assert ws.receive_json() == {"type": "config.synced"}
+
+            ws.send_json({"type": "command.execute", "id": "cmd-s1", "text": "Open Safari"})
+            msgs1 = [ws.receive_json() for _ in range(5)]
+            assert next(m for m in msgs1 if m["type"] == "command.result")["tool_name"] == "open_application"
+
+            ws.send_json({"type": "command.execute", "id": "cmd-s2", "text": "Now close it"})
+            msgs2 = [ws.receive_json() for _ in range(5)]
+            assert next(m for m in msgs2 if m["type"] == "command.result")["tool_name"] == "quit_application"
+
+            time.sleep(0.12)
+            ws.send_json({"type": "session.status"})
+            status_msg = ws.receive_json()
+            assert status_msg["type"] == "session.status"
+            assert status_msg["turn_count"] == 0
+
+            ws.send_json({"type": "command.execute", "id": "cmd-s3", "text": "Open Notes"})
+            msgs3 = [ws.receive_json() for _ in range(5)]
+            assert next(m for m in msgs3 if m["type"] == "command.result")["tool_name"] == "open_application"
+    finally:
+        stub.close()
+
+    assert len(stub.requests) == 3
+    msgs_turn2 = stub.requests[1]["body"]["messages"]
+    assert any("Open Safari" in str(m.get("content", "")) for m in msgs_turn2)
+
+    msgs_turn3 = stub.requests[2]["body"]["messages"]
+    assert not any("Open Safari" in str(m.get("content", "")) for m in msgs_turn3)
+    assert not any("Now close it" in str(m.get("content", "")) for m in msgs_turn3)
+
+
+def test_ws_ambiguous_targets_ask_at_most_one_clarifying_question_and_rankable_safe_executes_top_candidate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import base64
+
+    db_path = tmp_path / "ambiguity_ws.db"
+    monkeypatch.setenv("ULTRON_MEMORY_DB_PATH", str(db_path))
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+
+    _install_fake_piper(monkeypatch)
+    stt_stub = _StubSpeechHttpServer()
+    stt_stub.queue_json(200, {"text": "Send message to Ahmed", "language": "english"})
+    stt_stub.queue_json(200, {"text": "the second one", "language": "english"})
+
+    llm_stub = _StubLlmServer()
+    llm_stub.queue_response(
+        200, _chat_tool_call_response("search_files", {"query": "Q4 Report"})
+    )
+    llm_stub.queue_response(
+        200,
+        _chat_tool_call_response(
+            "send_message",
+            {"channel": "imessage", "recipient": "Ahmed", "body": "Hello"},
+        ),
+    )
+
+    pcm_b64 = base64.b64encode(_build_pcm16_samples(640)).decode("ascii")
+    client = TestClient(app)
+    try:
+        with client.websocket_connect(
+            "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+        ) as ws:
+            ws.send_json(
+                {
+                    "type": "config.sync",
+                    "capabilities": {"os_tool_bridge": True},
+                    "fast_router": {
+                        "provider": "custom",
+                        "model": "router-fast-v1",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-router-secret",
+                    },
+                    "vision_computer_use": {
+                        "provider": "custom",
+                        "model": "vision-v1",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-vision-secret",
+                    },
+                    "stt": {
+                        "provider": "openai",
+                        "model": "whisper-large-v3-turbo",
+                        "base_url": stt_stub.base_url,
+                        "api_key": "sk-stt-secret",
+                    },
+                    "tts": {"provider": "piper", "voice": "auto"},
+                }
+            )
+            assert ws.receive_json() == {"type": "config.synced"}
+
+            # 1) Rankable Safe target -> executes top candidate directly and states chosen target
+            ws.send_json(
+                {"type": "command.execute", "id": "cmd-safe-ambig", "text": "Find Q4 report"}
+            )
+            assert ws.receive_json()["state"] == "listening"
+            assert ws.receive_json()["state"] == "thinking"
+            req1 = ws.receive_json()
+            assert req1["type"] == "os.tool_request"
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": req1["request_id"],
+                    "status": "ambiguous",
+                    "is_safe": True,
+                    "rankable": True,
+                    "summary": "Multiple files matched Q4 Report",
+                    "candidates": [
+                        {
+                            "label": "Q4 Report Draft.pdf",
+                            "score": 0.55,
+                            "arguments": {"query": "Q4 Report Draft.pdf"},
+                        },
+                        {
+                            "label": "Q4 Report 2026.pdf",
+                            "score": 0.96,
+                            "arguments": {"query": "Q4 Report 2026.pdf"},
+                        },
+                    ],
+                }
+            )
+            req_top = ws.receive_json()
+            assert req_top["type"] == "os.tool_request"
+            assert req_top["arguments"]["query"] == "Q4 Report 2026.pdf"
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": req_top["request_id"],
+                    "status": "executed",
+                    "summary": "Opened Q4 Report 2026.pdf",
+                }
+            )
+            tail1 = [ws.receive_json() for _ in range(3)]
+            res1 = next(m for m in tail1 if m.get("type") == "command.result")
+            assert res1["chosen_target"] == "Q4 Report 2026.pdf"
+            assert "Q4 Report 2026.pdf" in res1["reply"]
+            assert res1.get("needs_follow_up") is None
+
+            # 2) Ambiguous non-rankable -> single Clarifying Question in Follow-up Window
+            ws.send_json(
+                {
+                    "type": "audio.command_stream",
+                    "id": "cmd-clarify-1",
+                    "audio_base64": pcm_b64,
+                    "encoding": "pcm_s16le",
+                    "sample_rate": 16000,
+                    "channels": 1,
+                    "voiceprint_status": "verified_standard",
+                    "voiceprint_score": 0.72,
+                }
+            )
+            assert ws.receive_json()["state"] == "listening"
+            assert ws.receive_json()["state"] == "thinking"
+            req_msg = ws.receive_json()
+            assert req_msg["type"] == "os.tool_request"
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": req_msg["request_id"],
+                    "status": "ambiguous",
+                    "is_safe": False,
+                    "rankable": False,
+                    "summary": "Multiple contacts matched Ahmed",
+                    "candidates": [
+                        {"label": "Ahmed Ali", "arguments": {"recipient": "Ahmed Ali"}},
+                        {"label": "Ahmed Hassan", "arguments": {"recipient": "Ahmed Hassan"}},
+                    ],
+                }
+            )
+            clarify_tail = _drain_audio_command(ws)
+            res_clarify = next(m for m in clarify_tail if m.get("type") == "command.result")
+            assert res_clarify["action"] == "clarifying_question"
+            assert res_clarify["needs_follow_up"] is True
+            assert "Ahmed Ali" in res_clarify["reply"]
+            assert "Ahmed Hassan" in res_clarify["reply"]
+
+            # Follow-up answer resolves target cleanly without asking a 2nd question
+            ws.send_json(
+                {
+                    "type": "audio.command_stream",
+                    "id": "cmd-clarify-2",
+                    "audio_base64": pcm_b64,
+                    "encoding": "pcm_s16le",
+                    "sample_rate": 16000,
+                    "channels": 1,
+                    "voiceprint_status": "verified_strict",
+                    "voiceprint_score": 0.88,
+                }
+            )
+            assert ws.receive_json()["state"] == "listening"
+            assert ws.receive_json()["state"] == "thinking"
+            req_resolved = ws.receive_json()
+            assert req_resolved["type"] == "os.tool_request"
+            assert req_resolved["arguments"]["recipient"] == "Ahmed Hassan"
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": req_resolved["request_id"],
+                    "status": "executed",
+                    "summary": "Sent message to Ahmed Hassan",
+                }
+            )
+            resolved_tail = _drain_audio_command(ws)
+            res_resolved = next(m for m in resolved_tail if m.get("type") == "command.result")
+            assert res_resolved["action"] == "tool_call"
+            assert res_resolved["chosen_target"] == "Ahmed Hassan"
+            assert res_resolved.get("needs_follow_up") is None
+    finally:
+        stt_stub.close()
+        llm_stub.close()
+
+
+def test_ws_audit_log_records_text_only_enforces_append_only_and_supports_owner_purge(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import base64
+    from app.tools.registry import ToolRegistry
+
+    db_path = tmp_path / "audit_ws.db"
+    monkeypatch.setenv("ULTRON_MEMORY_DB_PATH", str(db_path))
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+
+    tool_registry = ToolRegistry()
+    for tool_def in tool_registry.to_openai_tools():
+        name = tool_def["function"]["name"].lower()
+        assert "audit" not in name
+        assert "delete_log" not in name
+
+    _install_fake_piper(monkeypatch)
+    stt_stub = _StubSpeechHttpServer()
+    stt_stub.queue_json(200, {"text": "Open Notes password=supersecret", "language": "english"})
+    llm_stub = _StubLlmServer()
+    llm_stub.queue_response(
+        200, _chat_tool_call_response("open_application", {"app_name": "Notes"})
+    )
+
+    audio_b64 = base64.b64encode(_build_pcm16_samples(800)).decode("ascii")
+    client = TestClient(app)
+    try:
+        with client.websocket_connect(
+            "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+        ) as ws:
+            ws.send_json(
+                {
+                    "type": "config.sync",
+                    "fast_router": {
+                        "provider": "custom",
+                        "model": "router-fast-v1",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-top-secret-key-999",
+                    },
+                    "vision_computer_use": {
+                        "provider": "custom",
+                        "model": "vision-v1",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-vision-secret-999",
+                    },
+                    "stt": {
+                        "provider": "openai",
+                        "model": "whisper-large-v3-turbo",
+                        "base_url": stt_stub.base_url,
+                        "api_key": "sk-stt-secret-999",
+                    },
+                    "tts": {"provider": "piper", "voice": "auto"},
+                }
+            )
+            assert ws.receive_json() == {"type": "config.synced"}
+
+            ws.send_json(
+                {
+                    "type": "audio.command_stream",
+                    "id": "cmd-aud-1",
+                    "audio_base64": audio_b64,
+                    "voiceprint_status": "verified_standard",
+                    "voiceprint_score": 0.74,
+                }
+            )
+            _ = _drain_audio_command(ws)
+
+            ws.send_json(
+                {
+                    "type": "command.execute",
+                    "id": "cmd-aud-2",
+                    "text": "Who created you?",
+                    "voiceprint_status": "ptt_bypass",
+                    "voiceprint_score": 1.0,
+                }
+            )
+            _ = [ws.receive_json() for _ in range(5)]
+
+            ws.send_json(
+                {
+                    "type": "audit.query",
+                    "id": "q-1",
+                    "search": "Notes",
+                    "voiceprint_status": "verified_standard",
+                }
+            )
+            q_res = ws.receive_json()
+            assert q_res["type"] == "audit.query_result"
+            assert q_res["total_count"] == 1
+            row = q_res["entries"][0]
+            assert row["cmd_id"] == "cmd-aud-1"
+            assert row["voiceprint_status"] == "verified_standard"
+            assert row["tool_tier"] == 1
+            assert row["tool_name"] == "open_application"
+            assert row["outcome"] == "success"
+            assert "supersecret" not in row["command_text"]
+            assert audio_b64[:32] not in row["command_text"]
+            assert "sk-top-secret-key-999" not in str(row)
+
+            ws.send_json({"type": "audit.purge", "id": "p-all", "scope": "all"})
+            p_res = ws.receive_json()
+            assert p_res["type"] == "audit.purge_result"
+            assert p_res["deleted"] == 2
+
+            ws.send_json({"type": "audit.query", "id": "q-after"})
+            after = ws.receive_json()
+            assert after["total_count"] == 0
+    finally:
+        stt_stub.close()
+        llm_stub.close()
+
+
+def test_ws_llm_clarifying_question_enforces_at_most_one_question_and_rankable_safe_auto_selects(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db_path = tmp_path / "llm_clarify.db"
+    monkeypatch.setenv("ULTRON_MEMORY_DB_PATH", str(db_path))
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+
+    llm_stub = _StubLlmServer()
+    llm_stub.queue_response(
+        200,
+        _chat_tool_call_response(
+            "ask_clarifying_question",
+            {
+                "question": "Which Notes window should I open?",
+                "target_tool": "open_application",
+                "is_safe_rankable": True,
+                "candidates": [
+                    {
+                        "label": "Notes (Personal)",
+                        "score": 0.92,
+                        "arguments": {"app_name": "Notes"},
+                    },
+                    {
+                        "label": "Notes Old",
+                        "score": 0.4,
+                        "arguments": {"app_name": "TextEdit"},
+                    },
+                ],
+            },
+        ),
+    )
+    llm_stub.queue_response(
+        200,
+        _chat_tool_call_response(
+            "ask_clarifying_question",
+            {
+                "question": "Delete report-2025.pdf or report-2026.pdf?",
+                "target_tool": "trash_file",
+                "is_safe_rankable": False,
+                "candidates": [
+                    {"label": "report-2025.pdf"},
+                    {"label": "report-2026.pdf"},
+                ],
+            },
+        ),
+    )
+    llm_stub.queue_response(
+        200,
+        _chat_tool_call_response("trash_file", {"path": "/tmp/report-2026.pdf"}),
+    )
+
+    client = TestClient(app)
+    try:
+        with client.websocket_connect(
+            "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+        ) as ws:
+            ws.send_json(
+                {
+                    "type": "config.sync",
+                    "fast_router": {
+                        "provider": "custom",
+                        "model": "router-fast-v1",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-router-secret",
+                    },
+                    "vision_computer_use": {
+                        "provider": "custom",
+                        "model": "vision-v1",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-vision-secret",
+                    },
+                }
+            )
+            assert ws.receive_json() == {"type": "config.synced"}
+
+            ws.send_json({"type": "command.execute", "id": "cmd-llm-safe", "text": "Open Notes"})
+            msgs_safe = [ws.receive_json() for _ in range(5)]
+            res_safe = next(m for m in msgs_safe if m["type"] == "command.result")
+            assert res_safe["action"] == "tool_call"
+            assert res_safe["tool_name"] == "open_application"
+            assert res_safe["chosen_target"] == "Notes (Personal)"
+            assert "Notes (Personal)" in res_safe["reply"]
+
+            ws.send_json(
+                {"type": "command.execute", "id": "cmd-llm-c1", "text": "Delete report"}
+            )
+            msgs_c1 = [ws.receive_json() for _ in range(5)]
+            res_c1 = next(m for m in msgs_c1 if m["type"] == "command.result")
+            assert res_c1["action"] == "clarifying_question"
+            assert res_c1["needs_follow_up"] is True
+
+            ws.send_json(
+                {"type": "command.execute", "id": "cmd-llm-c2", "text": "report-2026.pdf"}
+            )
+            msgs_c2 = [ws.receive_json() for _ in range(5)]
+            res_c2 = next(m for m in msgs_c2 if m["type"] == "command.result")
+            assert res_c2["action"] == "tool_call"
+            assert res_c2["tool_name"] == "trash_file"
+            assert res_c2.get("needs_follow_up") is None
+    finally:
+        llm_stub.close()
+
+    followup_tools = [t["function"]["name"] for t in llm_stub.requests[2]["body"]["tools"]]
+    assert "ask_clarifying_question" not in followup_tools
+
+
+
+
+
 
 
 

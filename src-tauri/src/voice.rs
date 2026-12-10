@@ -260,7 +260,8 @@ impl VoicePipeline {
                                 CommandTrigger::PushToTalk => {
                                     buffer.voiceprint_score = 1.0;
                                     dispatch_voiceprint.reset_failures();
-                                    let _ = dispatch_host.issue_audio_command(buffer);
+                                    let _ = dispatch_host
+                                        .issue_audio_command_with_status(buffer, Some("ptt_bypass"));
                                 }
                                 CommandTrigger::WakeWord | CommandTrigger::FollowUp => {
                                     let outcome = buffer.to_i16_samples().and_then(|pcm| {
@@ -271,7 +272,10 @@ impl VoicePipeline {
                                         Ok(verdict) if verdict.passed => {
                                             dispatch_voiceprint.reset_failures();
                                             buffer.voiceprint_score = verdict.score;
-                                            let _ = dispatch_host.issue_audio_command(buffer);
+                                            let _ = dispatch_host.issue_audio_command_with_status(
+                                                buffer,
+                                                Some("verified_standard"),
+                                            );
                                         }
                                         _ => {
                                             let (_count, hit_limit) =
@@ -775,6 +779,8 @@ mod tests {
                             transcript: None,
                             tts_engine: None,
                             tts_fallback_used: None,
+                            needs_follow_up: false,
+                            chosen_target: None,
                         },
                     ))));
                 }
@@ -816,6 +822,8 @@ mod tests {
                             transcript: Some("Who created you?".to_string()),
                             tts_engine: Some("piper".to_string()),
                             tts_fallback_used: Some(false),
+                            needs_follow_up: false,
+                            chosen_target: None,
                         },
                     ))));
                     let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(

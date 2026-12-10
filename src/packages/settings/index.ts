@@ -1,4 +1,6 @@
 import {
+  buildDefaultAuditLogPage,
+  buildDefaultMemorySettingsSnapshot,
   buildDefaultSafetySettingsSnapshot,
   buildDefaultSnapshot,
   buildDefaultVoiceprintSnapshot,
@@ -8,6 +10,9 @@ import {
   listProviders,
   listSttProviders,
   listTtsProviders,
+  normalizeAuditQuery,
+  validateAuditPurgeRequest,
+  validateMemorySettings,
   validateSlot,
   validateSlots,
   validateSpeech,
@@ -15,11 +20,18 @@ import {
 import type {
   ApiKeyProviderId,
   ApiKeyProviderMetadata,
+  AuditLogEntry,
+  AuditLogPage,
+  AuditLogQuery,
+  AuditPurgeRequest,
+  AuditPurgeResult,
+  AuditPurgeScope,
   ByokSettingsSnapshot,
   CategoryLockId,
   CategoryLockMetadata,
   CategoryLocksSnapshot,
   LlmSlotConfig,
+  MemorySettingsSnapshot,
   ProviderId,
   ProviderMetadata,
   SafetySettingsSnapshot,
@@ -37,11 +49,18 @@ import type {
 export type {
   ApiKeyProviderId,
   ApiKeyProviderMetadata,
+  AuditLogEntry,
+  AuditLogPage,
+  AuditLogQuery,
+  AuditPurgeRequest,
+  AuditPurgeResult,
+  AuditPurgeScope,
   ByokSettingsSnapshot,
   CategoryLockId,
   CategoryLockMetadata,
   CategoryLocksSnapshot,
   LlmSlotConfig,
+  MemorySettingsSnapshot,
   ProviderId,
   ProviderMetadata,
   SafetySettingsSnapshot,
@@ -123,4 +142,39 @@ export function isProviderKeyConfigured(
   provider: ApiKeyProviderId
 ): boolean {
   return hasConfiguredKey(snapshot, provider);
+}
+
+/** Returns default Session Memory settings (300-second idle timeout). */
+export function createDefaultMemorySettingsSnapshot(): MemorySettingsSnapshot {
+  return buildDefaultMemorySettingsSnapshot();
+}
+
+/** Validates Session Memory timeout bounds. */
+export function validateMemorySettingsConfig(memory: MemorySettingsSnapshot): {
+  valid: boolean;
+  error: string | null;
+} {
+  const res = validateMemorySettings(memory);
+  return { valid: res.valid, error: res.error };
+}
+
+/** Returns an empty Audit Log query page before hydration. */
+export function createEmptyAuditLogPage(): AuditLogPage {
+  return buildDefaultAuditLogPage();
+}
+
+/** Normalizes Audit Log search and filter parameters. */
+export function normalizeAuditLogQuery(
+  query: AuditLogQuery = {}
+): AuditLogQuery {
+  return normalizeAuditQuery(query);
+}
+
+/** Validates an Owner Audit Log purge request (all or date_range). */
+export function validateAuditPurge(request: AuditPurgeRequest): {
+  valid: boolean;
+  error: string | null;
+} {
+  const res = validateAuditPurgeRequest(request);
+  return { valid: res.valid, error: res.error };
 }

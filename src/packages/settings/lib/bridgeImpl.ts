@@ -1,14 +1,25 @@
 import {
+  normalizeAuditQuery,
+  sanitizeAuditLogPage,
+  sanitizeAuditPurgeResult,
+  sanitizeMemorySettingsSnapshot,
   sanitizeSafetySettingsSnapshot,
   sanitizeSnapshot,
   sanitizeVoiceprintSnapshot,
+  validateAuditPurgeRequest,
+  validateMemorySettings,
   validateSlots,
   validateSpeech,
 } from "./model.ts";
 import type {
   ApiKeyProviderId,
+  AuditLogPage,
+  AuditLogQuery,
+  AuditPurgeRequest,
+  AuditPurgeResult,
   ByokSettingsSnapshot,
   LlmSlotConfig,
+  MemorySettingsSnapshot,
   SafetySettingsSnapshot,
   SttConfig,
   TtsConfig,
@@ -43,6 +54,12 @@ export interface SettingsClient {
   updateSafetySettings(
     safety: SafetySettingsSnapshot
   ): Promise<SafetySettingsSnapshot>;
+  getMemorySettings(): Promise<MemorySettingsSnapshot>;
+  updateMemorySettings(
+    memory: MemorySettingsSnapshot
+  ): Promise<MemorySettingsSnapshot>;
+  queryAuditLogs(query?: AuditLogQuery): Promise<AuditLogPage>;
+  purgeAuditLogs(request: AuditPurgeRequest): Promise<AuditPurgeResult>;
 }
 
 export function buildSettingsClient(
@@ -133,6 +150,39 @@ export function buildSettingsClient(
         safety: sanitized,
       });
       return sanitizeSafetySettingsSnapshot(raw);
+    },
+
+    async getMemorySettings() {
+      const raw = await invokeFn("get_memory_settings");
+      return sanitizeMemorySettingsSnapshot(raw);
+    },
+
+    async updateMemorySettings(memory) {
+      const check = validateMemorySettings(memory);
+      if (!check.valid || !check.normalized) {
+        throw new Error(check.error ?? "Invalid session memory settings.");
+      }
+      const raw = await invokeFn("update_memory_settings", {
+        memory: check.normalized,
+      });
+      return sanitizeMemorySettingsSnapshot(raw);
+    },
+
+    async queryAuditLogs(query = {}) {
+      const normalized = normalizeAuditQuery(query);
+      const raw = await invokeFn("query_audit_logs", { query: normalized });
+      return sanitizeAuditLogPage(raw);
+    },
+
+    async purgeAuditLogs(request) {
+      const check = validateAuditPurgeRequest(request);
+      if (!check.valid || !check.normalized) {
+        throw new Error(check.error ?? "Invalid audit purge request.");
+      }
+      const raw = await invokeFn("purge_audit_logs", {
+        request: check.normalized,
+      });
+      return sanitizeAuditPurgeResult(raw);
     },
   };
 }

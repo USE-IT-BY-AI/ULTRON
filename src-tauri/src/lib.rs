@@ -23,9 +23,12 @@ use crate::safety::override_monitor::{
     generate_session_nonce, OverrideDecision, PhysicalInputOverrideMonitor,
 };
 use crate::safety::PendingConfirmation;
+use crate::settings::audit::{
+    AuditLogPage, AuditLogQuery, AuditPurgeRequest, AuditPurgeResult, SidecarCliAuditStore,
+};
 use crate::settings::{
     ApiKeyProvider, ByokSettingsManager, ByokSettingsSnapshot, LlmSlotConfig,
-    SafetySettingsSnapshot, SttConfig, TtsConfig,
+    MemorySettingsSnapshot, SafetySettingsSnapshot, SttConfig, TtsConfig,
 };
 use crate::sidecar::{PythonSidecarLauncher, SidecarManager, SystemClock};
 use crate::tray::setup_tray;
@@ -226,11 +229,52 @@ fn clear_voiceprint_enrollment(
         .map_err(|err| err.to_string())
 }
 
+#[tauri::command]
+fn get_memory_settings(
+    state: tauri::State<'_, SharedHostState>,
+) -> Result<MemorySettingsSnapshot, String> {
+    state.settings.get_memory_settings().map_err(String::from)
+}
+
+#[tauri::command]
+fn update_memory_settings(
+    state: tauri::State<'_, SharedHostState>,
+    memory: MemorySettingsSnapshot,
+) -> Result<MemorySettingsSnapshot, String> {
+    let saved = state
+        .settings
+        .update_memory_settings(memory)
+        .map_err(String::from)?;
+    let _ = state.host.sync_settings_if_connected();
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn query_audit_logs(
+    state: tauri::State<'_, SharedHostState>,
+    query: AuditLogQuery,
+) -> Result<AuditLogPage, String> {
+    let host = state.host.clone();
+    tauri::async_runtime::spawn_blocking(move || host.query_audit_logs(&query))
+        .await
+        .map_err(|err| format!("audit query task failed: {err}"))?
+        .map_err(String::from)
+}
+
+#[tauri::command]
+async fn purge_audit_logs(
+    state: tauri::State<'_, SharedHostState>,
+    request: AuditPurgeRequest,
+) -> Result<AuditPurgeResult, String> {
+    let host = state.host.clone();
+    tauri::async_runtime::spawn_blocking(move || host.purge_audit_logs(&request))
+        .await
+        .map_err(|err| format!("audit purge task failed: {err}"))?
+        .map_err(String::from)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let launcher = Arc::new(PythonSidecarLauncher::lazy());
-    let sidecar = SidecarManager::new(launcher, Arc::new(SystemClock::new()));
-
     let builder = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             get_hud_state,
@@ -246,13 +290,22 @@ pub fn run() {
             clear_voiceprint_enrollment,
             get_safety_settings,
             update_safety_settings,
-            respond_to_confirmation
+            respond_to_confirmation,
+            get_memory_settings,
+            update_memory_settings,
+            query_audit_logs,
+            purge_audit_logs
         ])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
             let config_dir = app.path().app_config_dir().map_err(Box::new)?;
+            let memory_db_path = config_dir.join("ultron_memory.db");
+            let launcher = Arc::new(
+                PythonSidecarLauncher::lazy().with_memory_db_path(memory_db_path.clone()),
+            );
+            let sidecar = SidecarManager::new(launcher, Arc::new(SystemClock::new()));
             let settings = Arc::new(
                 ByokSettingsManager::load_or_default(
                     config_dir.join("byok_settings.json"),
@@ -279,6 +332,7 @@ pub fn run() {
                     Duration::from_secs(3),
                 )
                 .with_settings(settings.clone())
+                .with_audit_store(Arc::new(SidecarCliAuditStore::new(memory_db_path)))
                 .with_audio_output(Arc::new(MacOsAudioOutputAdapter::new()))
                 .with_confirmation_announcer(Arc::new(SystemVoiceConfirmationAnnouncer))
                 .with_os_executor(os_executor),

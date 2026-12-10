@@ -3,7 +3,7 @@ import {
   createInitialHudState,
   isHudActiveState,
 } from "../index.ts";
-import { subscribeHudUpdates } from "../bridge.ts";
+import { submitHudConfirmation, subscribeHudUpdates } from "../bridge.ts";
 
 function assertEqual<T>(actual: T, expected: T, message: string): void {
   if (actual !== expected) {
@@ -293,5 +293,70 @@ export async function runHudTests(): Promise<void> {
     followUpHud.visible,
     false,
     "hides HUD once notice clears to plain standby"
+  );
+
+  // 8. Confirmation Gate inline prompt & confirming state
+  const confirmingHud = applyUiStateUpdate(initial, {
+    type: "ui.state_update",
+    state: "confirming",
+    transcript: "Trash secret.txt",
+    detail: "Confirm action: Trash ~/Desktop/secret.txt",
+    confirmation: {
+      action_id: "confirm-1",
+      action_label: "Trash ~/Desktop/secret.txt",
+      category: "file_deletion",
+      reason: "deleting/trashing '~/Desktop/secret.txt'",
+      touch_id_required: true,
+      timeout_ms: 15000,
+    },
+  });
+  assertEqual(
+    confirmingHud.status,
+    "confirming" as never,
+    "transitions to confirming"
+  );
+  assertEqual(confirmingHud.visible, true, "confirming keeps HUD visible");
+  assertEqual(
+    isHudActiveState("confirming" as never),
+    true,
+    "confirming is an active HUD state"
+  );
+  assertEqual(
+    (confirmingHud as { confirmation?: { action_id: string } }).confirmation
+      ?.action_id,
+    "confirm-1",
+    "retains confirmation prompt payload"
+  );
+
+  const clearedConfirmHud = applyUiStateUpdate(confirmingHud, {
+    type: "ui.state_update",
+    state: "standby",
+  });
+  assertEqual(
+    (clearedConfirmHud as { confirmation?: unknown }).confirmation,
+    undefined,
+    "clears confirmation payload upon returning to standby"
+  );
+
+  let invokedCommand: {
+    command: string;
+    args?: Record<string, unknown>;
+  } | null = null;
+  const decisionOk = await submitHudConfirmation(
+    async <T>(command: string, args?: Record<string, unknown>) => {
+      invokedCommand = { command, args };
+      return true as T;
+    },
+    "confirm-1",
+    true
+  );
+  assertEqual(decisionOk, true, "forwards confirm decision to host");
+  assertDeepEqual(
+    invokedCommand,
+    {
+      command: "respond_to_confirmation",
+      args: { actionId: "confirm-1", approved: true },
+    },
+    "invokes respond_to_confirmation Tauri command"
   );
 }

@@ -5,6 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const HID_PAGE_KEYBOARD_OR_KEYPAD: u32 = 0x07;
+pub const HID_USAGE_KEYBOARD_RETURN: u32 = 0x28;
+pub const HID_USAGE_KEYBOARD_LEFT_CTRL: u32 = 0xE0;
+pub const HID_USAGE_KEYBOARD_LEFT_ALT: u32 = 0xE2;
 pub const HID_USAGE_KEYBOARD_RIGHT_ALT: u32 = 0xE6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +68,72 @@ impl PushToTalkHotkey {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmHotkey {
+    pub keys: Vec<HidKeyUsage>,
+}
+
+impl ConfirmHotkey {
+    pub fn combo(keys: Vec<HidKeyUsage>) -> Self {
+        if keys.is_empty() {
+            Self::default()
+        } else {
+            Self { keys }
+        }
+    }
+
+    pub fn is_held(&self, held: &HashSet<HidKeyUsage>) -> bool {
+        !self.keys.is_empty() && self.keys.iter().all(|k| held.contains(k))
+    }
+}
+
+impl Default for ConfirmHotkey {
+    fn default() -> Self {
+        Self {
+            keys: vec![
+                HidKeyUsage {
+                    usage_page: HID_PAGE_KEYBOARD_OR_KEYPAD,
+                    usage: HID_USAGE_KEYBOARD_LEFT_CTRL,
+                },
+                HidKeyUsage {
+                    usage_page: HID_PAGE_KEYBOARD_OR_KEYPAD,
+                    usage: HID_USAGE_KEYBOARD_LEFT_ALT,
+                },
+                HidKeyUsage {
+                    usage_page: HID_PAGE_KEYBOARD_OR_KEYPAD,
+                    usage: HID_USAGE_KEYBOARD_RETURN,
+                },
+            ],
+        }
+    }
+}
+
+pub type ConfirmHotkeyCallback = Arc<dyn Fn(HidEventSource) + Send + Sync>;
+
+pub struct ConfirmHotkeyMonitor {
+    _handle: Box<dyn HidListenerHandle>,
+}
+
+impl ConfirmHotkeyMonitor {
+    pub fn start(
+        adapter: &dyn HidInputAdapter,
+        hotkey: ConfirmHotkey,
+        on_confirm: impl Fn(HidEventSource) + Send + Sync + 'static,
+    ) -> Result<Self, SafetyError> {
+        let state = Arc::new(HidSafetyState {
+            ptt_hotkey: None,
+            held_keys: Mutex::new(HashSet::new()),
+            ptt_pressed: AtomicBool::new(false),
+            kill_switch: None,
+            confirm_hotkey: Some((hotkey, Arc::new(on_confirm))),
+        });
+        let handle = adapter.start_keyboard_listener(Arc::new(move |ev| {
+            let _ = state.evaluate(ev);
+        }))?;
+        Ok(Self { _handle: handle })
+    }
+}
+
 impl Default for PushToTalkHotkey {
     fn default() -> Self {
         Self::single(HidKeyUsage {
@@ -95,23 +164,28 @@ pub struct PushToTalkMonitor {
     _handle: Box<dyn HidListenerHandle>,
 }
 
-struct PushToTalkState {
-    hotkey: PushToTalkHotkey,
+struct HidSafetyState {
+    ptt_hotkey: Option<PushToTalkHotkey>,
     held_keys: Mutex<HashSet<HidKeyUsage>>,
-    pressed: AtomicBool,
+    ptt_pressed: AtomicBool,
     kill_switch: Option<KillSwitchMonitor>,
+    confirm_hotkey: Option<(ConfirmHotkey, ConfirmHotkeyCallback)>,
 }
 
-impl PushToTalkState {
+impl HidSafetyState {
     fn evaluate(&self, event: HidKeyEvent) -> Option<PushToTalkEvent> {
         if event.source != HidEventSource::PhysicalHid {
             return None;
         }
 
-        let (all_held, kill_switch_edge) = {
+        let (all_ptt_held, kill_switch_edge, confirm_edge) = {
             let Ok(mut held) = self.held_keys.lock() else {
                 return None;
             };
+            let was_confirm_held = self
+                .confirm_hotkey
+                .as_ref()
+                .is_some_and(|(hk, _)| hk.is_held(&held));
             // Evaluate Kill Switch edge using the same physical `held` set before releasing lock.
             let ks_edge = self.kill_switch.is_some()
                 && KillSwitchMonitor::detect_hid_combo_edge(&mut held, event);
@@ -122,8 +196,16 @@ impl PushToTalkState {
                     held.remove(&event.key);
                 }
             }
-            let all_held = self.hotkey.keys.iter().all(|k| held.contains(k));
-            (all_held, ks_edge)
+            let confirm_edge = !was_confirm_held
+                && self
+                    .confirm_hotkey
+                    .as_ref()
+                    .is_some_and(|(hk, _)| hk.is_held(&held));
+            let all_ptt_held = self
+                .ptt_hotkey
+                .as_ref()
+                .is_some_and(|hk| hk.keys.iter().all(|k| held.contains(k)));
+            (all_ptt_held, ks_edge, confirm_edge)
         };
 
         if kill_switch_edge {
@@ -131,12 +213,18 @@ impl PushToTalkState {
                 ks.trigger(crate::safety::kill_switch::KillSwitchSource::IoHidMirror);
             }
         }
+        if confirm_edge {
+            if let Some((_, ref cb)) = self.confirm_hotkey {
+                cb(HidEventSource::PhysicalHid);
+            }
+        }
 
-        if all_held {
-            if !self.pressed.swap(true, Ordering::SeqCst) {
+        self.ptt_hotkey.as_ref()?;
+        if all_ptt_held {
+            if !self.ptt_pressed.swap(true, Ordering::SeqCst) {
                 return Some(PushToTalkEvent::Pressed);
             }
-        } else if self.pressed.swap(false, Ordering::SeqCst) {
+        } else if self.ptt_pressed.swap(false, Ordering::SeqCst) {
             return Some(PushToTalkEvent::Released);
         }
         None
@@ -153,17 +241,29 @@ impl PushToTalkMonitor {
         Self::start_with_kill_switch(adapter, hotkey, None, on_ptt)
     }
 
+    #[cfg(test)]
     pub fn start_with_kill_switch(
         adapter: &dyn HidInputAdapter,
         hotkey: PushToTalkHotkey,
         kill_switch: Option<KillSwitchMonitor>,
         on_ptt: impl Fn(PushToTalkEvent) + Send + Sync + 'static,
     ) -> Result<Self, SafetyError> {
-        let state = Arc::new(PushToTalkState {
-            hotkey,
+        Self::start_with_safety_hooks(adapter, hotkey, kill_switch, None, on_ptt)
+    }
+
+    pub fn start_with_safety_hooks(
+        adapter: &dyn HidInputAdapter,
+        hotkey: PushToTalkHotkey,
+        kill_switch: Option<KillSwitchMonitor>,
+        confirm_hotkey: Option<(ConfirmHotkey, ConfirmHotkeyCallback)>,
+        on_ptt: impl Fn(PushToTalkEvent) + Send + Sync + 'static,
+    ) -> Result<Self, SafetyError> {
+        let state = Arc::new(HidSafetyState {
+            ptt_hotkey: Some(hotkey),
             held_keys: Mutex::new(HashSet::new()),
-            pressed: AtomicBool::new(false),
+            ptt_pressed: AtomicBool::new(false),
             kill_switch,
+            confirm_hotkey,
         });
         let cb_state = state.clone();
         let handle = adapter.start_keyboard_listener(Arc::new(move |ev| {
@@ -324,5 +424,75 @@ mod tests {
             *events.lock().unwrap(),
             vec![PushToTalkEvent::Pressed, PushToTalkEvent::Released]
         );
+    }
+
+    #[test]
+    fn confirm_hotkey_accepts_physical_hid_and_rejects_synthetic_cgevent() {
+        let adapter = FakeHidAdapter::new();
+        let triggers = Arc::new(Mutex::new(Vec::new()));
+        let triggers_cb = triggers.clone();
+
+        let _monitor = ConfirmHotkeyMonitor::start(
+            &adapter,
+            ConfirmHotkey::default(),
+            move |source| {
+                triggers_cb.lock().unwrap().push(source);
+            },
+        )
+        .expect("start confirm hotkey monitor");
+
+        let ctrl = HidKeyUsage {
+            usage_page: HID_PAGE_KEYBOARD_OR_KEYPAD,
+            usage: HID_USAGE_KEYBOARD_LEFT_CTRL,
+        };
+        let alt = HidKeyUsage {
+            usage_page: HID_PAGE_KEYBOARD_OR_KEYPAD,
+            usage: HID_USAGE_KEYBOARD_LEFT_ALT,
+        };
+        let ret = HidKeyUsage {
+            usage_page: HID_PAGE_KEYBOARD_OR_KEYPAD,
+            usage: HID_USAGE_KEYBOARD_RETURN,
+        };
+
+        // Synthetic chord must be deterministically rejected
+        for key in [ctrl, alt, ret] {
+            adapter.emit(HidKeyEvent {
+                key,
+                pressed: true,
+                source: HidEventSource::SyntheticCgEvent,
+            });
+        }
+        assert!(triggers.lock().unwrap().is_empty());
+
+        // Holding two physical keys + synthetic Return must NOT trigger Confirm Hotkey
+        adapter.emit(HidKeyEvent {
+            key: ctrl,
+            pressed: true,
+            source: HidEventSource::PhysicalHid,
+        });
+        adapter.emit(HidKeyEvent {
+            key: alt,
+            pressed: true,
+            source: HidEventSource::PhysicalHid,
+        });
+        adapter.emit(HidKeyEvent {
+            key: ret,
+            pressed: true,
+            source: HidEventSource::SyntheticCgEvent,
+        });
+        assert!(triggers.lock().unwrap().is_empty());
+
+        // Physical Return completes physical chord -> fires once on rising edge
+        adapter.emit(HidKeyEvent {
+            key: ret,
+            pressed: true,
+            source: HidEventSource::PhysicalHid,
+        });
+        adapter.emit(HidKeyEvent {
+            key: ret,
+            pressed: true,
+            source: HidEventSource::PhysicalHid,
+        });
+        assert_eq!(*triggers.lock().unwrap(), vec![HidEventSource::PhysicalHid]);
     }
 }

@@ -544,3 +544,93 @@ export function sanitizeVoiceprintSnapshot(raw: unknown): VoiceprintSnapshot {
     wake_word_models_available: Boolean(obj.wake_word_models_available),
   };
 }
+
+export type CategoryLockId =
+  | "file_deletion"
+  | "messaging_and_email"
+  | "system_and_security"
+  | "computer_use_sensitive";
+
+export interface CategoryLockMetadata {
+  readonly id: CategoryLockId;
+  readonly label: string;
+  readonly description: string;
+}
+
+export interface CategoryLocksSnapshot {
+  readonly file_deletion: boolean;
+  readonly messaging_and_email: boolean;
+  readonly system_and_security: boolean;
+  readonly computer_use_sensitive: boolean;
+}
+
+export interface SafetySettingsSnapshot {
+  readonly category_locks: CategoryLocksSnapshot;
+  readonly touch_id_enabled: boolean;
+}
+
+const CATEGORY_LOCKS: readonly CategoryLockMetadata[] = [
+  {
+    id: "file_deletion",
+    label: "File Deletion",
+    description:
+      "Deterministically block trashing or deleting files and uninstalling apps.",
+  },
+  {
+    id: "messaging_and_email",
+    label: "Messaging & Email",
+    description:
+      "Deterministically block sending messages, emails, calls, or pressing Return in focused text fields.",
+  },
+  {
+    id: "system_and_security",
+    label: "System & Security",
+    description:
+      "Deterministically block quitting apps or changing security, power, or shell commands.",
+  },
+  {
+    id: "computer_use_sensitive",
+    label: "Computer Use Sensitive Actions",
+    description:
+      "Deterministically block Computer Use clicks on payments, authorizations, or sensitive confirmations.",
+  },
+];
+
+export function listCategoryLocks(): readonly CategoryLockMetadata[] {
+  return CATEGORY_LOCKS;
+}
+
+export function buildDefaultSafetySettingsSnapshot(): SafetySettingsSnapshot {
+  return {
+    category_locks: {
+      file_deletion: false,
+      messaging_and_email: false,
+      system_and_security: false,
+      computer_use_sensitive: false,
+    },
+    touch_id_enabled: false,
+  };
+}
+
+export function sanitizeSafetySettingsSnapshot(
+  raw: unknown
+): SafetySettingsSnapshot {
+  const defaults = buildDefaultSafetySettingsSnapshot();
+  if (typeof raw !== "object" || raw === null) {
+    return defaults;
+  }
+  const obj = raw as Record<string, unknown>;
+  const locksObj =
+    typeof obj.category_locks === "object" && obj.category_locks !== null
+      ? (obj.category_locks as Record<string, unknown>)
+      : {};
+  return {
+    category_locks: {
+      file_deletion: Boolean(locksObj.file_deletion),
+      messaging_and_email: Boolean(locksObj.messaging_and_email),
+      system_and_security: Boolean(locksObj.system_and_security),
+      computer_use_sensitive: Boolean(locksObj.computer_use_sensitive),
+    },
+    touch_id_enabled: Boolean(obj.touch_id_enabled),
+  };
+}

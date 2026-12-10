@@ -23,7 +23,8 @@ use crate::safety::override_monitor::{
     generate_session_nonce, OverrideDecision, PhysicalInputOverrideMonitor,
 };
 use crate::settings::{
-    ApiKeyProvider, ByokSettingsManager, ByokSettingsSnapshot, LlmSlotConfig, SttConfig, TtsConfig,
+    ApiKeyProvider, ByokSettingsManager, ByokSettingsSnapshot, LlmSlotConfig,
+    SafetySettingsSnapshot, SttConfig, TtsConfig,
 };
 use crate::sidecar::{PythonSidecarLauncher, SidecarManager, SystemClock};
 use crate::tray::setup_tray;
@@ -157,6 +158,38 @@ fn skip_voiceprint_enrollment(
 }
 
 #[tauri::command]
+fn get_safety_settings(
+    state: tauri::State<'_, SharedHostState>,
+) -> Result<SafetySettingsSnapshot, String> {
+    state.settings.get_safety_settings().map_err(String::from)
+}
+
+#[tauri::command]
+fn update_safety_settings(
+    state: tauri::State<'_, SharedHostState>,
+    safety: SafetySettingsSnapshot,
+) -> Result<SafetySettingsSnapshot, String> {
+    state
+        .settings
+        .update_safety_settings(safety)
+        .map_err(String::from)
+}
+
+#[tauri::command]
+async fn respond_to_confirmation(
+    state: tauri::State<'_, SharedHostState>,
+    action_id: String,
+    approved: bool,
+) -> Result<bool, String> {
+    let host = state.host.clone();
+    // Touch ID (LAPolicy.deviceOwnerAuthentication) may prompt UI when approved, so offload from WebView IPC thread.
+    tauri::async_runtime::spawn_blocking(move || host.submit_hud_confirmation(&action_id, approved))
+        .await
+        .map_err(|err| format!("confirmation response task failed: {err}"))?
+        .map_err(String::from)
+}
+
+#[tauri::command]
 fn clear_voiceprint_enrollment(
     state: tauri::State<'_, SharedHostState>,
 ) -> Result<VoiceprintUiSnapshot, String> {
@@ -182,7 +215,10 @@ pub fn run() {
             record_voiceprint_phrase,
             cancel_voiceprint_enrollment,
             skip_voiceprint_enrollment,
-            clear_voiceprint_enrollment
+            clear_voiceprint_enrollment,
+            get_safety_settings,
+            update_safety_settings,
+            respond_to_confirmation
         ])
         .setup(move |app| {
             #[cfg(target_os = "macos")]

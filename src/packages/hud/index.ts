@@ -4,12 +4,18 @@ import {
   reduceHudState,
 } from "./lib/state.ts";
 import type {
+  ConfirmationPromptPayload,
   HudStatus,
   HudViewState,
   UiStateUpdatePayload,
 } from "./lib/state.ts";
 
-export type { HudStatus, HudViewState, UiStateUpdatePayload };
+export type {
+  ConfirmationPromptPayload,
+  HudStatus,
+  HudViewState,
+  UiStateUpdatePayload,
+};
 
 /** Returns the resting Standby HUD state with the overlay hidden. */
 export function createInitialHudState(): HudViewState {

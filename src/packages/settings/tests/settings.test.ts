@@ -320,4 +320,62 @@ export async function runSettingsTests(): Promise<void> {
     "skipped_ptt_only",
     "skip enforces Push-to-Talk-only mode"
   );
+
+  // 7. Opt-in Category Locks (none locked by default) & optional Touch ID
+  let safetyState = {
+    category_locks: {
+      file_deletion: false,
+      messaging_and_email: false,
+      system_and_security: false,
+      computer_use_sensitive: false,
+    },
+    touch_id_enabled: false,
+  };
+  const safetyClient = createSettingsClient(
+    async <T>(command: string, args?: Record<string, unknown>) => {
+      if (command === "get_safety_settings") {
+        return safetyState as T;
+      }
+      if (command === "update_safety_settings") {
+        const next = args?.safety as typeof safetyState;
+        safetyState = {
+          category_locks: { ...next.category_locks },
+          touch_id_enabled: Boolean(next.touch_id_enabled),
+        };
+        return safetyState as T;
+      }
+      throw new Error(`unexpected safety command: ${command}`);
+    }
+  );
+
+  const loadedSafety = await safetyClient.getSafetySettings();
+  assertEqual(
+    JSON.stringify(loadedSafety.category_locks),
+    JSON.stringify({
+      file_deletion: false,
+      messaging_and_email: false,
+      system_and_security: false,
+      computer_use_sensitive: false,
+    }),
+    "all Category Locks start unlocked by default"
+  );
+  assertEqual(
+    loadedSafety.touch_id_enabled,
+    false,
+    "Touch ID starts disabled by default"
+  );
+
+  const updatedSafety = await safetyClient.updateSafetySettings({
+    category_locks: {
+      ...loadedSafety.category_locks,
+      file_deletion: true,
+    },
+    touch_id_enabled: true,
+  });
+  assertEqual(
+    updatedSafety.category_locks.file_deletion,
+    true,
+    "updates file_deletion Category Lock"
+  );
+  assertEqual(updatedSafety.touch_id_enabled, true, "enables Touch ID setting");
 }

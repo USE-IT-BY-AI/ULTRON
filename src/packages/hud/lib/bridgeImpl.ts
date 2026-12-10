@@ -11,6 +11,22 @@ export interface HudSubscriptionOptions {
   fetchInitialState?: () => Promise<unknown>;
 }
 
+export type HudInvokeFn = <T = unknown>(
+  command: string,
+  args?: Record<string, unknown>
+) => Promise<T>;
+
+export async function sendConfirmationDecision(
+  invokeFn: HudInvokeFn,
+  actionId: string,
+  approved: boolean
+): Promise<boolean> {
+  return invokeFn<boolean>("respond_to_confirmation", {
+    actionId,
+    approved,
+  });
+}
+
 export async function startHudSubscription(
   listenFn: HudEventSource,
   onStateChange: (state: HudViewState) => void,

@@ -1,3 +1,6 @@
+use crate::safety::{
+    CategoryLock, ConfirmationChannel, PendingConfirmation, SensitiveActionTarget,
+};
 use crate::settings::{RuntimeSlotConfig, RuntimeSttConfig, RuntimeTtsConfig, TtsProviderId};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -41,12 +44,16 @@ pub enum UltronState {
     Listening,
     Thinking,
     Acting,
+    Confirming,
     Paused,
 }
 
 impl UltronState {
     pub fn is_active(self) -> bool {
-        matches!(self, Self::Listening | Self::Thinking | Self::Acting)
+        matches!(
+            self,
+            Self::Listening | Self::Thinking | Self::Acting | Self::Confirming
+        )
     }
 }
 
@@ -61,6 +68,8 @@ pub struct UiStateUpdate {
     pub detail: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<PendingConfirmation>,
 }
 
 impl UiStateUpdate {
@@ -75,6 +84,7 @@ impl UiStateUpdate {
             transcript: transcript.into(),
             detail: detail.into(),
             notice: None,
+            confirmation: None,
         }
     }
 
@@ -90,6 +100,22 @@ impl UiStateUpdate {
             transcript: transcript.into(),
             detail: detail.into(),
             notice: Some(notice.into()),
+            confirmation: None,
+        }
+    }
+
+    pub fn confirming(
+        transcript: impl Into<String>,
+        detail: impl Into<String>,
+        confirmation: PendingConfirmation,
+    ) -> Self {
+        Self {
+            kind: "ui.state_update".to_string(),
+            state: UltronState::Confirming,
+            transcript: transcript.into(),
+            detail: detail.into(),
+            notice: None,
+            confirmation: Some(confirmation),
         }
     }
 }
@@ -143,6 +169,87 @@ pub struct AudioReplyPayload {
     pub text: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OsToolRequest {
+    pub request_id: String,
+    pub tool_name: String,
+    #[serde(default)]
+    pub operation: Option<String>,
+    #[serde(default)]
+    pub action_label: String,
+    #[serde(default)]
+    pub element_label: Option<String>,
+    #[serde(default)]
+    pub element_role: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub modifiers: Vec<String>,
+    #[serde(default)]
+    pub text_input_focused: bool,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub arguments: Option<serde_json::Value>,
+}
+
+impl OsToolRequest {
+    pub fn to_action_target(&self) -> SensitiveActionTarget {
+        if let Some(element_label) = &self.element_label {
+            return SensitiveActionTarget::ComputerUseClick {
+                element_label: element_label.clone(),
+                element_role: self
+                    .element_role
+                    .clone()
+                    .unwrap_or_else(|| "AXButton".to_string()),
+            };
+        }
+        if let Some(key) = &self.key {
+            return SensitiveActionTarget::ComputerUseKeystroke {
+                key: key.clone(),
+                modifiers: self.modifiers.clone(),
+                text_input_focused: self.text_input_focused,
+            };
+        }
+        if let Some(text) = &self.text {
+            return SensitiveActionTarget::ComputerUseTypeText { text: text.clone() };
+        }
+        let target_summary = if self.action_label.trim().is_empty() {
+            self.arguments
+                .as_ref()
+                .map(|v| v.to_string())
+                .unwrap_or_default()
+        } else {
+            self.action_label.clone()
+        };
+        SensitiveActionTarget::Tool {
+            name: self.tool_name.clone(),
+            operation: self.operation.clone(),
+            target_summary,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OsToolResponse {
+    pub request_id: String,
+    pub status: String,
+    pub summary: String,
+    #[serde(default)]
+    pub completed_steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<CategoryLock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_by: Option<ConfirmationChannel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touch_id_verified: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcCapabilities {
+    pub os_tool_bridge: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type")]
 pub enum IpcOutbound {
@@ -152,6 +259,8 @@ pub enum IpcOutbound {
         vision_computer_use: Box<RuntimeSlotConfig>,
         stt: Box<RuntimeSttConfig>,
         tts: Box<RuntimeTtsConfig>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capabilities: Option<IpcCapabilities>,
     },
     #[serde(rename = "command.execute")]
     CommandExecute { id: String, text: String },
@@ -164,6 +273,8 @@ pub enum IpcOutbound {
         channels: u8,
         voiceprint_score: f32,
     },
+    #[serde(rename = "os.tool_response")]
+    OsToolResponse(OsToolResponse),
     #[serde(rename = "security.abort")]
     SecurityAbort { id: String, reason: String },
 }
@@ -173,6 +284,7 @@ pub enum IpcInbound {
     ConfigSynced,
     UiStateUpdate(UiStateUpdate),
     AudioReply(AudioReplyPayload),
+    OsToolRequest(OsToolRequest),
     CommandResult(CommandResult),
 }
 
@@ -190,9 +302,13 @@ enum TaggedInbound {
         detail: String,
         #[serde(default)]
         notice: Option<String>,
+        #[serde(default)]
+        confirmation: Option<PendingConfirmation>,
     },
     #[serde(rename = "audio.reply")]
     AudioReply(AudioReplyPayload),
+    #[serde(rename = "os.tool_request")]
+    OsToolRequest(OsToolRequest),
     #[serde(rename = "command.result")]
     CommandResult(CommandResult),
 }
@@ -293,9 +409,11 @@ impl IpcTransport for TungsteniteIpcTransport {
                                 transcript,
                                 detail,
                                 notice,
+                                confirmation,
                             }) => {
                                 let mut update = UiStateUpdate::new(state, transcript, detail);
                                 update.notice = notice;
+                                update.confirmation = confirmation;
                                 if inbound_tx
                                     .send(Ok(Some(IpcInbound::UiStateUpdate(update))))
                                     .is_err()
@@ -306,6 +424,14 @@ impl IpcTransport for TungsteniteIpcTransport {
                             Ok(TaggedInbound::AudioReply(audio)) => {
                                 if inbound_tx
                                     .send(Ok(Some(IpcInbound::AudioReply(audio))))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(TaggedInbound::OsToolRequest(req)) => {
+                                if inbound_tx
+                                    .send(Ok(Some(IpcInbound::OsToolRequest(req))))
                                     .is_err()
                                 {
                                     break;
@@ -393,7 +519,9 @@ mod tests {
         let mut en_reply = String::new();
         for _ in 0..5 {
             match receiver.recv().expect("recv message") {
-                Some(IpcInbound::ConfigSynced) | Some(IpcInbound::AudioReply(_)) => {}
+                Some(IpcInbound::ConfigSynced)
+                | Some(IpcInbound::AudioReply(_))
+                | Some(IpcInbound::OsToolRequest(_)) => {}
                 Some(IpcInbound::UiStateUpdate(update)) => seen_states.push(update.state),
                 Some(IpcInbound::CommandResult(res)) => en_reply = res.reply,
                 None => panic!("unexpected EOF"),

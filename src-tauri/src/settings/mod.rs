@@ -1,4 +1,5 @@
 use crate::keychain::{KeychainError, KeychainStore};
+use crate::safety::CategoryLocks;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -171,6 +172,16 @@ struct ByokPersistedSettings {
     stt: SttConfig,
     #[serde(default)]
     tts: TtsConfig,
+    #[serde(default)]
+    category_locks: CategoryLocks,
+    #[serde(default)]
+    touch_id_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SafetySettingsSnapshot {
+    pub category_locks: CategoryLocks,
+    pub touch_id_enabled: bool,
 }
 
 impl Default for ByokPersistedSettings {
@@ -189,6 +200,8 @@ impl Default for ByokPersistedSettings {
             },
             stt: SttConfig::default(),
             tts: TtsConfig::default(),
+            category_locks: CategoryLocks::default(),
+            touch_id_enabled: false,
         }
     }
 }
@@ -453,6 +466,8 @@ impl ByokSettingsManager {
                 vision_computer_use: normalize_and_validate_slot(parsed.vision_computer_use)?,
                 stt: normalize_and_validate_stt(parsed.stt)?,
                 tts: normalize_and_validate_tts(parsed.tts)?,
+                category_locks: parsed.category_locks,
+                touch_id_enabled: parsed.touch_id_enabled,
             }
         } else {
             ByokPersistedSettings::default()
@@ -482,16 +497,25 @@ impl ByokSettingsManager {
         })
     }
 
-    fn persist_and_snapshot(
+    fn persist_settings(
         &self,
         guard: &mut ByokPersistedSettings,
         next: ByokPersistedSettings,
-    ) -> Result<ByokSettingsSnapshot, SettingsError> {
+    ) -> Result<(), SettingsError> {
         let serialized = serde_json::to_string_pretty(&next)
             .map_err(|e| SettingsError::Serialization(e.to_string()))?;
         write_json_atomic(&self.config_path, &serialized)?;
         *guard = next;
         self.revision.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn persist_and_snapshot(
+        &self,
+        guard: &mut ByokPersistedSettings,
+        next: ByokPersistedSettings,
+    ) -> Result<ByokSettingsSnapshot, SettingsError> {
+        self.persist_settings(guard, next)?;
         self.build_snapshot(guard)
     }
 
@@ -515,6 +539,8 @@ impl ByokSettingsManager {
             vision_computer_use: normalized_vision,
             stt: guard.stt.clone(),
             tts: guard.tts.clone(),
+            category_locks: guard.category_locks.clone(),
+            touch_id_enabled: guard.touch_id_enabled,
         };
         self.persist_and_snapshot(&mut guard, next)
     }
@@ -534,8 +560,36 @@ impl ByokSettingsManager {
             vision_computer_use: guard.vision_computer_use.clone(),
             stt: normalized_stt,
             tts: normalized_tts,
+            category_locks: guard.category_locks.clone(),
+            touch_id_enabled: guard.touch_id_enabled,
         };
         self.persist_and_snapshot(&mut guard, next)
+    }
+
+    pub fn get_safety_settings(&self) -> Result<SafetySettingsSnapshot, SettingsError> {
+        let guard = self.state.lock().map_err(|_| SettingsError::LockPoisoned)?;
+        Ok(SafetySettingsSnapshot {
+            category_locks: guard.category_locks.clone(),
+            touch_id_enabled: guard.touch_id_enabled,
+        })
+    }
+
+    pub fn update_safety_settings(
+        &self,
+        safety: SafetySettingsSnapshot,
+    ) -> Result<SafetySettingsSnapshot, SettingsError> {
+        let mut guard = self.state.lock().map_err(|_| SettingsError::LockPoisoned)?;
+        let next = ByokPersistedSettings {
+            version: guard.version,
+            fast_router: guard.fast_router.clone(),
+            vision_computer_use: guard.vision_computer_use.clone(),
+            stt: guard.stt.clone(),
+            tts: guard.tts.clone(),
+            category_locks: safety.category_locks.clone(),
+            touch_id_enabled: safety.touch_id_enabled,
+        };
+        self.persist_settings(&mut guard, next)?;
+        Ok(safety)
     }
 
     pub fn set_provider_api_key(
@@ -923,5 +977,37 @@ mod tests {
         assert!(!formatted.contains("sk-ant-super-secret-vision-456"));
         assert!(!formatted.contains("gsk-super-secret-stt-789"));
         assert!(!formatted.contains("el-super-secret-tts-000"));
+    }
+
+    #[test]
+    fn safety_settings_default_unlocked_and_persist_category_locks_and_touch_id() {
+        let dir = unique_temp_dir("safety-persist");
+        let config_path = dir.join("byok_settings.json");
+
+        let (mgr, _) = new_test_manager(config_path.clone());
+        let defaults = mgr.get_safety_settings().expect("default safety settings");
+        assert!(!defaults.touch_id_enabled);
+        assert_eq!(defaults.category_locks, CategoryLocks::default());
+
+        let mut next = SafetySettingsSnapshot {
+            category_locks: CategoryLocks {
+                file_deletion: true,
+                messaging_and_email: false,
+                system_and_security: true,
+                computer_use_sensitive: false,
+            },
+            touch_id_enabled: true,
+        };
+        let saved = mgr
+            .update_safety_settings(next.clone())
+            .expect("update safety settings");
+        assert_eq!(saved, next);
+
+        let (reloaded, _) = new_test_manager(config_path);
+        assert_eq!(reloaded.get_safety_settings().unwrap(), next);
+
+        next.touch_id_enabled = false;
+        let _ = reloaded.update_safety_settings(next).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

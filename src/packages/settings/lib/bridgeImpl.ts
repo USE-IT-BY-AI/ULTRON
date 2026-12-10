@@ -1,4 +1,5 @@
 import {
+  sanitizeSafetySettingsSnapshot,
   sanitizeSnapshot,
   sanitizeVoiceprintSnapshot,
   validateSlots,
@@ -8,6 +9,7 @@ import type {
   ApiKeyProviderId,
   ByokSettingsSnapshot,
   LlmSlotConfig,
+  SafetySettingsSnapshot,
   SttConfig,
   TtsConfig,
   VoiceprintSnapshot,
@@ -37,6 +39,10 @@ export interface SettingsClient {
   cancelVoiceprintEnrollment(): Promise<VoiceprintSnapshot>;
   skipVoiceprintEnrollment(): Promise<VoiceprintSnapshot>;
   clearVoiceprintEnrollment(): Promise<VoiceprintSnapshot>;
+  getSafetySettings(): Promise<SafetySettingsSnapshot>;
+  updateSafetySettings(
+    safety: SafetySettingsSnapshot
+  ): Promise<SafetySettingsSnapshot>;
 }
 
 export function buildSettingsClient(
@@ -114,6 +120,19 @@ export function buildSettingsClient(
     async clearVoiceprintEnrollment() {
       const raw = await invokeFn("clear_voiceprint_enrollment");
       return sanitizeVoiceprintSnapshot(raw);
+    },
+
+    async getSafetySettings() {
+      const raw = await invokeFn("get_safety_settings");
+      return sanitizeSafetySettingsSnapshot(raw);
+    },
+
+    async updateSafetySettings(safety) {
+      const sanitized = sanitizeSafetySettingsSnapshot(safety);
+      const raw = await invokeFn("update_safety_settings", {
+        safety: sanitized,
+      });
+      return sanitizeSafetySettingsSnapshot(raw);
     },
   };
 }

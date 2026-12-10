@@ -14,6 +14,7 @@ fn tray_labels(state: UltronState) -> (&'static str, &'static str) {
         UltronState::Listening => "ULTRON — Listening",
         UltronState::Thinking => "ULTRON — Thinking",
         UltronState::Acting => "ULTRON — Acting",
+        UltronState::Confirming => "ULTRON — Awaiting Confirmation",
         UltronState::Paused => "ULTRON — Paused",
     };
     let pause_text = if state == UltronState::Paused {

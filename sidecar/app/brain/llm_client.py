@@ -126,6 +126,13 @@ class BrainError(Exception):
 
 
 @dataclass(frozen=True)
+class ToolCallStep:
+    tool_name: str
+    tool_arguments: dict[str, object]
+    tool_tier: int
+
+
+@dataclass(frozen=True)
 class RouterDecision:
     kind: Literal["tool_call", "reply"]
     reply: str
@@ -133,6 +140,7 @@ class RouterDecision:
     tool_name: str | None = None
     tool_arguments: dict[str, object] | None = None
     tool_tier: int | None = None
+    tool_steps: tuple[ToolCallStep, ...] = ()
 
 
 def resolve_litellm_model(provider: str, model: str) -> str:
@@ -250,40 +258,18 @@ class BrainClient:
 
         tool_calls = getattr(message, "tool_calls", None) or []
         if tool_calls:
-            first_call = tool_calls[0]
-            func = getattr(first_call, "function", None)
-            tool_name = str(getattr(func, "name", "") or "").strip()
-            tool_def = tools.get(tool_name)
-            if tool_def is None:
-                raise BrainError("invalid_tool_call", f"Unknown tool requested: {tool_name}")
-
-            raw_args = getattr(func, "arguments", None)
-            if isinstance(raw_args, dict):
-                parsed_args = raw_args
-            elif isinstance(raw_args, str) and raw_args.strip():
-                try:
-                    loaded = json.loads(raw_args)
-                except json.JSONDecodeError as exc:
-                    raise BrainError(
-                        "invalid_tool_call", f"Invalid tool JSON arguments: {exc}"
-                    ) from exc
-                if not isinstance(loaded, dict):
-                    raise BrainError(
-                        "invalid_tool_call", "Tool arguments must decode to a JSON object."
-                    )
-                parsed_args = loaded
-            else:
-                parsed_args = {}
-
+            steps = tuple(_parse_tool_call(call, tools) for call in tool_calls)
+            first = steps[0]
             content = str(getattr(message, "content", None) or "").strip()
-            reply = content or f"Routing to {tool_name}."
+            reply = content or f"Routing to {first.tool_name}."
             return RouterDecision(
                 kind="tool_call",
                 reply=reply,
                 slot_used="fast_router",
-                tool_name=tool_name,
-                tool_arguments=parsed_args,
-                tool_tier=tool_def.tier,
+                tool_name=first.tool_name,
+                tool_arguments=first.tool_arguments,
+                tool_tier=first.tool_tier,
+                tool_steps=steps,
             )
 
         reply = str(getattr(message, "content", None) or "").strip()
@@ -294,3 +280,35 @@ class BrainClient:
             reply=reply,
             slot_used="fast_router",
         )
+
+
+def _parse_tool_call(call: object, tools: ToolRegistry) -> ToolCallStep:
+    func = getattr(call, "function", None)
+    tool_name = str(getattr(func, "name", "") or "").strip()
+    tool_def = tools.get(tool_name)
+    if tool_def is None:
+        raise BrainError("invalid_tool_call", f"Unknown tool requested: {tool_name}")
+
+    raw_args = getattr(func, "arguments", None)
+    if isinstance(raw_args, dict):
+        parsed_args = raw_args
+    elif isinstance(raw_args, str) and raw_args.strip():
+        try:
+            loaded = json.loads(raw_args)
+        except json.JSONDecodeError as exc:
+            raise BrainError(
+                "invalid_tool_call", f"Invalid tool JSON arguments: {exc}"
+            ) from exc
+        if not isinstance(loaded, dict):
+            raise BrainError(
+                "invalid_tool_call", "Tool arguments must decode to a JSON object."
+            )
+        parsed_args = loaded
+    else:
+        parsed_args = {}
+
+    return ToolCallStep(
+        tool_name=tool_name,
+        tool_arguments=parsed_args,
+        tool_tier=tool_def.tier,
+    )

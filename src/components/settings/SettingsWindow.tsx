@@ -2,9 +2,11 @@ import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 import {
+  createDefaultSafetySettingsSnapshot,
   createDefaultSettingsSnapshot,
   createDefaultVoiceprintSnapshot,
   getApiKeyProviders,
+  getCategoryLockMetadata,
   getSupportedProviders,
   getSupportedSttProviders,
   getSupportedTtsProviders,
@@ -13,8 +15,10 @@ import {
   validateSpeechConfig,
   type ApiKeyProviderId,
   type ByokSettingsSnapshot,
+  type CategoryLockId,
   type LlmSlotConfig,
   type ProviderId,
+  type SafetySettingsSnapshot,
   type SttConfig,
   type SttProviderId,
   type TtsConfig,
@@ -108,6 +112,7 @@ export function SettingsWindow() {
     []
   );
   const apiKeyProviders = getApiKeyProviders();
+  const categoryLockDefs = getCategoryLockMetadata();
   const sttProviders = getSupportedSttProviders();
   const ttsProviders = getSupportedTtsProviders();
 
@@ -126,6 +131,9 @@ export function SettingsWindow() {
   const [voiceprint, setVoiceprint] = useState<VoiceprintSnapshot>(
     createDefaultVoiceprintSnapshot
   );
+  const [safetySettings, setSafetySettings] = useState<SafetySettingsSnapshot>(
+    createDefaultSafetySettingsSnapshot
+  );
   const [enrolling, setEnrolling] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -135,11 +143,14 @@ export function SettingsWindow() {
     let active = true;
     void (async () => {
       try {
-        const [loaded, loadedVp] = await Promise.all([
+        const [loaded, loadedVp, loadedSafety] = await Promise.all([
           client.getSettings(),
           client
             .getVoiceprintStatus()
             .catch(() => createDefaultVoiceprintSnapshot()),
+          client
+            .getSafetySettings()
+            .catch(() => createDefaultSafetySettingsSnapshot()),
         ]);
         if (!active) {
           return;
@@ -150,6 +161,7 @@ export function SettingsWindow() {
         setSttDraft(loaded.stt);
         setTtsDraft(loaded.tts);
         setVoiceprint(loadedVp);
+        setSafetySettings(loadedSafety);
       } catch (err) {
         if (active) {
           setErrorMessage(
@@ -715,6 +727,97 @@ export function SettingsWindow() {
                   Reset Voiceprint
                 </button>
               ) : null}
+            </div>
+          </div>
+        </section>
+
+        <section className="space-y-3">
+          <div>
+            <h2 className="text-sm font-semibold text-zinc-200">
+              Confirmation Gate, Touch ID &amp; Category Locks
+            </h2>
+            <p className="text-xs text-zinc-400">
+              All Category Locks are disabled by default. Enabling a lock
+              deterministically blocks that group of Sensitive actions in Rust.
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4 space-y-3">
+            <label className="flex items-start justify-between gap-3 rounded-lg border border-zinc-800 bg-zinc-950/60 px-3 py-2.5 text-xs">
+              <div>
+                <div className="font-medium text-zinc-100">
+                  Require Touch ID at Confirmation Gate (with automatic macOS
+                  password / Apple Watch fallback)
+                </div>
+                <div className="text-[11px] text-zinc-400">
+                  Invokes macOS LocalAuthentication (deviceOwnerAuthentication)
+                  as an extra presence check after confirming Sensitive actions.
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                disabled={busy}
+                checked={safetySettings.touch_id_enabled}
+                onChange={(event) => {
+                  const nextSafety: SafetySettingsSnapshot = {
+                    ...safetySettings,
+                    touch_id_enabled: event.target.checked,
+                  };
+                  void runBusyAction(async () => {
+                    const saved = await client.updateSafetySettings(nextSafety);
+                    setSafetySettings(saved);
+                    setStatusMessage("Updated Touch ID Confirmation setting.");
+                    setErrorMessage(null);
+                  });
+                }}
+                className="mt-1 h-4 w-4 accent-emerald-500"
+              />
+            </label>
+
+            <div className="grid gap-2 sm:grid-cols-2">
+              {categoryLockDefs.map((lockDef) => {
+                const locked =
+                  safetySettings.category_locks[lockDef.id as CategoryLockId];
+                return (
+                  <label
+                    key={lockDef.id}
+                    className="flex items-start justify-between gap-3 rounded-lg border border-zinc-800 bg-zinc-950/60 px-3 py-2 text-xs"
+                  >
+                    <div>
+                      <div className="font-medium text-zinc-100">
+                        {lockDef.label}
+                      </div>
+                      <div className="text-[11px] text-zinc-400">
+                        {lockDef.description}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      disabled={busy}
+                      checked={locked}
+                      onChange={(event) => {
+                        const nextSafety: SafetySettingsSnapshot = {
+                          ...safetySettings,
+                          category_locks: {
+                            ...safetySettings.category_locks,
+                            [lockDef.id]: event.target.checked,
+                          },
+                        };
+                        void runBusyAction(async () => {
+                          const saved =
+                            await client.updateSafetySettings(nextSafety);
+                          setSafetySettings(saved);
+                          setStatusMessage(
+                            `Updated ${lockDef.label} Category Lock.`
+                          );
+                          setErrorMessage(null);
+                        });
+                      }}
+                      className="mt-1 h-4 w-4 accent-amber-500"
+                    />
+                  </label>
+                );
+              })}
             </div>
           </div>
         </section>

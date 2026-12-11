@@ -627,13 +627,14 @@ impl UltronHost {
     }
 
     pub fn issue_audio_command(&self, audio: PostVadAudioBuffer) -> Result<CommandResult, HostError> {
-        self.issue_audio_command_with_status(audio, None)
+        self.issue_audio_command_with_context(audio, None, None)
     }
 
-    pub fn issue_audio_command_with_status(
+    pub fn issue_audio_command_with_context(
         &self,
         audio: PostVadAudioBuffer,
         voiceprint_status: Option<VoiceprintAuditStatus>,
+        is_follow_up: Option<bool>,
     ) -> Result<CommandResult, HostError> {
         let audio_base64 = base64::engine::general_purpose::STANDARD.encode(&audio.pcm_s16le);
         let sample_rate = audio.sample_rate;
@@ -650,6 +651,7 @@ impl UltronHost {
             channels,
             voiceprint_score,
             voiceprint_status: vp_status,
+            is_follow_up,
         })
     }
 

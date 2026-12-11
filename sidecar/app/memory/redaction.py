@@ -28,7 +28,7 @@ _SENSITIVE_FIELD_RE = re.compile(
     r"(?i)(?:[\"']?(?:api[_-]?key|password|passwd|passcode|secret|token|authorization|"
     r"audio_base64|screenshot_base64|image_base64|screenshot|raw_audio)[\"']?"
     r"\s*[:=]\s*)"
-    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;}\]]+)"
+    r"(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+)"
 )
 _SPOKEN_SECRET_EN_RE = re.compile(
     r"(?i)\b((?:my\s+)?(?:password|passcode|api\s+key|secret\s+key)\s+is)\s+([^\s,;.!?]+)"

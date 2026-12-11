@@ -308,6 +308,8 @@ pub enum IpcOutbound {
         voiceprint_score: f32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         voiceprint_status: Option<VoiceprintAuditStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        is_follow_up: Option<bool>,
     },
     #[serde(rename = "os.tool_response")]
     OsToolResponse(OsToolResponse),

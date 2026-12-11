@@ -16,8 +16,6 @@ import {
   AUDIT_VOICEPRINT_OPTIONS,
   DEFAULT_SESSION_TIMEOUT_SECONDS,
   createAuditWorkspaceController,
-  validateAuditPurgeRequest,
-  validateMemorySettings,
 } from "../audit.ts";
 import { createSettingsClient } from "../bridge.ts";
 
@@ -392,27 +390,6 @@ export async function runSettingsTests(): Promise<void> {
     300,
     "Session Memory idle timeout defaults to 300 seconds (5 minutes)"
   );
-  assertEqual(
-    validateMemorySettings({ session_timeout_seconds: 0 }).valid,
-    false,
-    "rejects zero session timeout"
-  );
-  assertEqual(
-    validateMemorySettings({ session_timeout_seconds: -5 }).valid,
-    false,
-    "rejects negative session timeout"
-  );
-  assertEqual(
-    validateMemorySettings({ session_timeout_seconds: 90_000 }).valid,
-    false,
-    "rejects session timeout exceeding 24h"
-  );
-  assertEqual(
-    validateAuditPurgeRequest({ scope: "date_range", start_at: "", end_at: "" })
-      .valid,
-    false,
-    "date_range purge requires at least start_at or end_at"
-  );
   assertTrue(
     AUDIT_VOICEPRINT_OPTIONS.includes("failed") &&
       AUDIT_VOICEPRINT_OPTIONS.includes("verified_strict"),
@@ -522,9 +499,37 @@ export async function runSettingsTests(): Promise<void> {
   );
   assertEqual(hydrated.page.total_count, 2, "hydrates initial audit entries");
 
+  workspace.setTimeoutDraft(-5);
+  const negativeTimeout = await workspace.saveTimeout();
+  assertEqual(
+    negativeTimeout.ok,
+    false,
+    "workspace rejects negative session timeout"
+  );
+
+  workspace.setTimeoutDraft(90_000);
+  const excessiveTimeout = await workspace.saveTimeout();
+  assertEqual(
+    excessiveTimeout.ok,
+    false,
+    "workspace rejects session timeout exceeding 24h"
+  );
+
   workspace.setTimeoutDraft(0);
   const badTimeout = await workspace.saveTimeout();
   assertEqual(badTimeout.ok, false, "workspace rejects zero timeout");
+
+  workspace.updateFilters({ start_at: "", end_at: "" });
+  const missingRange = await workspace.purgeRange();
+  assertEqual(
+    missingRange.ok,
+    false,
+    "workspace rejects date_range purge when both bounds are empty"
+  );
+
+  workspace.updateFilters({ start_at: "2026-12-10", end_at: "2026-12-09" });
+  const reversedRange = await workspace.purgeRange();
+  assertEqual(reversedRange.ok, false, "workspace rejects inverted date range");
 
   workspace.setTimeoutDraft(180);
   const savedTimeout = await workspace.saveTimeout();

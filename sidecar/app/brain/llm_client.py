@@ -269,16 +269,37 @@ def _build_conversation_messages(
             messages.append({"role": "assistant", "content": assistant_summary})
 
     if pending_clarification is not None:
-        candidate_labels = ", ".join(c.label for c in pending_clarification.candidates)
+        formatted_candidates: list[str] = []
+        for c in pending_clarification.candidates:
+            if c.arguments:
+                args_json = json.dumps(
+                    c.arguments, ensure_ascii=False, sort_keys=True
+                )
+                formatted_candidates.append(f"{c.label} (arguments={args_json})")
+            else:
+                formatted_candidates.append(c.label)
+        candidate_list = "; ".join(formatted_candidates)
+        tool_hint = ""
+        if pending_clarification.tool_name:
+            tool_hint = f" Pending tool: {pending_clarification.tool_name}"
+            if pending_clarification.tool_arguments:
+                tool_args_json = json.dumps(
+                    pending_clarification.tool_arguments,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+                tool_hint += f" base_arguments={tool_args_json}"
+            tool_hint += "."
         messages.append(
             {
                 "role": "system",
                 "content": (
                     "PENDING CLARIFICATION (ONE QUESTION ALREADY ASKED): "
                     f"Original command: {pending_clarification.original_command!r}. "
-                    f"Question asked: {pending_clarification.question!r}. "
-                    f"Candidates: [{candidate_labels}]. "
-                    "Do NOT ask another Clarifying Question; resolve the Owner's follow-up now."
+                    f"Question asked: {pending_clarification.question!r}.{tool_hint} "
+                    f"Candidates: [{candidate_list}]. "
+                    "Do NOT ask another Clarifying Question; resolve the Owner's follow-up now "
+                    "and merge the chosen candidate's arguments into the tool call."
                 ),
             }
         )

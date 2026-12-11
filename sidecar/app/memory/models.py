@@ -6,6 +6,7 @@ from typing import Literal
 from app.memory.redaction import sanitize_audit_mapping, sanitize_audit_text
 
 DEFAULT_SESSION_TIMEOUT_SECONDS = 300
+DEFAULT_CLARIFICATION_TIMEOUT_SECONDS = 15.0
 MIN_SESSION_TIMEOUT_SECONDS = 1
 MAX_SESSION_TIMEOUT_SECONDS = 86_400
 MAX_SESSION_TURNS = 12

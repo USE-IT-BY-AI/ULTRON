@@ -261,12 +261,15 @@ impl VoicePipeline {
                                 CommandTrigger::PushToTalk => {
                                     buffer.voiceprint_score = 1.0;
                                     dispatch_voiceprint.reset_failures();
-                                    let _ = dispatch_host.issue_audio_command_with_status(
+                                    let _ = dispatch_host.issue_audio_command_with_context(
                                         buffer,
                                         Some(VoiceprintAuditStatus::PttBypass),
+                                        Some(false),
                                     );
                                 }
                                 CommandTrigger::WakeWord | CommandTrigger::FollowUp => {
+                                    let is_follow_up =
+                                        matches!(trigger, CommandTrigger::FollowUp);
                                     let outcome = buffer.to_i16_samples().and_then(|pcm| {
                                         dispatch_voiceprint
                                             .verify_command(&pcm, VerificationTier::Standard)
@@ -275,9 +278,10 @@ impl VoicePipeline {
                                         Ok(verdict) if verdict.passed => {
                                             dispatch_voiceprint.reset_failures();
                                             buffer.voiceprint_score = verdict.score;
-                                            let _ = dispatch_host.issue_audio_command_with_status(
+                                            let _ = dispatch_host.issue_audio_command_with_context(
                                                 buffer,
                                                 Some(VoiceprintAuditStatus::VerifiedStandard),
+                                                Some(is_follow_up),
                                             );
                                         }
                                         Err(_) | Ok(_) => {

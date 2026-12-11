@@ -92,6 +92,42 @@ def test_session_memory_retains_turns_within_timeout_and_clears_after_expiry(
     assert "myVoiceSecret42" not in sanitize_audit_text(
         "My password is myVoiceSecret42."
     )
+    escaped_sanitized = sanitize_audit_text(
+        '{"password": "my\\"escapedSecret99", "note": "ok"}'
+    )
+    assert "escapedSecret99" not in escaped_sanitized
+    assert "ok" in escaped_sanitized
+
+
+def test_pending_clarification_expires_after_followup_window_while_retaining_session_turns(
+    tmp_path: Path,
+) -> None:
+    from app.memory.store import DEFAULT_CLARIFICATION_TIMEOUT_SECONDS
+
+    now_ms = 1_700_000_000_000
+    store = MemoryStore(db_path=tmp_path / "clarify_ttl.db", clock_ms=lambda: now_ms)
+    store.append_session_turn(
+        cmd_id="cmd-turn-1",
+        command_text="Open report",
+        reply_text="Which report?",
+        idle_timeout_seconds=300,
+    )
+    store.set_pending_clarification(
+        PendingClarification(
+            original_command="Open report",
+            question="Which report?",
+            candidates=(ClarificationCandidate(label="Q4.pdf"),),
+            created_at_ms=now_ms,
+        ),
+        idle_timeout_seconds=300,
+    )
+
+    assert store.get_active_clarification(idle_timeout_seconds=300) is not None
+    now_ms += int((DEFAULT_CLARIFICATION_TIMEOUT_SECONDS + 1.0) * 1000)
+
+    # Follow-up clarification expired after ~15s window, while 5-min session turns stay active
+    assert store.get_active_clarification(idle_timeout_seconds=300) is None
+    assert len(store.load_active_session_turns(idle_timeout_seconds=300)) == 1
 
 
 def test_audit_log_redacts_secrets_and_binary_enforces_append_only_and_supports_owner_purge(

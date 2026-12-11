@@ -9,6 +9,7 @@ import threading
 import time
 
 from app.memory.models import (
+    DEFAULT_CLARIFICATION_TIMEOUT_SECONDS,
     DEFAULT_SESSION_TIMEOUT_SECONDS,
     MAX_SESSION_TIMEOUT_SECONDS,
     MAX_SESSION_TURNS,
@@ -32,6 +33,7 @@ from app.memory.redaction import (
 )
 
 __all__ = [
+    "DEFAULT_CLARIFICATION_TIMEOUT_SECONDS",
     "DEFAULT_SESSION_TIMEOUT_SECONDS",
     "MAX_SESSION_TIMEOUT_SECONDS",
     "MAX_SESSION_TURNS",
@@ -371,7 +373,14 @@ class MemoryStore:
         self,
         *,
         idle_timeout_seconds: float = DEFAULT_SESSION_TIMEOUT_SECONDS,
+        clarification_timeout_seconds: float | None = None,
     ) -> PendingClarification | None:
+        clar_timeout = (
+            clarification_timeout_seconds
+            if clarification_timeout_seconds is not None
+            else min(idle_timeout_seconds, DEFAULT_CLARIFICATION_TIMEOUT_SECONDS)
+        )
+        clar_timeout_ms = _validate_positive_timeout_ms(clar_timeout)
         now_ms = self._clock_ms()
         with self._lock, self._connect() as conn:
             if self._expire_if_idle_conn(
@@ -385,9 +394,17 @@ class MemoryStore:
                 "SELECT pending_clarification_json FROM session_state WHERE session_key = ?",
                 (_DEFAULT_SESSION_KEY,),
             ).fetchone()
-        if row is None or not row["pending_clarification_json"]:
-            return None
-        parsed = json.loads(str(row["pending_clarification_json"]))
+            if row is None or not row["pending_clarification_json"]:
+                return None
+            parsed = json.loads(str(row["pending_clarification_json"]))
+            created_at_ms = int(parsed.get("created_at_ms", 0))
+            if created_at_ms > 0 and now_ms - created_at_ms >= clar_timeout_ms:
+                conn.execute(
+                    "UPDATE session_state SET pending_clarification_json = NULL WHERE session_key = ?",
+                    (_DEFAULT_SESSION_KEY,),
+                )
+                conn.commit()
+                return None
         cands = ClarificationCandidate.parse_list(parsed.get("candidates"))
         raw_tool_args = parsed.get("tool_arguments")
         tool_args = (
@@ -402,20 +419,8 @@ class MemoryStore:
             tool_name=parsed.get("tool_name"),
             tool_arguments=tool_args,
             language=str(parsed.get("language", "en")),
-            created_at_ms=int(parsed.get("created_at_ms", 0)),
+            created_at_ms=created_at_ms,
         )
-
-    def clear_session_memory(self) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                "DELETE FROM session_turns WHERE session_key = ?",
-                (_DEFAULT_SESSION_KEY,),
-            )
-            conn.execute(
-                "DELETE FROM session_state WHERE session_key = ?",
-                (_DEFAULT_SESSION_KEY,),
-            )
-            conn.commit()
 
     def append_audit_entry(
         self,
@@ -645,20 +650,13 @@ class MemoryRuntimeRegistry:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._stores: dict[Path, MemoryStore] = {}
-        self._clock_override: Callable[[], int] | None = None
-
-    def set_clock_override(self, clock_ms: Callable[[], int] | None) -> None:
-        with self._lock:
-            self._clock_override = clock_ms
-            self._stores.clear()
 
     def resolve_current(self) -> MemoryStore:
         db_path = default_memory_db_path().resolve()
         with self._lock:
             store = self._stores.get(db_path)
             if store is None:
-                clock = self._clock_override or _default_clock_ms
-                store = MemoryStore(db_path=db_path, clock_ms=clock)
+                store = MemoryStore(db_path=db_path, clock_ms=_default_clock_ms)
                 self._stores[db_path] = store
             return store
 

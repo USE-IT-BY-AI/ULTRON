@@ -2552,6 +2552,260 @@ def test_ws_llm_clarifying_question_enforces_at_most_one_question_and_rankable_s
 
     followup_tools = [t["function"]["name"] for t in llm_stub.requests[2]["body"]["tools"]]
     assert "ask_clarifying_question" not in followup_tools
+    followup_sys = " ".join(
+        m["content"]
+        for m in llm_stub.requests[2]["body"]["messages"]
+        if m["role"] == "system"
+    )
+    assert "Pending tool: calendar_and_reminders" in followup_sys
+    assert '"operation": "create"' in followup_sys
+    assert '"title": "Pay rent"' in followup_sys
+
+
+def test_ws_hardening_followup_clear_multistep_audit_abort_and_date_range_purge(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import asyncio
+    import sqlite3
+    import time
+    import app.main as app_main
+
+    db_path = tmp_path / "hardening_ws.db"
+    monkeypatch.setenv("ULTRON_MEMORY_DB_PATH", str(db_path))
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+
+    llm_stub = _StubLlmServer()
+    # 1) Ambiguous prompt -> clarifying_question
+    llm_stub.queue_response(
+        200,
+        _chat_tool_call_response(
+            "ask_clarifying_question",
+            {
+                "question": "Which Ahmed?",
+                "target_tool": "send_message",
+                "candidates": [{"label": "Ahmed Ali", "score": 0.9}],
+            },
+        ),
+    )
+    # 2) Multi-step response -> must log all steps in action_summary, and redact secrets
+    llm_stub.queue_response(
+        200,
+        {
+            "id": "chatcmpl-multi-audit",
+            "object": "chat.completion",
+            "created": 1700000000,
+            "model": "gpt-4o-mini",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_step_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "open_application",
+                                    "arguments": json.dumps({"app_name": "Notes"}),
+                                },
+                            },
+                            {
+                                "id": "call_step_2",
+                                "type": "function",
+                                "function": {
+                                    "name": "clipboard_action",
+                                    "arguments": json.dumps(
+                                        {"operation": "write", "value": "secretToken=hidden"}
+                                    ),
+                                },
+                            },
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+        },
+    )
+
+    client = TestClient(app)
+    try:
+        with client.websocket_connect(
+            "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+        ) as ws:
+            ws.send_json(
+                {
+                    "type": "config.sync",
+                    "session_timeout_seconds": 0.15,
+                    "fast_router": {
+                        "provider": "custom",
+                        "model": "router-fast-v1",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-router-secret",
+                    },
+                    "vision_computer_use": {
+                        "provider": "custom",
+                        "model": "vision-v1",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-vision-secret",
+                    },
+                }
+            )
+            assert ws.receive_json() == {"type": "config.synced"}
+
+            # Ask clarifying question -> sets pending_clarification
+            ws.send_json(
+                {
+                    "type": "command.execute",
+                    "id": "cmd-h-clarify",
+                    "text": "Message Ahmed",
+                    "voiceprint_status": "verified_standard",
+                    "voiceprint_score": 0.75,
+                }
+            )
+            msgs_q = [ws.receive_json() for _ in range(5)]
+            assert any(m.get("action") == "clarifying_question" for m in msgs_q)
+
+            # New top-level Wake Word / PTT command (is_follow_up=False) clears unanswered clarification
+            ws.send_json(
+                {
+                    "type": "command.execute",
+                    "id": "cmd-h-fresh",
+                    "text": "Open Notes and copy note",
+                    "is_follow_up": False,
+                    "voiceprint_status": "verified_standard",
+                    "voiceprint_score": 0.80,
+                }
+            )
+            msgs_multi = [ws.receive_json() for _ in range(5)]
+            res_multi = next(m for m in msgs_multi if m.get("type") == "command.result")
+            assert res_multi["action"] == "tool_call"
+
+            ws.send_json({"type": "audit.query", "id": "q-multi", "search": "Open Notes"})
+            q_multi = ws.receive_json()
+            summary = q_multi["entries"][0]["action_summary"]
+            assert "open_application(Notes)" in summary
+            assert "clipboard_action" in summary
+
+            # Pending clarification must have been cleared by is_follow_up=False
+            fresh_req_messages = llm_stub.requests[1]["body"]["messages"]
+            assert not any(
+                "PENDING CLARIFICATION (ONE QUESTION ALREADY ASKED)"
+                in m.get("content", "")
+                for m in fresh_req_messages
+            )
+
+            # In-flight command aborted via security.abort preserves command_text, voiceprint, & proactive expiry
+            orig_router = app_main._router
+
+            class _SlowAbortRouter:
+                async def handle_command(
+                    self, _text: str, _cfg: object, **_kwargs: object
+                ) -> object:
+                    await asyncio.sleep(30)
+                    return None
+
+            monkeypatch.setattr(app_main, "_router", _SlowAbortRouter())
+            try:
+                ws.send_json(
+                    {
+                        "type": "command.execute",
+                        "id": "cmd-h-abort",
+                        "text": 'Delete password="abc\\"escapedLeakTail" now',
+                        "voiceprint_status": "verified_standard",
+                        "voiceprint_score": 0.77,
+                    }
+                )
+                assert ws.receive_json()["state"] == "listening"
+                assert ws.receive_json()["state"] == "thinking"
+                ws.send_json(
+                    {
+                        "type": "security.abort",
+                        "id": "abort-h-1",
+                        "reason": "kill_switch",
+                    }
+                )
+                assert ws.receive_json()["state"] == "standby"
+                abort_res = ws.receive_json()
+                assert abort_res["aborted"] is True
+            finally:
+                monkeypatch.setattr(app_main, "_router", orig_router)
+
+            ws.send_json({"type": "audit.query", "id": "q-abort", "outcome": "aborted"})
+            q_abort = ws.receive_json()
+            assert q_abort["total_count"] == 1
+            abort_entry = q_abort["entries"][0]
+            assert abort_entry["voiceprint_status"] == "verified_standard"
+            assert abort_entry["voiceprint_score"] == pytest.approx(0.77)
+            assert "Delete" in abort_entry["command_text"]
+            assert "escapedLeakTail" not in abort_entry["command_text"]
+
+            # Proactive expiry still runs after security.abort (~0.15s timeout)
+            time.sleep(0.25)
+            with sqlite3.connect(db_path) as conn:
+                remaining_turns = conn.execute(
+                    "SELECT COUNT(*) FROM session_turns"
+                ).fetchone()[0]
+            assert remaining_turns == 0
+
+            # Seed one historical audit row and verify /ws date_range purge
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    """
+                    INSERT INTO audit_log (
+                        created_at, created_at_ms, cmd_id, command_text, voiceprint_status,
+                        voiceprint_score, handled_by, action, tool_tier, tool_name,
+                        action_summary, outcome, reply_text, error_code
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "2023-11-14T10:00:00.000Z",
+                        1_700_000_000_000,
+                        "cmd-old-1",
+                        "Old command",
+                        "ptt_bypass",
+                        1.0,
+                        "router",
+                        "tool_call",
+                        1,
+                        "open_application",
+                        "Notes",
+                        "success",
+                        "Opened Notes.",
+                        None,
+                    ),
+                )
+                conn.commit()
+
+            ws.send_json(
+                {
+                    "type": "audit.purge",
+                    "id": "p-range-err",
+                    "scope": "date_range",
+                    "owner_confirmed": True,
+                }
+            )
+            assert ws.receive_json()["type"] == "audit.error"
+
+            ws.send_json(
+                {
+                    "type": "audit.purge",
+                    "id": "p-range-ok",
+                    "scope": "date_range",
+                    "start_at": "2023-11-14",
+                    "end_at": "2023-11-14",
+                    "owner_confirmed": True,
+                }
+            )
+            p_range = ws.receive_json()
+            assert p_range["type"] == "audit.purge_result"
+            assert p_range["scope"] == "date_range"
+            assert p_range["deleted"] == 1
+
+            ws.send_json({"type": "audit.query", "id": "q-remaining", "search": "Old command"})
+            assert ws.receive_json()["total_count"] == 0
+    finally:
+        llm_stub.close()
 
 
 

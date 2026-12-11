@@ -178,6 +178,13 @@ export function validateAuditPurgeRequest(request: AuditPurgeRequest): {
         normalized: null,
       };
     }
+    if (startAt && endAt && startAt > endAt) {
+      return {
+        valid: false,
+        error: "Start date must be on or before end date.",
+        normalized: null,
+      };
+    }
     return {
       valid: true,
       error: null,

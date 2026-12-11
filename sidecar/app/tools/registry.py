@@ -246,9 +246,6 @@ class ToolRegistry:
     def get(self, name: str) -> ToolDefinition | None:
         return self._by_name.get(name)
 
-    def all_tools(self) -> tuple[ToolDefinition, ...]:
-        return self._tools
-
     def is_safe_rankable(
         self, name: str, arguments: dict[str, object] | None = None
     ) -> bool:

@@ -8,6 +8,18 @@ class ToolDefinition:
     tier: int
     domain: str
     parameters: dict[str, object]
+    safe_rankable: bool = False
+    safe_operations: frozenset[str] = frozenset()
+
+    def is_safe_rankable(
+        self, arguments: dict[str, object] | None = None
+    ) -> bool:
+        if self.safe_rankable:
+            return True
+        if self.safe_operations and isinstance(arguments, dict):
+            op = str(arguments.get("operation") or "").strip().lower()
+            return op in self.safe_operations
+        return False
 
     def to_openai_tool(self) -> dict[str, object]:
         return {
@@ -26,6 +38,7 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
         description="Launch or focus a macOS application by name.",
         tier=1,
         domain="app_management",
+        safe_rankable=True,
         parameters={
             "type": "object",
             "properties": {
@@ -58,6 +71,7 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
         description="Resize, snap, tile, minimize, or focus an application window.",
         tier=1,
         domain="window_management",
+        safe_rankable=True,
         parameters={
             "type": "object",
             "properties": {
@@ -78,6 +92,7 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
         description="Search local files via Spotlight or reveal a file in Finder.",
         tier=1,
         domain="file_management",
+        safe_rankable=True,
         parameters={
             "type": "object",
             "properties": {
@@ -124,6 +139,7 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
         description="Control system volume, mute state, media playback, or take a screenshot.",
         tier=1,
         domain="media_capture",
+        safe_rankable=True,
         parameters={
             "type": "object",
             "properties": {
@@ -138,6 +154,9 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
         description="Query or create macOS Calendar events, Reminders, Notes, or Clock timers/alarms.",
         tier=1,
         domain="calendar_notes_clock",
+        safe_operations=frozenset(
+            {"list", "query", "search", "get", "read", "show", "check"}
+        ),
         parameters={
             "type": "object",
             "properties": {
@@ -168,6 +187,7 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
         description="Open a URL or web search in the default browser or inspect the active tab.",
         tier=2,
         domain="web_browsing",
+        safe_rankable=True,
         parameters={
             "type": "object",
             "properties": {
@@ -225,6 +245,15 @@ class ToolRegistry:
 
     def get(self, name: str) -> ToolDefinition | None:
         return self._by_name.get(name)
+
+    def all_tools(self) -> tuple[ToolDefinition, ...]:
+        return self._tools
+
+    def is_safe_rankable(
+        self, name: str, arguments: dict[str, object] | None = None
+    ) -> bool:
+        tool = self._by_name.get(name)
+        return tool.is_safe_rankable(arguments) if tool is not None else False
 
     def to_openai_tools(self) -> list[dict[str, object]]:
         return [tool.to_openai_tool() for tool in self._tools]

@@ -1,14 +1,14 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import {
-  createDefaultMemorySettingsSnapshot,
-  createEmptyAuditLogPage,
-  normalizeAuditLogQuery,
-  validateAuditPurge,
-  validateMemorySettingsConfig,
-  type AuditLogPage,
-  type MemorySettingsSnapshot,
-} from "../../packages/settings/index.ts";
+  AUDIT_OUTCOME_OPTIONS,
+  AUDIT_VOICEPRINT_OPTIONS,
+  MAX_SESSION_TIMEOUT_SECONDS,
+  MIN_SESSION_TIMEOUT_SECONDS,
+  createAuditWorkspaceController,
+  type AuditActionFeedback,
+  type AuditWorkspaceState,
+} from "../../packages/settings/audit.ts";
 import type { SettingsClient } from "../../packages/settings/bridge.ts";
 
 interface AuditLogSectionProps {
@@ -24,91 +24,22 @@ export function AuditLogSection({
   onBusyAction,
   onFeedback,
 }: AuditLogSectionProps) {
-  const [memorySettings, setMemorySettings] = useState<MemorySettingsSnapshot>(
-    createDefaultMemorySettingsSnapshot
+  const controller = useMemo(
+    () => createAuditWorkspaceController(client),
+    [client]
   );
-  const [auditPage, setAuditPage] = useState<AuditLogPage>(
-    createEmptyAuditLogPage
+  const [view, setView] = useState<AuditWorkspaceState>(() =>
+    controller.getState()
   );
-  const [search, setSearch] = useState("");
-  const [outcome, setOutcome] = useState("");
-  const [voiceprintStatus, setVoiceprintStatus] = useState("");
-  const [startDate, setStartDate] = useState("");
-  const [endDate, setEndDate] = useState("");
 
   useEffect(() => {
-    let active = true;
-    void (async () => {
-      const [loadedMem, loadedAudit] = await Promise.all([
-        client
-          .getMemorySettings()
-          .catch(() => createDefaultMemorySettingsSnapshot()),
-        client
-          .queryAuditLogs({ limit: 100 })
-          .catch(() => createEmptyAuditLogPage()),
-      ]);
-      if (!active) {
-        return;
-      }
-      setMemorySettings(loadedMem);
-      setAuditPage(loadedAudit);
-    })();
-    return () => {
-      active = false;
-    };
-  }, [client]);
+    const unsubscribe = controller.subscribe(setView);
+    void controller.hydrate();
+    return unsubscribe;
+  }, [controller]);
 
-  const refreshAuditLogs = async () => {
-    const query = normalizeAuditLogQuery({
-      search,
-      outcome,
-      voiceprint_status: voiceprintStatus,
-      start_at: startDate,
-      end_at: endDate,
-      limit: 100,
-    });
-    const page = await client.queryAuditLogs(query);
-    setAuditPage(page);
-  };
-
-  const handleSaveTimeout = () => {
-    const check = validateMemorySettingsConfig(memorySettings);
-    if (!check.valid) {
-      onFeedback(null, check.error ?? "Invalid session memory settings.");
-      return;
-    }
-    void onBusyAction(async () => {
-      const saved = await client.updateMemorySettings(memorySettings);
-      setMemorySettings(saved);
-      onFeedback(
-        `Saved Session Memory idle timeout (${saved.session_timeout_seconds}s).`,
-        null
-      );
-    });
-  };
-
-  const handlePurge = (scope: "all" | "date_range") => {
-    const req =
-      scope === "all"
-        ? { scope: "all" as const }
-        : {
-            scope: "date_range" as const,
-            start_at: startDate,
-            end_at: endDate,
-          };
-    const check = validateAuditPurge(req);
-    if (!check.valid) {
-      onFeedback(null, check.error ?? "Invalid audit purge request.");
-      return;
-    }
-    void onBusyAction(async () => {
-      const res = await client.purgeAuditLogs(req);
-      await refreshAuditLogs();
-      onFeedback(
-        `Purged ${res.deleted} Audit Log ${res.deleted === 1 ? "entry" : "entries"} (${res.scope === "all" ? "complete purge" : "date range"}).`,
-        null
-      );
-    });
+  const applyFeedback = (feedback: AuditActionFeedback) => {
+    onFeedback(feedback.statusMessage, feedback.errorMessage);
   };
 
   return (
@@ -130,14 +61,12 @@ export function AuditLogSection({
             <span>Idle Timeout (seconds)</span>
             <input
               type="number"
-              min={0}
-              max={86400}
-              value={memorySettings.session_timeout_seconds}
+              min={MIN_SESSION_TIMEOUT_SECONDS}
+              max={MAX_SESSION_TIMEOUT_SECONDS}
+              value={view.memory.session_timeout_seconds}
               onChange={(event) => {
                 const parsed = Number.parseInt(event.target.value || "0", 10);
-                setMemorySettings({
-                  session_timeout_seconds: Number.isNaN(parsed) ? 0 : parsed,
-                });
+                controller.setTimeoutDraft(Number.isNaN(parsed) ? 0 : parsed);
               }}
               className="w-36 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-400"
             />
@@ -146,7 +75,11 @@ export function AuditLogSection({
           <button
             type="button"
             disabled={busy}
-            onClick={handleSaveTimeout}
+            onClick={() =>
+              void onBusyAction(async () => {
+                applyFeedback(await controller.saveTimeout());
+              })
+            }
             className="rounded-lg bg-emerald-500 px-3 py-2 text-xs font-medium text-zinc-950 hover:bg-emerald-400 disabled:opacity-50"
           >
             Save Timeout
@@ -171,45 +104,48 @@ export function AuditLogSection({
             <input
               type="text"
               placeholder="Search text or tool..."
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
+              value={view.filters.search}
+              onChange={(event) =>
+                controller.updateFilters({ search: event.target.value })
+              }
               className="sm:col-span-2 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-400"
             />
             <select
-              value={outcome}
-              onChange={(event) => setOutcome(event.target.value)}
+              value={view.filters.outcome}
+              onChange={(event) =>
+                controller.updateFilters({ outcome: event.target.value })
+              }
               className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-400"
             >
               <option value="">All Outcomes</option>
-              <option value="success">success</option>
-              <option value="clarifying_question">clarifying_question</option>
-              <option value="rejected">rejected</option>
-              <option value="timed_out">timed_out</option>
-              <option value="category_locked">category_locked</option>
-              <option value="aborted">aborted</option>
-              <option value="error">error</option>
+              {AUDIT_OUTCOME_OPTIONS.map((opt) => (
+                <option key={opt} value={opt}>
+                  {opt}
+                </option>
+              ))}
             </select>
             <select
-              value={voiceprintStatus}
-              onChange={(event) => setVoiceprintStatus(event.target.value)}
+              value={view.filters.voiceprint_status}
+              onChange={(event) =>
+                controller.updateFilters({
+                  voiceprint_status: event.target.value,
+                })
+              }
               className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-400"
             >
               <option value="">All Voiceprints</option>
-              <option value="verified_standard">verified_standard</option>
-              <option value="verified_strict">verified_strict</option>
-              <option value="ptt_bypass">ptt_bypass</option>
-              <option value="failed">failed</option>
-              <option value="unenrolled">unenrolled</option>
-              <option value="unknown">unknown</option>
-              <option value="text_ipc">text_ipc</option>
+              {AUDIT_VOICEPRINT_OPTIONS.map((opt) => (
+                <option key={opt} value={opt}>
+                  {opt}
+                </option>
+              ))}
             </select>
             <button
               type="button"
               disabled={busy}
               onClick={() =>
                 void onBusyAction(async () => {
-                  await refreshAuditLogs();
-                  onFeedback(null, null);
+                  applyFeedback(await controller.refresh());
                 })
               }
               className="rounded-lg bg-zinc-800 border border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-50"
@@ -224,8 +160,10 @@ export function AuditLogSection({
                 <span>From</span>
                 <input
                   type="date"
-                  value={startDate}
-                  onChange={(event) => setStartDate(event.target.value)}
+                  value={view.filters.start_at}
+                  onChange={(event) =>
+                    controller.updateFilters({ start_at: event.target.value })
+                  }
                   className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100"
                 />
               </label>
@@ -233,15 +171,21 @@ export function AuditLogSection({
                 <span>To</span>
                 <input
                   type="date"
-                  value={endDate}
-                  onChange={(event) => setEndDate(event.target.value)}
+                  value={view.filters.end_at}
+                  onChange={(event) =>
+                    controller.updateFilters({ end_at: event.target.value })
+                  }
                   className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100"
                 />
               </label>
               <button
                 type="button"
-                disabled={busy || (!startDate && !endDate)}
-                onClick={() => handlePurge("date_range")}
+                disabled={busy || !view.canPurgeRange}
+                onClick={() =>
+                  void onBusyAction(async () => {
+                    applyFeedback(await controller.purgeRange());
+                  })
+                }
                 className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-2.5 py-1 text-xs font-medium text-amber-200 hover:bg-amber-900/40 disabled:opacity-50"
               >
                 Purge Range
@@ -251,7 +195,11 @@ export function AuditLogSection({
             <button
               type="button"
               disabled={busy}
-              onClick={() => handlePurge("all")}
+              onClick={() =>
+                void onBusyAction(async () => {
+                  applyFeedback(await controller.purgeAll());
+                })
+              }
               className="rounded-lg border border-red-500/40 bg-red-950/40 px-2.5 py-1 text-xs font-medium text-red-200 hover:bg-red-900/50 disabled:opacity-50"
             >
               Purge All Logs
@@ -259,12 +207,12 @@ export function AuditLogSection({
           </div>
 
           <div className="max-h-64 overflow-y-auto rounded-lg border border-zinc-800 bg-zinc-950/70 divide-y divide-zinc-800/80 text-xs">
-            {auditPage.entries.length === 0 ? (
+            {view.page.entries.length === 0 ? (
               <div className="px-3 py-4 text-center text-zinc-500">
                 No matching Audit Log entries.
               </div>
             ) : (
-              auditPage.entries.map((entry) => (
+              view.page.entries.map((entry) => (
                 <div key={entry.id} className="px-3 py-2 space-y-1">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400">
                     <span>{entry.created_at}</span>

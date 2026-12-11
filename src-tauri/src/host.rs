@@ -14,8 +14,8 @@ use crate::safety::{
     SpokenConfirmationIntent,
 };
 use crate::settings::audit::{
-    AuditAppendRequest, AuditLogPage, AuditLogQuery, AuditLogStore, AuditPurgeRequest,
-    AuditPurgeResult, NoopAuditLogStore,
+    AuditAppendRequest, AuditLogPage, AuditLogQuery, AuditLogStore, AuditOutcomeKind,
+    AuditPurgeRequest, AuditPurgeResult, NoopAuditLogStore, VoiceprintAuditStatus,
 };
 use crate::settings::{ByokSettingsManager, SafetySettingsSnapshot, SettingsError};
 use crate::sidecar::{SidecarError, SidecarManager};
@@ -490,11 +490,11 @@ impl UltronHost {
             self.record_audit_event(AuditAppendRequest {
                 cmd_id: action_id.to_string(),
                 command_text: transcript.unwrap_or("[voice_confirmation]").to_string(),
-                voiceprint_status: "failed".to_string(),
+                voiceprint_status: VoiceprintAuditStatus::Failed,
                 voiceprint_score: Some(f64::from(outcome.score)),
                 handled_by: "voiceprint_gate".to_string(),
                 action: "confirmation_gate".to_string(),
-                outcome: "rejected".to_string(),
+                outcome: AuditOutcomeKind::Rejected,
                 reply_text: "Strict Voiceprint check failed.".to_string(),
                 error_code: None,
             });
@@ -609,6 +609,23 @@ impl UltronHost {
         })
     }
 
+    fn infer_audio_voiceprint_status(&self, score: f32) -> VoiceprintAuditStatus {
+        let Some(gate) = self.voiceprint_gate() else {
+            return VoiceprintAuditStatus::Unknown;
+        };
+        let snap = gate.snapshot();
+        if !gate.can_use_wake_word() {
+            return VoiceprintAuditStatus::Unenrolled;
+        }
+        if score >= snap.strict_threshold {
+            VoiceprintAuditStatus::VerifiedStrict
+        } else if score >= snap.standard_threshold {
+            VoiceprintAuditStatus::VerifiedStandard
+        } else {
+            VoiceprintAuditStatus::Failed
+        }
+    }
+
     pub fn issue_audio_command(&self, audio: PostVadAudioBuffer) -> Result<CommandResult, HostError> {
         self.issue_audio_command_with_status(audio, None)
     }
@@ -616,13 +633,15 @@ impl UltronHost {
     pub fn issue_audio_command_with_status(
         &self,
         audio: PostVadAudioBuffer,
-        voiceprint_status: Option<&str>,
+        voiceprint_status: Option<VoiceprintAuditStatus>,
     ) -> Result<CommandResult, HostError> {
         let audio_base64 = base64::engine::general_purpose::STANDARD.encode(&audio.pcm_s16le);
         let sample_rate = audio.sample_rate;
         let channels = audio.channels;
         let voiceprint_score = audio.voiceprint_score;
-        let vp_status = voiceprint_status.map(str::to_string);
+        let vp_status = Some(
+            voiceprint_status.unwrap_or_else(|| self.infer_audio_voiceprint_status(voiceprint_score)),
+        );
         self.execute_with_session(|cmd_id| IpcOutbound::AudioCommandStream {
             id: cmd_id.to_string(),
             audio_base64,
@@ -2625,10 +2644,30 @@ mod tests {
         let _ = std::fs::remove_file(&vp_path);
     }
 
-    #[test]
-    fn spoken_reply_opens_follow_up_window_when_capture_controller_supports_it() {
+    struct RecordingFollowUpController {
+        follow_up_calls: AtomicUsize,
+    }
+
+    impl AudioCaptureController for RecordingFollowUpController {
+        fn set_paused(&self, _paused: bool) -> Result<(), AudioError> {
+            Ok(())
+        }
+        fn abort_capture(&self) {}
+        fn begin_follow_up_window(&self) -> Result<(), AudioError> {
+            self.follow_up_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn make_follow_up_test_voiceprint_gate(
+        vp_path: &std::path::Path,
+        enrolled: bool,
+    ) -> (
+        Arc<crate::audio::voiceprint::VoiceprintProfileStore>,
+        Arc<VoiceprintGate>,
+    ) {
         use crate::audio::voiceprint::{
-            LazyVoiceprintVerifier, VoiceprintEmbedder, VoiceprintGate, VoiceprintModelFactory,
+            LazyVoiceprintVerifier, VoiceprintEmbedder, VoiceprintModelFactory,
             VoiceprintProfileStore, WESPEAKER_EMBEDDING_DIM,
         };
 
@@ -2647,42 +2686,37 @@ mod tests {
                 true
             }
         }
-        struct RecordingCaptureController {
-            follow_up_calls: AtomicUsize,
-        }
-        impl AudioCaptureController for RecordingCaptureController {
-            fn set_paused(&self, _paused: bool) -> Result<(), AudioError> {
-                Ok(())
-            }
-            fn abort_capture(&self) {}
-            fn begin_follow_up_window(&self) -> Result<(), AudioError> {
-                self.follow_up_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }
-        }
 
+        let store = Arc::new(VoiceprintProfileStore::load_or_default(vp_path).unwrap());
+        if enrolled {
+            let vec = vec![1.0f32; WESPEAKER_EMBEDDING_DIM];
+            store
+                .enroll_embeddings(&[vec.clone(), vec.clone(), vec], true)
+                .unwrap();
+        }
+        let gate = Arc::new(VoiceprintGate::new(
+            store.clone(),
+            Arc::new(LazyVoiceprintVerifier::new(Arc::new(DummyFactory))),
+            3,
+        ));
+        (store, gate)
+    }
+
+    #[test]
+    fn spoken_reply_opens_follow_up_window_when_capture_controller_supports_it() {
         let uniq = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let vp_path = std::env::temp_dir().join(format!("ultron-host-followup-vp-{uniq}.json"));
-        let store = Arc::new(VoiceprintProfileStore::load_or_default(&vp_path).unwrap());
-        let vec = vec![1.0f32; WESPEAKER_EMBEDDING_DIM];
-        store
-            .enroll_embeddings(&[vec.clone(), vec.clone(), vec], true)
-            .unwrap();
-        let gate = Arc::new(VoiceprintGate::new(
-            store,
-            Arc::new(LazyVoiceprintVerifier::new(Arc::new(DummyFactory))),
-            3,
-        ));
+        let (_store, gate) = make_follow_up_test_voiceprint_gate(&vp_path, true);
 
         let launcher = Arc::new(FakeLauncher::new());
         let sidecar = SidecarManager::new(launcher, Arc::new(FakeClock::new()));
         let hud = Arc::new(FakeHudHost::new());
         let host = UltronHost::new(sidecar, Arc::new(FakeTransport::auto()), hud.clone())
             .with_voiceprint_gate(gate);
-        let controller = Arc::new(RecordingCaptureController {
+        let controller = Arc::new(RecordingFollowUpController {
             follow_up_calls: AtomicUsize::new(0),
         });
         host.set_audio_capture_controller(controller.clone()).unwrap();
@@ -3408,42 +3442,9 @@ mod tests {
 
     #[test]
     fn clarifying_question_command_opens_follow_up_window_when_enrolled_and_syncs_session_timeout() {
-        use crate::audio::voiceprint::{
-            LazyVoiceprintVerifier, VoiceprintEmbedder, VoiceprintGate, VoiceprintModelFactory,
-            VoiceprintProfileStore, WESPEAKER_EMBEDDING_DIM,
-        };
+        use crate::audio::voiceprint::WESPEAKER_EMBEDDING_DIM;
         use crate::keychain::test_support::InMemoryKeychainAdapter;
         use crate::settings::{ByokSettingsManager, MemorySettingsSnapshot};
-
-        struct DummyEmbedder;
-        impl VoiceprintEmbedder for DummyEmbedder {
-            fn embed_pcm_i16(&mut self, _samples: &[i16]) -> Result<Vec<f32>, AudioError> {
-                Ok(vec![1.0; WESPEAKER_EMBEDDING_DIM])
-            }
-        }
-        struct DummyFactory;
-        impl VoiceprintModelFactory for DummyFactory {
-            fn load(&self) -> Result<Box<dyn VoiceprintEmbedder>, AudioError> {
-                Ok(Box::new(DummyEmbedder))
-            }
-            fn is_available(&self) -> bool {
-                true
-            }
-        }
-        struct RecordingFollowUpController {
-            follow_up_calls: AtomicUsize,
-        }
-
-        impl AudioCaptureController for RecordingFollowUpController {
-            fn set_paused(&self, _paused: bool) -> Result<(), AudioError> {
-                Ok(())
-            }
-            fn abort_capture(&self) {}
-            fn begin_follow_up_window(&self) -> Result<(), AudioError> {
-                self.follow_up_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }
-        }
 
         let uniq = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3465,12 +3466,7 @@ mod tests {
             .unwrap();
 
         let vp_path = cfg_dir.join("vp.json");
-        let vp_store = Arc::new(VoiceprintProfileStore::load_or_default(&vp_path).unwrap());
-        let vp_gate = Arc::new(VoiceprintGate::new(
-            vp_store.clone(),
-            Arc::new(LazyVoiceprintVerifier::new(Arc::new(DummyFactory))),
-            3,
-        ));
+        let (vp_store, vp_gate) = make_follow_up_test_voiceprint_gate(&vp_path, false);
 
         let (transport, inbound_tx, outbound) = FakeTransport::with_manual_channel();
         let sidecar = SidecarManager::new(Arc::new(FakeLauncher::new()), Arc::new(FakeClock::new()));
@@ -3638,11 +3634,11 @@ mod tests {
         host.record_audit_event(AuditAppendRequest {
             cmd_id: "vp-fail-1".to_string(),
             command_text: "[voiceprint_rejected]".to_string(),
-            voiceprint_status: "failed".to_string(),
+            voiceprint_status: VoiceprintAuditStatus::Failed,
             voiceprint_score: Some(0.35),
             handled_by: "voiceprint_gate".to_string(),
             action: "voiceprint_check".to_string(),
-            outcome: "rejected".to_string(),
+            outcome: AuditOutcomeKind::Rejected,
             reply_text: "Voiceprint below Standard Threshold.".to_string(),
             error_code: None,
         });

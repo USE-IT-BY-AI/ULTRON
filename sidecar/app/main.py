@@ -4,7 +4,6 @@ from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, replace
 import hmac
-import inspect
 import json
 import os
 import socket
@@ -14,13 +13,21 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect, status
 import uvicorn
 
 from app.brain.llm_client import BrainError, RuntimeLlmConfig, ToolCallStep, pick_top_candidate
+from app.memory.messages import (
+    format_chosen_reply_prefix,
+    format_chosen_step_summary,
+    format_clarifying_question,
+    format_stopped_step_reply,
+    format_unresolved_clarification_reply,
+)
 from app.memory.store import (
     DEFAULT_SESSION_TIMEOUT_SECONDS,
+    MAX_SESSION_TIMEOUT_SECONDS,
+    MEMORY_RUNTIME,
     ClarificationCandidate,
-    MemoryStore,
     PendingClarification,
     SessionTurn,
-    default_memory_db_path,
+    VoiceprintContext,
 )
 from app.router.hybrid_router import CommandOutcome, HybridRouter
 from app.speech.config import RuntimeSpeechConfig, SpeechError, SynthesizedAudio
@@ -65,22 +72,7 @@ def _parse_int(raw: object, default: int) -> int:
     return default
 
 
-def _parse_nonneg_float(raw: object, default: float) -> float:
-    if isinstance(raw, bool):
-        return default
-    if isinstance(raw, (int, float)):
-        val = float(raw)
-        return val if val >= 0.0 else default
-    if isinstance(raw, str):
-        try:
-            val = float(raw.strip())
-            return val if val >= 0.0 else default
-        except ValueError:
-            return default
-    return default
-
-
-def _parse_optional_score(raw: object) -> float | None:
+def _coerce_float(raw: object) -> float | None:
     if isinstance(raw, bool) or raw is None:
         return None
     if isinstance(raw, (int, float)):
@@ -93,36 +85,34 @@ def _parse_optional_score(raw: object) -> float | None:
     return None
 
 
-def _resolve_voiceprint_fields(
+def _parse_positive_timeout(raw: object, default: float) -> float:
+    parsed = _coerce_float(raw)
+    if parsed is None or parsed <= 0.0 or parsed > MAX_SESSION_TIMEOUT_SECONDS:
+        return default
+    return parsed
+
+
+def _opt_str(payload: dict[str, object], key: str) -> str | None:
+    val = payload.get(key)
+    return str(val) if val is not None else None
+
+
+def _resolve_voiceprint_context(
     payload: dict[str, object], *, default_status: str
-) -> tuple[str, float | None]:
-    score = _parse_optional_score(payload.get("voiceprint_score"))
+) -> VoiceprintContext:
+    score = _coerce_float(payload.get("voiceprint_score"))
     raw_status = payload.get("voiceprint_status")
     if isinstance(raw_status, str) and raw_status.strip():
-        return raw_status.strip(), score
-    return ("unknown" if default_status == "audio" else default_status), score
-
-
-def _get_memory_store() -> MemoryStore:
-    db_path = default_memory_db_path().resolve()
-    clock_ms = getattr(app.state, "memory_clock_ms", None)
-    cache: dict[tuple[str, int], MemoryStore] = getattr(app.state, "_memory_stores", {})
-    key = (str(db_path), id(clock_ms) if clock_ms is not None else 0)
-    if key not in cache:
-        if clock_ms is not None:
-            cache[key] = MemoryStore(db_path=db_path, clock_ms=clock_ms)
-        else:
-            cache[key] = MemoryStore(db_path=db_path)
-        app.state._memory_stores = cache
-    return cache[key]
+        return VoiceprintContext(status=raw_status.strip(), score=score)
+    fallback = "unknown" if default_status == "audio" else default_status
+    return VoiceprintContext(status=fallback, score=score)
 
 
 @dataclass(frozen=True)
 class _TextCommandPayload:
     cmd_id: str
     text: str
-    voiceprint_status: str = "text_ipc"
-    voiceprint_score: float | None = None
+    voiceprint: VoiceprintContext = VoiceprintContext(status="text_ipc")
 
 
 @dataclass(frozen=True)
@@ -132,8 +122,7 @@ class _AudioCommandPayload:
     sample_rate: int
     channels: int
     encoding: str
-    voiceprint_status: str = "unknown"
-    voiceprint_score: float | None = None
+    voiceprint: VoiceprintContext = VoiceprintContext(status="unknown")
 
 
 class _WsSession:
@@ -141,13 +130,14 @@ class _WsSession:
         self._websocket = websocket
         self._send_lock = asyncio.Lock()
         self._active_task: asyncio.Task[None] | None = None
+        self._expiry_task: asyncio.Task[None] | None = None
         self._pending_queue: deque[_TextCommandPayload | _AudioCommandPayload] = deque()
         self._pending_tool_requests: dict[str, asyncio.Future[dict[str, object]]] = {}
         self._os_tool_bridge_enabled = False
         self._session_timeout_seconds = float(DEFAULT_SESSION_TIMEOUT_SECONDS)
         self._runtime_config = RuntimeLlmConfig()
         self._speech_config = RuntimeSpeechConfig()
-        self._memory = _get_memory_store()
+        self._memory = MEMORY_RUNTIME.resolve_current()
 
     def update_runtime_config(self, payload: dict[str, object]) -> None:
         self._runtime_config = RuntimeLlmConfig.from_ipc_payload(payload)
@@ -156,16 +146,29 @@ class _WsSession:
         if isinstance(capabilities, dict) and "os_tool_bridge" in capabilities:
             self._os_tool_bridge_enabled = bool(capabilities.get("os_tool_bridge"))
         if "session_timeout_seconds" in payload:
-            self._session_timeout_seconds = _parse_nonneg_float(
+            self._session_timeout_seconds = _parse_positive_timeout(
                 payload.get("session_timeout_seconds"),
                 self._session_timeout_seconds,
             )
         memory_cfg = payload.get("memory")
         if isinstance(memory_cfg, dict) and "session_timeout_seconds" in memory_cfg:
-            self._session_timeout_seconds = _parse_nonneg_float(
+            self._session_timeout_seconds = _parse_positive_timeout(
                 memory_cfg.get("session_timeout_seconds"),
                 self._session_timeout_seconds,
             )
+        self._schedule_proactive_expiry()
+
+    def _schedule_proactive_expiry(self) -> None:
+        if self._expiry_task is not None and not self._expiry_task.done():
+            self._expiry_task.cancel()
+        timeout_s = self._session_timeout_seconds
+
+        async def _expire_after_idle() -> None:
+            await asyncio.sleep(timeout_s + 0.005)
+            self._memory.expire_if_idle(idle_timeout_seconds=timeout_s)
+
+        with suppress(RuntimeError):
+            self._expiry_task = asyncio.create_task(_expire_after_idle())
 
     def resolve_tool_response(self, payload: dict[str, object]) -> None:
         req_id = str(payload.get("request_id", ""))
@@ -196,6 +199,9 @@ class _WsSession:
     async def cancel_active_task(self) -> int:
         cleared = len(self._pending_queue)
         self._pending_queue.clear()
+        if self._expiry_task is not None and not self._expiry_task.done():
+            self._expiry_task.cancel()
+        self._expiry_task = None
         for fut in list(self._pending_tool_requests.values()):
             if not fut.done():
                 fut.cancel()
@@ -268,13 +274,13 @@ class _WsSession:
         *,
         command_text: str = "",
         pending_clarification: PendingClarification | None = None,
-    ) -> tuple[CommandOutcome, bool]:
+    ) -> CommandOutcome:
         if (
             not self._os_tool_bridge_enabled
             or outcome.action != "tool_call"
             or not outcome.tool_steps
         ):
-            return outcome, False
+            return outcome
 
         completed_steps: list[str] = []
         chosen_target = outcome.chosen_target
@@ -291,7 +297,12 @@ class _WsSession:
 
             if status_str == "ambiguous":
                 candidates = list(ClarificationCandidate.parse_list(response.get("candidates")))
-                is_safe = bool(response.get("is_safe"))
+                registry_allows_safe = (
+                    _router.is_safe_rankable_tool(step.tool_name, args)
+                    if hasattr(_router, "is_safe_rankable_tool")
+                    else False
+                )
+                is_safe = bool(response.get("is_safe")) and registry_allows_safe
                 rankable = bool(response.get("rankable"))
                 if is_safe and (rankable or pending_clarification is not None) and candidates:
                     top = pick_top_candidate(candidates)
@@ -317,23 +328,17 @@ class _WsSession:
                         resolved_summary = str(response.get("summary") or resolved_label)
                         if status_str == "executed":
                             chosen_target = top_label
-                            if outcome.language == "ar":
-                                summary = f"تم اختيار '{top_label}': {resolved_summary}"
-                            else:
-                                summary = f"Chose '{top_label}': {resolved_summary}"
+                            summary = format_chosen_step_summary(
+                                outcome.language, top_label, resolved_summary
+                            )
                         else:
                             summary = resolved_summary
                 elif pending_clarification is None and candidates:
                     labels = [c.label for c in candidates[:3]]
                     raw_question = str(response.get("question") or "").strip()
-                    if raw_question:
-                        question = raw_question
-                    elif outcome.language == "ar":
-                        opts = " أم ".join(labels)
-                        question = f"أي هدف تقصد: {opts}؟"
-                    else:
-                        opts = " or ".join(labels)
-                        question = f"Which target did you mean: {opts}?"
+                    question = raw_question or format_clarifying_question(
+                        outcome.language, labels
+                    )
                     clarification = PendingClarification(
                         original_command=command_text or label,
                         question=question,
@@ -342,34 +347,26 @@ class _WsSession:
                         tool_arguments=args,
                         language=outcome.language,
                     )
-                    return (
-                        CommandOutcome(
-                            handled_by="router",
-                            action="clarifying_question",
-                            language=outcome.language,
-                            reply=question,
-                            aborted=False,
-                            tool_name=step.tool_name,
-                            tool_tier=step.tool_tier,
-                            slot_used=outcome.slot_used,
-                            needs_follow_up=True,
-                            clarification=clarification,
-                        ),
-                        strict_voice_confirmed,
+                    return CommandOutcome(
+                        handled_by="router",
+                        action="clarifying_question",
+                        language=outcome.language,
+                        reply=question,
+                        aborted=False,
+                        tool_name=step.tool_name,
+                        tool_tier=step.tool_tier,
+                        slot_used=outcome.slot_used,
+                        needs_follow_up=True,
+                        clarification=clarification,
+                        strict_voice_confirmed=strict_voice_confirmed,
                     )
                 else:
-                    if outcome.language == "ar":
-                        reply = "تعذر تحديد الهدف بدقة بعد سؤال التوضيح. يرجى إعادة المحاولة بتفصيل أكثر."
-                    else:
-                        reply = "Target remains ambiguous after clarification. Please restate with a specific target."
-                    return (
-                        replace(
-                            outcome,
-                            reply=reply,
-                            aborted=False,
-                            error_code="clarification_unresolved",
-                        ),
-                        strict_voice_confirmed,
+                    return replace(
+                        outcome,
+                        reply=format_unresolved_clarification_reply(outcome.language),
+                        aborted=False,
+                        error_code="clarification_unresolved",
+                        strict_voice_confirmed=strict_voice_confirmed,
                     )
 
             if str(response.get("confirmed_by") or "").strip().lower() == "voice":
@@ -382,7 +379,6 @@ class _WsSession:
             reported_completed = response.get("completed_steps")
             if isinstance(reported_completed, list) and reported_completed:
                 completed_steps = [str(s) for s in reported_completed]
-            completed_text = ", ".join(completed_steps) if completed_steps else "none"
             if status_str == "timed_out":
                 error_code = "confirmation_timed_out"
                 aborted = True
@@ -396,36 +392,30 @@ class _WsSession:
                 error_code = "tool_error"
                 aborted = False
 
-            if outcome.language == "ar":
-                completed_ar = ", ".join(completed_steps) if completed_steps else "لا شيء"
-                reply = (
-                    f"تم إيقاف تنفيذ '{label}' ({summary}). "
-                    f"ما اكتمل قبل التوقف: {completed_ar}."
-                )
-            else:
-                reply = (
-                    f"Stopped at '{label}' ({summary}). "
-                    f"Completed before stopping: {completed_text}."
-                )
-            return (
-                replace(
-                    outcome,
-                    reply=reply,
-                    aborted=aborted,
-                    error_code=error_code,
-                ),
-                strict_voice_confirmed,
+            reply = format_stopped_step_reply(
+                outcome.language,
+                label=label,
+                summary=summary,
+                completed_steps=completed_steps,
+            )
+            return replace(
+                outcome,
+                reply=reply,
+                aborted=aborted,
+                error_code=error_code,
+                strict_voice_confirmed=strict_voice_confirmed,
             )
 
         summary_reply = "; ".join(completed_steps) if completed_steps else outcome.reply
         if chosen_target and chosen_target not in summary_reply:
-            if outcome.language == "ar":
-                summary_reply = f"تم اختيار '{chosen_target}': {summary_reply}"
-            else:
-                summary_reply = f"Chosen '{chosen_target}': {summary_reply}"
-        return (
-            replace(outcome, reply=summary_reply, chosen_target=chosen_target),
-            strict_voice_confirmed,
+            summary_reply = format_chosen_reply_prefix(
+                outcome.language, chosen_target, summary_reply
+            )
+        return replace(
+            outcome,
+            reply=summary_reply,
+            chosen_target=chosen_target,
+            strict_voice_confirmed=strict_voice_confirmed,
         )
 
     async def _run_router_safe(
@@ -437,21 +427,12 @@ class _WsSession:
         pending_clarification: PendingClarification | None = None,
     ) -> CommandOutcome:
         try:
-            params = inspect.signature(_router.handle_command).parameters
-            if "session_turns" in params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            ):
-                return await _router.handle_command(
-                    text,
-                    self._runtime_config,
-                    detected_language=detected_language,
-                    session_turns=session_turns,
-                    pending_clarification=pending_clarification,
-                )
             return await _router.handle_command(
                 text,
                 self._runtime_config,
                 detected_language=detected_language,
+                session_turns=session_turns,
+                pending_clarification=pending_clarification,
             )
         except asyncio.CancelledError:
             raise
@@ -505,15 +486,13 @@ class _WsSession:
         cmd_id: str,
         text: str,
         *,
-        voiceprint_status: str = "text_ipc",
-        voiceprint_score: float | None = None,
+        voiceprint: VoiceprintContext = VoiceprintContext(status="text_ipc"),
     ) -> None:
         self._pending_queue.append(
             _TextCommandPayload(
                 cmd_id=cmd_id,
                 text=text,
-                voiceprint_status=voiceprint_status,
-                voiceprint_score=voiceprint_score,
+                voiceprint=voiceprint,
             )
         )
         self._ensure_queue_worker()
@@ -545,8 +524,7 @@ class _WsSession:
         *,
         cmd_id: str,
         command_text: str,
-        voiceprint_status: str,
-        voiceprint_score: float | None,
+        voiceprint: VoiceprintContext,
         outcome: CommandOutcome,
         had_pending_clarification: bool = False,
     ) -> None:
@@ -568,8 +546,8 @@ class _WsSession:
         self._memory.append_audit_entry(
             cmd_id=cmd_id,
             command_text=command_text,
-            voiceprint_status=voiceprint_status,
-            voiceprint_score=voiceprint_score,
+            voiceprint_status=voiceprint.status,
+            voiceprint_score=voiceprint.score,
             handled_by=outcome.handled_by,
             action=outcome.action,
             tool_tier=tool_tier,
@@ -580,6 +558,7 @@ class _WsSession:
             error_code=outcome.error_code,
         )
 
+        wrote_session = False
         if outcome.action == "clarifying_question" and outcome.clarification is not None:
             self._memory.append_session_turn(
                 cmd_id=cmd_id,
@@ -593,11 +572,16 @@ class _WsSession:
                 outcome.clarification,
                 idle_timeout_seconds=self._session_timeout_seconds,
             )
+            wrote_session = True
         elif had_pending_clarification or audit_outcome == "aborted":
             self._memory.set_pending_clarification(
                 None, idle_timeout_seconds=self._session_timeout_seconds
             )
-        if outcome.action != "clarifying_question" and outcome.handled_by != "error" and audit_outcome == "success":
+        if (
+            outcome.action != "clarifying_question"
+            and outcome.handled_by != "error"
+            and audit_outcome == "success"
+        ):
             self._memory.set_pending_clarification(
                 None, idle_timeout_seconds=self._session_timeout_seconds
             )
@@ -609,6 +593,10 @@ class _WsSession:
                 target_summary=target_summary,
                 idle_timeout_seconds=self._session_timeout_seconds,
             )
+            wrote_session = True
+
+        if wrote_session:
+            self._schedule_proactive_expiry()
 
     def record_security_abort_audit(self, cmd_id: str, reply: str) -> None:
         self._memory.set_pending_clarification(
@@ -641,20 +629,12 @@ class _WsSession:
 
     def query_audit_payload(self, payload: dict[str, object]) -> dict[str, object]:
         res = self._memory.query_audit_entries(
-            search=str(payload["search"]) if payload.get("search") is not None else None,
-            outcome=str(payload["outcome"]) if payload.get("outcome") is not None else None,
-            voiceprint_status=(
-                str(payload["voiceprint_status"])
-                if payload.get("voiceprint_status") is not None
-                else None
-            ),
-            tool_name=(
-                str(payload["tool_name"]) if payload.get("tool_name") is not None else None
-            ),
-            start_at=(
-                str(payload["start_at"]) if payload.get("start_at") is not None else None
-            ),
-            end_at=str(payload["end_at"]) if payload.get("end_at") is not None else None,
+            search=_opt_str(payload, "search"),
+            outcome=_opt_str(payload, "outcome"),
+            voiceprint_status=_opt_str(payload, "voiceprint_status"),
+            tool_name=_opt_str(payload, "tool_name"),
+            start_at=_opt_str(payload, "start_at"),
+            end_at=_opt_str(payload, "end_at"),
             limit=_parse_int(payload.get("limit"), 100),
             offset=_parse_int(payload.get("offset"), 0),
         )
@@ -666,6 +646,12 @@ class _WsSession:
 
     def purge_audit_payload(self, payload: dict[str, object]) -> dict[str, object]:
         req_id = str(payload.get("id", ""))
+        if payload.get("owner_confirmed") is not True:
+            return {
+                "type": "audit.error",
+                "id": req_id,
+                "error": "Audit Log purge requires explicit Owner confirmation.",
+            }
         scope = str(payload.get("scope") or "").strip().lower()
         if scope not in ("all", "date_range"):
             return {
@@ -676,14 +662,8 @@ class _WsSession:
         try:
             deleted = self._memory.purge_audit_entries(
                 scope=scope,  # type: ignore[arg-type]
-                start_at=(
-                    str(payload["start_at"])
-                    if payload.get("start_at") is not None
-                    else None
-                ),
-                end_at=(
-                    str(payload["end_at"]) if payload.get("end_at") is not None else None
-                ),
+                start_at=_opt_str(payload, "start_at"),
+                end_at=_opt_str(payload, "end_at"),
             )
         except ValueError as exc:
             return {"type": "audit.error", "id": req_id, "error": str(exc)}
@@ -700,8 +680,7 @@ class _WsSession:
         cmd_id: str,
         command_text: str,
         detected_language: str | None,
-        voiceprint_status: str,
-        voiceprint_score: float | None,
+        voiceprint: VoiceprintContext,
         audit_command_text: str | None = None,
     ) -> CommandOutcome:
         active_turns = tuple(
@@ -718,20 +697,16 @@ class _WsSession:
             session_turns=active_turns,
             pending_clarification=pending_clarification,
         )
-        outcome, strict_voice_confirmed = await self._dispatch_tool_steps_if_enabled(
+        outcome = await self._dispatch_tool_steps_if_enabled(
             cmd_id,
             outcome,
             command_text=command_text,
             pending_clarification=pending_clarification,
         )
-        effective_vp_status = (
-            "verified_strict" if strict_voice_confirmed else voiceprint_status
-        )
         self._record_turn_and_audit(
             cmd_id=cmd_id,
             command_text=audit_command_text or command_text,
-            voiceprint_status=effective_vp_status,
-            voiceprint_score=voiceprint_score,
+            voiceprint=voiceprint.with_strict_upgrade(outcome.strict_voice_confirmed),
             outcome=outcome,
             had_pending_clarification=pending_clarification is not None,
         )
@@ -746,8 +721,7 @@ class _WsSession:
             cmd_id=cmd_id,
             command_text=text,
             detected_language=None,
-            voiceprint_status=item.voiceprint_status,
-            voiceprint_score=item.voiceprint_score,
+            voiceprint=item.voiceprint,
         )
         await self.send_state("acting", transcript=text, detail=outcome.reply)
         if outcome.action == "clarifying_question":
@@ -819,8 +793,7 @@ class _WsSession:
             self._record_turn_and_audit(
                 cmd_id=request.cmd_id,
                 command_text="[audio_stt_error]",
-                voiceprint_status=request.voiceprint_status,
-                voiceprint_score=request.voiceprint_score,
+                voiceprint=request.voiceprint,
                 outcome=outcome,
             )
             await self._finalize_audio_command(
@@ -837,8 +810,7 @@ class _WsSession:
             cmd_id=request.cmd_id,
             command_text=transcript_res.text,
             detected_language=transcript_res.language,
-            voiceprint_status=request.voiceprint_status,
-            voiceprint_score=request.voiceprint_score,
+            voiceprint=request.voiceprint,
             audit_command_text=transcript_res.text or "[empty_transcript]",
         )
         await self._finalize_audio_command(
@@ -880,29 +852,19 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             if msg_type == "command.execute":
                 cmd_id = str(payload.get("id", ""))
                 text = str(payload.get("text") or "")
-                vp_status, vp_score = _resolve_voiceprint_fields(
-                    payload, default_status="text_ipc"
-                )
-                await session.start_command(
-                    cmd_id,
-                    text,
-                    voiceprint_status=vp_status,
-                    voiceprint_score=vp_score,
-                )
+                vp = _resolve_voiceprint_context(payload, default_status="text_ipc")
+                await session.start_command(cmd_id, text, voiceprint=vp)
                 continue
 
             if msg_type == "audio.command_stream":
-                vp_status, vp_score = _resolve_voiceprint_fields(
-                    payload, default_status="audio"
-                )
+                vp = _resolve_voiceprint_context(payload, default_status="audio")
                 req = _AudioCommandPayload(
                     cmd_id=str(payload.get("id", "")),
                     audio_base64=str(payload.get("audio_base64") or ""),
                     sample_rate=_parse_int(payload.get("sample_rate"), 16_000),
                     channels=_parse_int(payload.get("channels"), 1),
                     encoding=str(payload.get("encoding") or "pcm_s16le").strip().lower(),
-                    voiceprint_status=vp_status,
-                    voiceprint_score=vp_score,
+                    voiceprint=vp,
                 )
                 await session.start_audio_command(req)
                 continue

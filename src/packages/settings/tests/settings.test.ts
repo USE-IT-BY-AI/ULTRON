@@ -1,21 +1,24 @@
 import {
-  createDefaultMemorySettingsSnapshot,
   createDefaultSettingsSnapshot,
-  createEmptyAuditLogPage,
   getApiKeyProviders,
   getSupportedProviders,
   getSupportedSttProviders,
   getSupportedTtsProviders,
   isProviderKeyConfigured,
-  validateAuditPurge,
   validateDualSlots,
-  validateMemorySettingsConfig,
   validateSlotConfig,
   validateSpeechConfig,
   type LlmSlotConfig,
   type SttConfig,
   type TtsConfig,
 } from "../index.ts";
+import {
+  AUDIT_VOICEPRINT_OPTIONS,
+  DEFAULT_SESSION_TIMEOUT_SECONDS,
+  createAuditWorkspaceController,
+  validateAuditPurgeRequest,
+  validateMemorySettings,
+} from "../audit.ts";
 import { createSettingsClient } from "../bridge.ts";
 
 function assertEqual<T>(actual: T, expected: T, message: string): void {
@@ -383,32 +386,37 @@ export async function runSettingsTests(): Promise<void> {
   );
   assertEqual(updatedSafety.touch_id_enabled, true, "enables Touch ID setting");
 
-  // 8. Session Memory timeout & Owner-purgeable Audit Log viewer
-  const defaultMem = createDefaultMemorySettingsSnapshot();
+  // 8. Session Memory timeout & Owner-purgeable Audit Log workspace controller
   assertEqual(
-    defaultMem.session_timeout_seconds,
+    DEFAULT_SESSION_TIMEOUT_SECONDS,
     300,
     "Session Memory idle timeout defaults to 300 seconds (5 minutes)"
   );
   assertEqual(
-    validateMemorySettingsConfig({ session_timeout_seconds: -5 }).valid,
+    validateMemorySettings({ session_timeout_seconds: 0 }).valid,
+    false,
+    "rejects zero session timeout"
+  );
+  assertEqual(
+    validateMemorySettings({ session_timeout_seconds: -5 }).valid,
     false,
     "rejects negative session timeout"
   );
   assertEqual(
-    validateMemorySettingsConfig({ session_timeout_seconds: 90_000 }).valid,
+    validateMemorySettings({ session_timeout_seconds: 90_000 }).valid,
     false,
     "rejects session timeout exceeding 24h"
   );
   assertEqual(
-    validateAuditPurge({ scope: "date_range", start_at: "", end_at: "" }).valid,
+    validateAuditPurgeRequest({ scope: "date_range", start_at: "", end_at: "" })
+      .valid,
     false,
     "date_range purge requires at least start_at or end_at"
   );
-  assertEqual(
-    createEmptyAuditLogPage().total_count,
-    0,
-    "empty audit page starts at 0"
+  assertTrue(
+    AUDIT_VOICEPRINT_OPTIONS.includes("failed") &&
+      AUDIT_VOICEPRINT_OPTIONS.includes("verified_strict"),
+    "exposes failed and strict voiceprint filter options"
   );
 
   let memoryTimeout = 300;
@@ -499,42 +507,91 @@ export async function runSettingsTests(): Promise<void> {
     }
   );
 
-  const memSaved = await auditClient.updateMemorySettings({
-    session_timeout_seconds: 180,
-  });
-  assertEqual(memSaved.session_timeout_seconds, 180, "updates session timeout");
+  const workspace = createAuditWorkspaceController(auditClient);
+  assertEqual(
+    workspace.getState().canPurgeRange,
+    false,
+    "range purge disabled until a date bound is entered"
+  );
 
-  const searchRes = await auditClient.queryAuditLogs({
+  const hydrated = await workspace.hydrate();
+  assertEqual(
+    hydrated.memory.session_timeout_seconds,
+    300,
+    "hydrates default timeout"
+  );
+  assertEqual(hydrated.page.total_count, 2, "hydrates initial audit entries");
+
+  workspace.setTimeoutDraft(0);
+  const badTimeout = await workspace.saveTimeout();
+  assertEqual(badTimeout.ok, false, "workspace rejects zero timeout");
+
+  workspace.setTimeoutDraft(180);
+  const savedTimeout = await workspace.saveTimeout();
+  assertEqual(savedTimeout.ok, true, "workspace saves valid timeout");
+  assertEqual(
+    workspace.getState().memory.session_timeout_seconds,
+    180,
+    "updates session timeout state"
+  );
+
+  workspace.updateFilters({
     search: "Ahmed",
     outcome: "clarifying_question",
   });
+  await workspace.refresh();
   assertEqual(
-    searchRes.total_count,
+    workspace.getState().page.total_count,
     1,
     "filters audit logs by keyword and outcome"
   );
   assertEqual(
-    searchRes.entries[0]?.voiceprint_status,
+    workspace.getState().page.entries[0]?.voiceprint_status,
     "verified_strict",
     "preserves voiceprint verification status"
   );
 
-  const rangePurge = await auditClient.purgeAuditLogs({
-    scope: "date_range",
+  workspace.updateFilters({
+    search: "",
+    outcome: "",
     start_at: "2026-12-09",
     end_at: "2026-12-09",
   });
-  assertEqual(rangePurge.deleted, 1, "date-range purge removes matching day");
   assertEqual(
-    (await auditClient.queryAuditLogs({})).total_count,
+    workspace.getState().canPurgeRange,
+    true,
+    "enables range purge once date bounds are present"
+  );
+  const rangePurge = await workspace.purgeRange();
+  assertEqual(
+    rangePurge.result?.deleted,
     1,
-    "leaves out-of-range row intact"
+    "date-range purge removes matching day"
   );
 
-  const fullPurge = await auditClient.purgeAuditLogs({ scope: "all" });
-  assertEqual(fullPurge.deleted, 1, "complete purge removes remaining rows");
+  // Even when a search filter currently matches 0 rows, Purge All deletes remaining DB rows
+  workspace.updateFilters({
+    search: "nonexistent-keyword",
+    start_at: "",
+    end_at: "",
+  });
+  await workspace.refresh();
   assertEqual(
-    (await auditClient.queryAuditLogs({})).total_count,
+    workspace.getState().page.total_count,
+    0,
+    "filtered view currently shows 0 rows"
+  );
+  const fullPurge = await workspace.purgeAll();
+  assertEqual(
+    fullPurge.result?.deleted,
+    1,
+    "complete purge deletes remaining DB rows despite empty filtered view"
+  );
+
+  workspace.updateFilters({ search: "" });
+  await workspace.refresh();
+  assertEqual(
+    workspace.getState().page.total_count,
     0,
     "Audit Log is empty after full Owner purge"
   );

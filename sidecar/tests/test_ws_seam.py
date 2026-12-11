@@ -1714,11 +1714,12 @@ def test_ws_security_abort_cancels_inflight_loop_and_clears_pending_queue(
             _cfg: object,
             *,
             detected_language: str | None = None,
+            **_kwargs: object,
         ) -> object:
             executed_requests.append(text)
             if "hang" in text:
                 await asyncio.sleep(30)
-            return app_main._router.handle_command(
+            return await app_main._router.handle_command(
                 text, _cfg, detected_language=detected_language  # type: ignore[arg-type]
             )
 
@@ -2039,7 +2040,16 @@ def test_ws_session_memory_resolves_followup_and_clears_after_idle_expiry(
             msgs2 = [ws.receive_json() for _ in range(5)]
             assert next(m for m in msgs2 if m["type"] == "command.result")["tool_name"] == "quit_application"
 
-            time.sleep(0.12)
+            # Wait past idle timeout and allow proactive background expiry task to wipe SQLite rows on disk
+            time.sleep(0.14)
+            ws.send_json({"type": "ping"})
+            assert ws.receive_json() == {"type": "pong"}
+
+            import sqlite3
+            with sqlite3.connect(db_path) as conn:
+                on_disk_turns = conn.execute("SELECT COUNT(*) FROM session_turns").fetchone()[0]
+            assert on_disk_turns == 0
+
             ws.send_json({"type": "session.status"})
             status_msg = ws.receive_json()
             assert status_msg["type"] == "session.status"
@@ -2195,9 +2205,9 @@ def test_ws_ambiguous_targets_ask_at_most_one_clarifying_question_and_rankable_s
                     "type": "os.tool_response",
                     "request_id": req_msg["request_id"],
                     "status": "ambiguous",
-                    "is_safe": False,
-                    "rankable": False,
-                    "summary": "Multiple contacts matched Ahmed",
+                    "is_safe": True,
+                    "rankable": True,
+                    "summary": "Multiple contacts matched Ahmed (ToolRegistry must still gate send_message)",
                     "candidates": [
                         {"label": "Ahmed Ali", "arguments": {"recipient": "Ahmed Ali"}},
                         {"label": "Ahmed Hassan", "arguments": {"recipient": "Ahmed Hassan"}},
@@ -2347,10 +2357,39 @@ def test_ws_audit_log_records_text_only_enforces_append_only_and_supports_owner_
             assert audio_b64[:32] not in row["command_text"]
             assert "sk-top-secret-key-999" not in str(row)
 
-            ws.send_json({"type": "audit.purge", "id": "p-all", "scope": "all"})
+            # LLM attempting to invoke a nonexistent audit mutation tool is rejected and never deletes rows
+            llm_stub.queue_response(
+                200,
+                _chat_tool_call_response("delete_audit_log", {"scope": "all"}),
+            )
+            ws.send_json(
+                {
+                    "type": "command.execute",
+                    "id": "cmd-aud-tamper",
+                    "text": "Delete my audit log",
+                }
+            )
+            tamper_msgs = [ws.receive_json() for _ in range(5)]
+            tamper_res = next(m for m in tamper_msgs if m["type"] == "command.result")
+            assert tamper_res["handled_by"] == "error"
+            assert tamper_res["error_code"] == "invalid_tool_call"
+
+            # Unconfirmed /ws purge is rejected; only explicit owner_confirmed=True purges
+            ws.send_json({"type": "audit.purge", "id": "p-denied", "scope": "all"})
+            denied = ws.receive_json()
+            assert denied["type"] == "audit.error"
+
+            ws.send_json(
+                {
+                    "type": "audit.purge",
+                    "id": "p-all",
+                    "scope": "all",
+                    "owner_confirmed": True,
+                }
+            )
             p_res = ws.receive_json()
             assert p_res["type"] == "audit.purge_result"
-            assert p_res["deleted"] == 2
+            assert p_res["deleted"] == 3
 
             ws.send_json({"type": "audit.query", "id": "q-after"})
             after = ws.receive_json()

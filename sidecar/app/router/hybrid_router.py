@@ -4,6 +4,7 @@ import re
 import unicodedata
 
 from app.brain.llm_client import BrainClient, BrainError, RuntimeLlmConfig, ToolCallStep
+from app.memory.messages import format_chosen_top_match_localized
 from app.memory.store import PendingClarification, SessionTurn
 from app.speech.language import detect_dominant_language
 from app.tools.registry import ToolRegistry
@@ -229,6 +230,7 @@ class CommandOutcome:
     needs_follow_up: bool = False
     chosen_target: str | None = None
     clarification: PendingClarification | None = None
+    strict_voice_confirmed: bool = False
 
     def to_ipc_payload(self, cmd_id: str) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -273,6 +275,11 @@ class HybridRouter:
     ) -> None:
         self._brain = brain or BrainClient()
         self._tools = tools or ToolRegistry()
+
+    def is_safe_rankable_tool(
+        self, tool_name: str, arguments: dict[str, object] | None = None
+    ) -> bool:
+        return self._tools.is_safe_rankable(tool_name, arguments)
 
     async def handle_command(
         self,
@@ -330,8 +337,8 @@ class HybridRouter:
             reply = decision.reply
             if lang == "ar" and reply.startswith("Routing to "):
                 reply = "جاري تنفيذ الأمر."
-            elif lang == "ar" and decision.chosen_target and reply.startswith("Chosen top match: "):
-                reply = f"تم اختيار النتيجة الأعلى تطابقاً: {decision.chosen_target}."
+            elif decision.chosen_target and reply.startswith("Chosen top match: "):
+                reply = format_chosen_top_match_localized(lang, decision.chosen_target)
             return CommandOutcome(
                 handled_by="router",
                 action="tool_call",

@@ -36,30 +36,12 @@ ROUTING AND TOOL RULES:
 - Select a single deterministic Tool when a tool matches the Owner's Command.
 - Select the `computer_use` tool when no deterministic Tool fits or for unscripted multi-step GUI workflows.
 - AMBIGUITY & CLARIFYING QUESTIONS:
-  - If targets are ambiguous for a rankable Safe action (`open_application`, `search_files`, `open_url`, `manage_window`, `media_control`, read-only calendar/notes), execute the top-ranked candidate directly and state which target was chosen.
+  - If targets are ambiguous for a rankable Safe Tool (such as launching apps, managing windows, searching files, opening URLs, media controls, or read-only calendar/notes queries), execute the top-ranked candidate directly and state which target was chosen.
   - Otherwise, if a Command is genuinely ambiguous (especially for Sensitive or non-rankable actions), ask AT MOST ONE concise spoken Clarifying Question via `ask_clarifying_question`. Never ask a second Clarifying Question when `PENDING CLARIFICATION` context is already present.
 - If no tool is needed, reply concisely in the dominant language of the Owner's Command (use simplified Modern Standard Arabic for Arabic replies)."""
 
 _CLARIFY_VIRTUAL_TOOL_NAME = "ask_clarifying_question"
-_SAFE_ALWAYS_TOOLS = frozenset(
-    {
-        "open_application",
-        "search_files",
-        "open_url",
-        "manage_window",
-        "media_control",
-    }
-)
-_READ_ONLY_CALENDAR_OPS = frozenset({"list", "query", "search", "get", "read", "show", "check"})
 
-
-def _is_safe_rankable_tool(tool_name: str, args: dict[str, object] | None) -> bool:
-    if tool_name in _SAFE_ALWAYS_TOOLS:
-        return True
-    if tool_name == "calendar_and_reminders" and isinstance(args, dict):
-        op = str(args.get("operation") or "").strip().lower()
-        return op in _READ_ONLY_CALENDAR_OPS
-    return False
 _CLARIFY_VIRTUAL_TOOL_SCHEMA: dict[str, object] = {
     "type": "function",
     "function": {
@@ -454,7 +436,6 @@ def _handle_clarify_virtual_call(
 ) -> RouterDecision:
     parsed = _decode_raw_args(raw_args)
     question = str(parsed.get("question") or "").strip() or "Which option do you mean?"
-    raw_candidates = parsed.get("candidates")
     candidates = list(ClarificationCandidate.parse_list(parsed.get("candidates")))
     target_tool = str(parsed.get("target_tool") or "").strip() or None
     is_safe_rankable = bool(parsed.get("is_safe_rankable"))
@@ -466,7 +447,7 @@ def _handle_clarify_virtual_call(
         is_safe_rankable
         and tool_def is not None
         and top is not None
-        and _is_safe_rankable_tool(tool_def.name, top.arguments)
+        and tools.is_safe_rankable(tool_def.name, top.arguments)
     ):
         return _build_candidate_tool_decision(
             top, tool_def, reply_prefix="Chosen top match"

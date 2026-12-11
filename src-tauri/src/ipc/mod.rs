@@ -1,6 +1,7 @@
 use crate::safety::{
     CategoryLock, ConfirmationChannel, PendingConfirmation, SensitiveActionTarget,
 };
+use crate::settings::audit::VoiceprintAuditStatus;
 use crate::settings::{RuntimeSlotConfig, RuntimeSttConfig, RuntimeTtsConfig, TtsProviderId};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -306,7 +307,7 @@ pub enum IpcOutbound {
         channels: u8,
         voiceprint_score: f32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        voiceprint_status: Option<String>,
+        voiceprint_status: Option<VoiceprintAuditStatus>,
     },
     #[serde(rename = "os.tool_response")]
     OsToolResponse(OsToolResponse),

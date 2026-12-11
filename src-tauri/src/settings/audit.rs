@@ -4,6 +4,58 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::Command;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceprintAuditStatus {
+    VerifiedStandard,
+    VerifiedStrict,
+    PttBypass,
+    Failed,
+    Unenrolled,
+    TextIpc,
+    Unknown,
+}
+
+impl VoiceprintAuditStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::VerifiedStandard => "verified_standard",
+            Self::VerifiedStrict => "verified_strict",
+            Self::PttBypass => "ptt_bypass",
+            Self::Failed => "failed",
+            Self::Unenrolled => "unenrolled",
+            Self::TextIpc => "text_ipc",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditOutcomeKind {
+    Success,
+    ClarifyingQuestion,
+    Rejected,
+    TimedOut,
+    CategoryLocked,
+    Aborted,
+    Error,
+}
+
+impl AuditOutcomeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::ClarifyingQuestion => "clarifying_question",
+            Self::Rejected => "rejected",
+            Self::TimedOut => "timed_out",
+            Self::CategoryLocked => "category_locked",
+            Self::Aborted => "aborted",
+            Self::Error => "error",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuditLogEntry {
     pub id: i64,
@@ -84,12 +136,12 @@ pub struct AuditPurgeResult {
 pub struct AuditAppendRequest {
     pub cmd_id: String,
     pub command_text: String,
-    pub voiceprint_status: String,
+    pub voiceprint_status: VoiceprintAuditStatus,
     #[serde(default)]
     pub voiceprint_score: Option<f64>,
     pub handled_by: String,
     pub action: String,
-    pub outcome: String,
+    pub outcome: AuditOutcomeKind,
     pub reply_text: String,
     #[serde(default)]
     pub error_code: Option<String>,
@@ -252,13 +304,13 @@ impl AuditLogStore for SidecarCliAuditStore {
             "--command-text".to_string(),
             request.command_text.clone(),
             "--voiceprint-status".to_string(),
-            request.voiceprint_status.clone(),
+            request.voiceprint_status.as_str().to_string(),
             "--handled-by".to_string(),
             request.handled_by.clone(),
             "--action".to_string(),
             request.action.clone(),
             "--outcome".to_string(),
-            request.outcome.clone(),
+            request.outcome.as_str().to_string(),
             "--reply-text".to_string(),
             request.reply_text.clone(),
         ];

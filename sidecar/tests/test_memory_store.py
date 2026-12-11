@@ -7,7 +7,10 @@ from app.memory.store import (
     DEFAULT_SESSION_TIMEOUT_SECONDS,
     AuditLogEntry,
     AuditPurgeScope,
+    ClarificationCandidate,
     MemoryStore,
+    PendingClarification,
+    sanitize_audit_text,
 )
 
 
@@ -43,10 +46,52 @@ def test_session_memory_retains_turns_within_timeout_and_clears_after_expiry(
 
     # Expired at 301s -> automatically cleared from SQLite
     now_ms += 2_000
-    assert store.load_active_session_turns(idle_timeout_seconds=300) == []
+    assert store.expire_if_idle(idle_timeout_seconds=300) is True
     with sqlite3.connect(db_path) as conn:
         remaining = conn.execute("SELECT COUNT(*) FROM session_turns").fetchone()[0]
     assert remaining == 0
+
+    with pytest.raises(ValueError):
+        store.load_active_session_turns(idle_timeout_seconds=0)
+
+    # PendingClarification tool_arguments & candidate arguments are sanitized before SQLite persistence
+    store.set_pending_clarification(
+        PendingClarification(
+            original_command="Send token password is myVoicePassword99",
+            question="Which contact?",
+            candidates=(
+                ClarificationCandidate.from_raw(
+                    {
+                        "label": "Ahmed",
+                        "arguments": {
+                            "password": "secret-cand-password",
+                            "audio_base64": "BBBB",
+                        },
+                    }
+                )
+                or ClarificationCandidate(label="Ahmed"),
+            ),
+            tool_name="send_message",
+            tool_arguments={
+                "api_key": "sk-clarify-secret-99999999",
+                "password": "plain-tool-password",
+                "body": "كلمة السر هي سري9988",
+            },
+        ),
+        idle_timeout_seconds=300,
+    )
+    with sqlite3.connect(db_path) as conn:
+        raw_pending = conn.execute(
+            "SELECT pending_clarification_json FROM session_state"
+        ).fetchone()[0]
+    assert "myVoicePassword99" not in raw_pending
+    assert "secret-cand-password" not in raw_pending
+    assert "sk-clarify-secret-99999999" not in raw_pending
+    assert "plain-tool-password" not in raw_pending
+    assert "سري9988" not in raw_pending
+    assert "myVoiceSecret42" not in sanitize_audit_text(
+        "My password is myVoiceSecret42."
+    )
 
 
 def test_audit_log_redacts_secrets_and_binary_enforces_append_only_and_supports_owner_purge(

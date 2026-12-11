@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 pub const DEFAULT_SESSION_TIMEOUT_SECONDS: u64 = 300;
+pub const MIN_SESSION_TIMEOUT_SECONDS: u64 = 1;
 pub const MAX_SESSION_TIMEOUT_SECONDS: u64 = 86_400;
 
 fn default_session_timeout_seconds() -> u64 {
@@ -458,9 +459,9 @@ fn normalize_and_validate_tts(tts: TtsConfig) -> Result<TtsConfig, SettingsError
 }
 
 fn normalize_and_validate_session_timeout(seconds: u64) -> Result<u64, SettingsError> {
-    if seconds > MAX_SESSION_TIMEOUT_SECONDS {
+    if !(MIN_SESSION_TIMEOUT_SECONDS..=MAX_SESSION_TIMEOUT_SECONDS).contains(&seconds) {
         return Err(SettingsError::Validation(format!(
-            "Session timeout must be between 0 and {MAX_SESSION_TIMEOUT_SECONDS} seconds"
+            "Session timeout must be between {MIN_SESSION_TIMEOUT_SECONDS} and {MAX_SESSION_TIMEOUT_SECONDS} seconds"
         )));
     }
     Ok(seconds)
@@ -1094,6 +1095,13 @@ mod tests {
         let defaults = mgr.get_memory_settings().expect("default memory settings");
         assert_eq!(defaults.session_timeout_seconds, DEFAULT_SESSION_TIMEOUT_SECONDS);
         assert_eq!(defaults.session_timeout_seconds, 300);
+
+        let zero_err = mgr
+            .update_memory_settings(MemorySettingsSnapshot {
+                session_timeout_seconds: 0,
+            })
+            .expect_err("must reject zero session timeout");
+        assert!(matches!(zero_err, SettingsError::Validation(_)));
 
         let err = mgr
             .update_memory_settings(MemorySettingsSnapshot {

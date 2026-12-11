@@ -13,7 +13,7 @@ use crate::audio::voiceprint::{
 use crate::audio::wakeword::{NoopWakeWordDetector, OpenWakeWordDetector, WakeWordDetector};
 use crate::audio::{AudioError, PostVadAudioBuffer};
 use crate::host::{NoopAudioCaptureController, UltronHost};
-use crate::settings::audit::AuditAppendRequest;
+use crate::settings::audit::{AuditAppendRequest, AuditOutcomeKind, VoiceprintAuditStatus};
 #[cfg(target_os = "macos")]
 use crate::safety::iohid::MacOsIoHidAdapter;
 use crate::safety::kill_switch::KillSwitchMonitor;
@@ -261,8 +261,10 @@ impl VoicePipeline {
                                 CommandTrigger::PushToTalk => {
                                     buffer.voiceprint_score = 1.0;
                                     dispatch_voiceprint.reset_failures();
-                                    let _ = dispatch_host
-                                        .issue_audio_command_with_status(buffer, Some("ptt_bypass"));
+                                    let _ = dispatch_host.issue_audio_command_with_status(
+                                        buffer,
+                                        Some(VoiceprintAuditStatus::PttBypass),
+                                    );
                                 }
                                 CommandTrigger::WakeWord | CommandTrigger::FollowUp => {
                                     let outcome = buffer.to_i16_samples().and_then(|pcm| {
@@ -275,7 +277,7 @@ impl VoicePipeline {
                                             buffer.voiceprint_score = verdict.score;
                                             let _ = dispatch_host.issue_audio_command_with_status(
                                                 buffer,
-                                                Some("verified_standard"),
+                                                Some(VoiceprintAuditStatus::VerifiedStandard),
                                             );
                                         }
                                         Err(_) | Ok(_) => {
@@ -286,11 +288,11 @@ impl VoicePipeline {
                                             dispatch_host.record_audit_event(AuditAppendRequest {
                                                 cmd_id: "wake_word_rejected".to_string(),
                                                 command_text: "[voiceprint_rejected]".to_string(),
-                                                voiceprint_status: "failed".to_string(),
+                                                voiceprint_status: VoiceprintAuditStatus::Failed,
                                                 voiceprint_score: failed_score,
                                                 handled_by: "voiceprint_gate".to_string(),
                                                 action: "voiceprint_check".to_string(),
-                                                outcome: "rejected".to_string(),
+                                                outcome: AuditOutcomeKind::Rejected,
                                                 reply_text: "Voiceprint below Standard Threshold."
                                                     .to_string(),
                                                 error_code: None,

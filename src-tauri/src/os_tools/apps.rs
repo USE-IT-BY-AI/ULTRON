@@ -125,45 +125,36 @@ mod imp {
     }
 
     pub fn run_open(opts: &LaunchAppOptions) -> Result<(), OsToolError> {
-        let mut cmd = Command::new("/usr/bin/open");
+        let mut args: Vec<&str> = Vec::new();
         if opts.new_instance {
-            cmd.arg("-n");
+            args.push("-n");
         }
         if opts.fresh {
-            cmd.arg("-F");
+            args.push("-F");
         }
         if opts.background {
-            cmd.arg("-g");
+            args.push("-g");
         }
         if opts.hidden {
-            cmd.arg("-j");
+            args.push("-j");
         }
+        let target: &str;
         if let Some(bid) = opts.bundle_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            cmd.arg("-b").arg(bid);
+            args.push("-b");
+            args.push(bid);
+            target = bid;
         } else if let Some(name) = opts.app_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            cmd.arg("-a").arg(name);
+            args.push("-a");
+            args.push(name);
+            target = name;
         } else {
             return Err(OsToolError::InvalidInput(
                 "app_name or bundle_id is required to launch an application".to_string(),
             ));
         }
 
-        let output = cmd
-            .output()
-            .map_err(|e| OsToolError::Execution(format!("failed to invoke open: {e}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let target = opts
-                .app_name
-                .as_deref()
-                .or(opts.bundle_id.as_deref())
-                .unwrap_or("application");
-            return Err(OsToolError::Execution(if stderr.is_empty() {
-                format!("could not launch '{target}'")
-            } else {
-                format!("could not launch '{target}': {stderr}")
-            }));
-        }
+        let err_ctx = format!("could not launch '{target}'");
+        run_checked_command("/usr/bin/open", &args, &err_ctx)?;
         Ok(())
     }
 

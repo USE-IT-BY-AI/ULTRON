@@ -127,6 +127,25 @@ fn copy_dir_recursive(src: &Path, dst: &Path, overwrite: bool) -> Result<(), OsT
     Ok(())
 }
 
+pub fn build_spotlight_predicate(query: &str, file_type: Option<&str>, by_name: bool) -> String {
+    let escape_single = |s: &str| s.replace('\\', "\\\\").replace('\'', "\\'");
+    let escaped_q = escape_single(query);
+    if let Some(ft) = file_type.map(str::trim).filter(|s| !s.is_empty()) {
+        let escaped_ft = escape_single(ft);
+        if by_name {
+            format!(
+                "kMDItemFSName == '*{escaped_q}*'cd && (kMDItemContentTypeTree == '*{escaped_ft}*'cd || kMDItemKind == '*{escaped_ft}*'cd)"
+            )
+        } else {
+            format!(
+                "(kMDItemFSName == '*{escaped_q}*'cd || kMDItemTextContent == '*{escaped_q}*'cd) && (kMDItemContentTypeTree == '*{escaped_ft}*'cd || kMDItemKind == '*{escaped_ft}*'cd)"
+            )
+        }
+    } else {
+        query.to_string()
+    }
+}
+
 pub trait FileManagerAdapter: Send + Sync {
     fn search_files(
         &self,
@@ -152,6 +171,7 @@ pub trait FileManagerAdapter: Send + Sync {
         &self,
         source_paths: &[String],
         output_zip_path: &str,
+        overwrite: bool,
     ) -> Result<String, OsToolError>;
     fn convert_image(&self, opts: &ImageConvertOptions) -> Result<String, OsToolError>;
     fn convert_document(
@@ -180,45 +200,25 @@ impl FileManagerAdapter for MacOsFileManager {
             return Err(OsToolError::InvalidInput("search query cannot be empty".to_string()));
         }
         let max_results = limit.clamp(1, 50);
-        let mut cmd = Command::new("/usr/bin/mdfind");
+        let mut args: Vec<String> = Vec::new();
         if let Some(dir) = scope_dir.map(str::trim).filter(|s| !s.is_empty()) {
             let expanded = expand_tilde_path(dir)?;
             ensure_exists(&expanded)?;
-            cmd.arg("-onlyin").arg(expanded);
+            args.push("-onlyin".to_string());
+            args.push(expanded.to_string_lossy().to_string());
         }
 
         if by_name && file_type.is_none() {
-            cmd.arg("-name").arg(q);
+            args.push("-name".to_string());
+            args.push(q.to_string());
         } else {
-            let escaped_q = q.replace('"', "\\\"");
-            if let Some(ft) = file_type.map(str::trim).filter(|s| !s.is_empty()) {
-                let escaped_ft = ft.replace('"', "\\\"");
-                let predicate = if by_name {
-                    format!(
-                        "kMDItemFSName == '*{escaped_q}*'cd && (kMDItemContentTypeTree == '*{escaped_ft}*'cd || kMDItemKind == '*{escaped_ft}*'cd)"
-                    )
-                } else {
-                    format!(
-                        "(kMDItemFSName == '*{escaped_q}*'cd || kMDItemTextContent == '*{escaped_q}*'cd) && (kMDItemContentTypeTree == '*{escaped_ft}*'cd || kMDItemKind == '*{escaped_ft}*'cd)"
-                    )
-                };
-                cmd.arg(predicate);
-            } else {
-                cmd.arg(q);
-            }
+            args.push(build_spotlight_predicate(q, file_type, by_name));
         }
 
-        let output = cmd
-            .output()
-            .map_err(|e| OsToolError::Execution(format!("Spotlight mdfind failed: {e}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(OsToolError::Execution(format!(
-                "Spotlight search failed: {stderr}"
-            )));
-        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let stdout = run_checked_command("/usr/bin/mdfind", &arg_refs, "Spotlight search failed")?;
 
-        let results = String::from_utf8_lossy(&output.stdout)
+        let results = stdout
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())
@@ -260,22 +260,14 @@ impl FileManagerAdapter for MacOsFileManager {
     fn open_path(&self, path: &str, app_name: Option<&str>) -> Result<String, OsToolError> {
         let p = expand_tilde_path(path)?;
         ensure_exists(&p)?;
-        let mut cmd = Command::new("/usr/bin/open");
+        let p_str = p.to_string_lossy().to_string();
+        let mut args = Vec::new();
         if let Some(app) = app_name.map(str::trim).filter(|s| !s.is_empty()) {
-            cmd.arg("-a").arg(app);
+            args.push("-a");
+            args.push(app);
         }
-        cmd.arg(&p);
-        let output = cmd
-            .output()
-            .map_err(|e| OsToolError::Execution(format!("failed to open path: {e}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(OsToolError::Execution(if stderr.is_empty() {
-                format!("failed to open {}", p.display())
-            } else {
-                stderr
-            }));
-        }
+        args.push(&p_str);
+        run_checked_command("/usr/bin/open", &args, &format!("failed to open {}", p.display()))?;
         Ok(p.display().to_string())
     }
 
@@ -390,6 +382,7 @@ impl FileManagerAdapter for MacOsFileManager {
         &self,
         source_paths: &[String],
         output_zip_path: &str,
+        overwrite: bool,
     ) -> Result<String, OsToolError> {
         if source_paths.is_empty() {
             return Err(OsToolError::InvalidInput(
@@ -397,12 +390,21 @@ impl FileManagerAdapter for MacOsFileManager {
             ));
         }
         let out = expand_tilde_path(output_zip_path)?;
+        if out.exists() && !overwrite {
+            return Err(OsToolError::InvalidInput(format!(
+                "output archive already exists: {}",
+                out.display()
+            )));
+        }
         if let Some(parent) = out.parent() {
             if !parent.exists() {
                 fs::create_dir_all(parent).map_err(|e| {
                     OsToolError::Execution(format!("failed to create archive parent directory: {e}"))
                 })?;
             }
+        }
+        if out.exists() && overwrite {
+            let _ = fs::remove_file(&out);
         }
 
         if source_paths.len() == 1 {
@@ -422,22 +424,14 @@ impl FileManagerAdapter for MacOsFileManager {
         for raw in source_paths {
             let p = expand_tilde_path(raw)?;
             ensure_exists(&p)?;
-            resolved.push(p);
+            resolved.push(p.to_string_lossy().to_string());
         }
-        let mut cmd = Command::new("/usr/bin/zip");
-        cmd.arg("-r").arg(&out);
+        let out_s = out.to_string_lossy().to_string();
+        let mut args: Vec<&str> = vec!["-r", &out_s];
         for p in &resolved {
-            cmd.arg(p);
+            args.push(p.as_str());
         }
-        let output = cmd
-            .output()
-            .map_err(|e| OsToolError::Execution(format!("zip compression failed: {e}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(OsToolError::Execution(format!(
-                "zip compression failed: {stderr}"
-            )));
-        }
+        run_checked_command("/usr/bin/zip", &args, "zip compression failed")?;
         Ok(out.display().to_string())
     }
 
@@ -459,7 +453,7 @@ impl FileManagerAdapter for MacOsFileManager {
             }
         }
 
-        let mut cmd = Command::new("/usr/bin/sips");
+        let mut args: Vec<String> = Vec::new();
         if let Some(fmt) = opts.format.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let fmt_lower = fmt.to_lowercase();
             let normalized = if fmt_lower == "jpg" {
@@ -472,26 +466,30 @@ impl FileManagerAdapter for MacOsFileManager {
                     "unsupported image format '{fmt}'"
                 )));
             }
-            cmd.args(["-s", "format", normalized]);
+            args.push("-s".to_string());
+            args.push("format".to_string());
+            args.push(normalized.to_string());
         }
         if let Some(max_dim) = opts.max_dimension {
-            cmd.arg("-Z").arg(max_dim.to_string());
+            args.push("-Z".to_string());
+            args.push(max_dim.to_string());
         } else if let (Some(w), Some(h)) = (opts.width, opts.height) {
-            cmd.args(["-z", &h.to_string(), &w.to_string()]);
+            args.push("-z".to_string());
+            args.push(h.to_string());
+            args.push(w.to_string());
         } else if let Some(w) = opts.width {
-            cmd.args(["--resampleWidth", &w.to_string()]);
+            args.push("--resampleWidth".to_string());
+            args.push(w.to_string());
         } else if let Some(h) = opts.height {
-            cmd.args(["--resampleHeight", &h.to_string()]);
+            args.push("--resampleHeight".to_string());
+            args.push(h.to_string());
         }
 
-        cmd.arg(&src).arg("--out").arg(&dst);
-        let output = cmd
-            .output()
-            .map_err(|e| OsToolError::Execution(format!("sips failed: {e}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(OsToolError::Execution(format!("sips failed: {stderr}")));
-        }
+        args.push(src.to_string_lossy().to_string());
+        args.push("--out".to_string());
+        args.push(dst.to_string_lossy().to_string());
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_checked_command("/usr/bin/sips", &arg_refs, "sips failed")?;
         Ok(dst.display().to_string())
     }
 
@@ -596,10 +594,21 @@ mod tests {
         assert!(moved.exists());
 
         let zip_path = root.join("bundle.zip");
-        mgr.compress_paths(&[created_dir.clone()], &zip_path.to_string_lossy())
+        mgr.compress_paths(&[created_dir.clone()], &zip_path.to_string_lossy(), false)
             .expect("compress with ditto");
         assert!(zip_path.exists());
         assert!(fs::metadata(&zip_path).unwrap().len() > 0);
+        // Existing zip must fail without overwrite=true, and succeed with overwrite=true
+        assert!(matches!(
+            mgr.compress_paths(&[created_dir.clone()], &zip_path.to_string_lossy(), false),
+            Err(OsToolError::InvalidInput(_))
+        ));
+        mgr.compress_paths(&[created_dir.clone()], &zip_path.to_string_lossy(), true)
+            .expect("compress with overwrite=true");
+
+        let pred = build_spotlight_predicate("O'Reilly\\book", Some("pdf"), true);
+        assert!(pred.contains(r"O\'Reilly\\book"));
+        assert!(!pred.contains("O'Reilly"));
 
         #[cfg(target_os = "macos")]
         {

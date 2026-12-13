@@ -8,9 +8,21 @@ pub struct NotificationRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotificationBackend {
+    UserNotifications(String),
+    OsascriptUnbundledFallback,
+}
+
+pub fn select_notification_backend(bundle_id: Option<String>) -> NotificationBackend {
+    match bundle_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        Some(id) => NotificationBackend::UserNotifications(id),
+        None => NotificationBackend::OsascriptUnbundledFallback,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationDelivery {
-    pub backend: &'static str,
-    pub bundle_id: Option<String>,
+    pub backend: NotificationBackend,
 }
 
 pub fn current_bundle_identifier() -> Option<String> {
@@ -180,8 +192,7 @@ mod imp {
             .map_err(|e| OsToolError::Execution(format!("notification delivery failed: {e}")))?;
 
         Ok(NotificationDelivery {
-            backend: "user_notifications",
-            bundle_id: Some(bundle_id),
+            backend: NotificationBackend::UserNotifications(bundle_id),
         })
     }
 
@@ -205,8 +216,7 @@ mod imp {
             "osascript notification failed",
         )?;
         Ok(NotificationDelivery {
-            backend: "osascript_unbundled_fallback",
-            bundle_id: None,
+            backend: NotificationBackend::OsascriptUnbundledFallback,
         })
     }
 }
@@ -243,10 +253,13 @@ impl UtilityAdapter for MacOsUtilityAdapter {
             ));
         }
         // UNUserNotificationCenter throws an uncaught Obj-C exception when CFBundleIdentifier is absent.
-        if let Some(bundle_id) = current_bundle_identifier() {
-            imp::send_via_user_notifications(notification, bundle_id)
-        } else {
-            imp::send_via_osascript_fallback(notification)
+        match select_notification_backend(current_bundle_identifier()) {
+            NotificationBackend::UserNotifications(bundle_id) => {
+                imp::send_via_user_notifications(notification, bundle_id)
+            }
+            NotificationBackend::OsascriptUnbundledFallback => {
+                imp::send_via_osascript_fallback(notification)
+            }
         }
     }
 
@@ -274,6 +287,14 @@ mod tests {
         // Unbundled cargo test runner has no CFBundleIdentifier; calling current_bundle_identifier
         // must safely return None instead of invoking UNUserNotificationCenter.
         assert_eq!(current_bundle_identifier(), None);
+        assert_eq!(
+            select_notification_backend(Some("com.ultron.assistant".to_string())),
+            NotificationBackend::UserNotifications("com.ultron.assistant".to_string())
+        );
+        assert_eq!(
+            select_notification_backend(None),
+            NotificationBackend::OsascriptUnbundledFallback
+        );
         assert!(matches!(
             util.send_notification(&NotificationRequest {
                 title: "".to_string(),

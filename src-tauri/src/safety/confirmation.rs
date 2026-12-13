@@ -264,6 +264,115 @@ fn is_return_key(key: &str) -> bool {
     )
 }
 
+/// Single Rust source of truth for normalizing Tier 1 operation names and
+/// escalating flag-driven Sensitive behavior (force quit, overwrite, in-place
+/// conversions, synthetic keystrokes, Empty Trash) so Python/LLM hints can never downgrade risk.
+pub fn normalize_tier1_operation(
+    tool_name: &str,
+    explicit_op: Option<&str>,
+    arguments: Option<&serde_json::Value>,
+    has_key_or_text: bool,
+) -> Option<String> {
+    let mut effective_op = explicit_op
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let args = arguments?;
+            args.get("operation")
+                .or_else(|| args.get("action"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+
+    match tool_name.trim().to_lowercase().as_str() {
+        "quit_application" => {
+            if arguments
+                .and_then(|v| v.get("force"))
+                .and_then(|v| v.as_bool())
+                == Some(true)
+            {
+                effective_op = Some("force_quit".to_string());
+            }
+        }
+        "manage_window" => {
+            let op_lower = effective_op
+                .as_deref()
+                .map(str::to_lowercase)
+                .unwrap_or_default();
+            let has_keystroke_payload = has_key_or_text
+                || arguments.is_some_and(|v| {
+                    v.get("key").is_some_and(|k| k.is_string())
+                        || v.get("text").is_some_and(|t| t.is_string())
+                });
+            if (has_keystroke_payload
+                || matches!(
+                    op_lower.as_str(),
+                    "send_keystroke" | "type_text" | "keystroke" | "shortcut"
+                ))
+                && op_lower != "type_text"
+            {
+                effective_op = Some("send_keystroke".to_string());
+            }
+        }
+        "manage_files" => {
+            let op_lower = effective_op
+                .as_deref()
+                .map(str::to_lowercase)
+                .unwrap_or_default();
+            let overwrite = arguments
+                .and_then(|v| v.get("overwrite"))
+                .and_then(|v| v.as_bool())
+                == Some(true);
+            if overwrite
+                && matches!(
+                    op_lower.as_str(),
+                    "copy" | "compress" | "convert_image" | "convert_document"
+                )
+            {
+                effective_op = Some("overwrite".to_string());
+            } else if op_lower == "convert_image" || op_lower == "convert_document" {
+                let in_path = arguments
+                    .and_then(|v| {
+                        v.get("input_path")
+                            .or_else(|| v.get("source_path"))
+                            .or_else(|| v.get("path"))
+                    })
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let out_path = arguments
+                    .and_then(|v| v.get("output_path").or_else(|| v.get("dest_path")))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let inplace_or_missing_image = op_lower == "convert_image"
+                    && (out_path.is_empty() || (!in_path.is_empty() && out_path == in_path));
+                let inplace_doc =
+                    op_lower == "convert_document" && !in_path.is_empty() && out_path == in_path;
+                if inplace_or_missing_image || inplace_doc {
+                    effective_op = Some("overwrite".to_string());
+                }
+            }
+        }
+        "trash_file" => {
+            if effective_op.is_none()
+                && arguments
+                    .and_then(|v| v.get("empty_trash"))
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+            {
+                effective_op = Some("empty_trash".to_string());
+            }
+        }
+        _ => {}
+    }
+
+    effective_op
+}
+
 /// Deterministic hard-coded pre-execution risk classification in Rust.
 /// Python Sidecar / LLM hints never bypass or downgrade a Sensitive action.
 pub fn classify_action_risk(target: &SensitiveActionTarget) -> ActionRisk {
@@ -1263,7 +1372,7 @@ mod tests {
             ("manage_files", Some("trash"), "~/a", CategoryLock::FileDeletion),
             ("manage_files", Some("empty_trash"), "", CategoryLock::FileDeletion),
             ("manage_files", Some("overwrite"), "~/a -> ~/b", CategoryLock::FileDeletion),
-            ("clipboard_action", Some("run_shortcut"), "Work space", CategoryLock::SystemAndSecurity),
+            ("clipboard_action", Some("unknown_utility"), "other", CategoryLock::SystemAndSecurity),
         ];
         for (name, op, summary, expected_cat) in sensitive_cases {
             let risk = classify_action_risk(&SensitiveActionTarget::Tool {
@@ -1276,5 +1385,30 @@ mod tests {
                 "expected Sensitive({expected_cat:?}) for {name} ({op:?}), got {risk:?}"
             );
         }
+
+        // compress with overwrite=true must normalize to Sensitive FileDeletion
+        let compress_overwrite_op = normalize_tier1_operation(
+            "manage_files",
+            Some("compress"),
+            Some(&serde_json::json!({
+                "operation": "compress",
+                "source_path": "/tmp/a",
+                "output_path": "/tmp/a.zip",
+                "overwrite": true
+            })),
+            false,
+        );
+        assert_eq!(compress_overwrite_op.as_deref(), Some("overwrite"));
+        assert!(matches!(
+            classify_action_risk(&SensitiveActionTarget::Tool {
+                name: "manage_files".to_string(),
+                operation: compress_overwrite_op,
+                target_summary: "/tmp/a.zip".to_string(),
+            }),
+            ActionRisk::Sensitive {
+                category: CategoryLock::FileDeletion,
+                ..
+            }
+        ));
     }
 }

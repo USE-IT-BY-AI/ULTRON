@@ -1,4 +1,11 @@
-use super::{run_checked_command, OsToolError};
+use super::{run_checked_command, run_on_main_thread_sync, MainThreadRunner, OsToolError};
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WindowTarget {
+    pub app_name: Option<String>,
+    pub window_title: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScreenRect {
@@ -52,6 +59,21 @@ impl SnapPreset {
             Self::BottomRight => "bottom right",
             Self::Maximize => "maximized",
             Self::Center => "centered",
+        }
+    }
+
+    pub fn label_ar(self) -> &'static str {
+        match self {
+            Self::LeftHalf => "النصف الأيسر",
+            Self::RightHalf => "النصف الأيمن",
+            Self::TopHalf => "النصف العلوي",
+            Self::BottomHalf => "النصف السفلي",
+            Self::TopLeft => "الزاوية العلوية اليسرى",
+            Self::TopRight => "الزاوية العلوية اليمنى",
+            Self::BottomLeft => "الزاوية السفلية اليسرى",
+            Self::BottomRight => "الزاوية السفلية اليمنى",
+            Self::Maximize => "ملء الشاشة المتاحة",
+            Self::Center => "المنتصف",
         }
     }
 }
@@ -176,46 +198,43 @@ pub fn select_display_for_window(
 
 pub trait WindowManagerAdapter: Send + Sync {
     fn list_windows(&self, app_name: Option<&str>) -> Result<Vec<WindowInfo>, OsToolError>;
-    fn focus_window(
-        &self,
-        app_name: Option<&str>,
-        window_title: Option<&str>,
-    ) -> Result<String, OsToolError>;
+    fn focus_window(&self, target: &WindowTarget) -> Result<String, OsToolError>;
     fn snap_window(
         &self,
-        app_name: Option<&str>,
-        window_title: Option<&str>,
+        target: &WindowTarget,
         preset: SnapPreset,
     ) -> Result<String, OsToolError>;
     fn move_resize_window(
         &self,
-        app_name: Option<&str>,
-        window_title: Option<&str>,
+        target: &WindowTarget,
         bounds: ScreenRect,
     ) -> Result<String, OsToolError>;
-    fn tile_two_up(&self, primary_app: &str, secondary_app: &str) -> Result<String, OsToolError>;
+    fn tile_two_up(
+        &self,
+        primary_app: &str,
+        secondary_app: &str,
+    ) -> Result<(String, String), OsToolError>;
     fn set_minimized(
         &self,
-        app_name: Option<&str>,
-        window_title: Option<&str>,
+        target: &WindowTarget,
         minimized: bool,
     ) -> Result<String, OsToolError>;
-    fn close_window(
-        &self,
-        app_name: Option<&str>,
-        window_title: Option<&str>,
-    ) -> Result<String, OsToolError>;
-    fn toggle_fullscreen(
-        &self,
-        app_name: Option<&str>,
-        window_title: Option<&str>,
-    ) -> Result<String, OsToolError>;
-    fn trigger_spaces_view(&self, view: SpacesView) -> Result<String, OsToolError>;
-    fn set_stage_manager(&self, enabled: bool) -> Result<String, OsToolError>;
+    fn close_window(&self, target: &WindowTarget) -> Result<String, OsToolError>;
+    fn toggle_fullscreen(&self, target: &WindowTarget) -> Result<(String, bool), OsToolError>;
+    fn trigger_spaces_view(&self, view: SpacesView) -> Result<SpacesView, OsToolError>;
+    fn set_stage_manager(&self, enabled: bool) -> Result<bool, OsToolError>;
 }
 
 #[derive(Default)]
-pub struct MacOsWindowManager;
+pub struct MacOsWindowManager {
+    main_thread: Option<Arc<dyn MainThreadRunner>>,
+}
+
+impl MacOsWindowManager {
+    pub fn new(main_thread: Option<Arc<dyn MainThreadRunner>>) -> Self {
+        Self { main_thread }
+    }
+}
 
 #[cfg(target_os = "macos")]
 mod imp {
@@ -346,9 +365,7 @@ mod imp {
     fn ax_copy_attribute(el: &AXUIElement, attr: &str) -> Result<CFRetained<CFType>, AXError> {
         let key = CFString::from_str(attr);
         let mut raw_ptr: *const CFType = core::ptr::null();
-        let err = unsafe {
-            el.copy_attribute_value(&key, NonNull::from(&mut raw_ptr))
-        };
+        let err = unsafe { el.copy_attribute_value(&key, NonNull::from(&mut raw_ptr)) };
         if err != AXError::Success || raw_ptr.is_null() {
             return Err(if err == AXError::Success {
                 AXError::NoValue
@@ -452,11 +469,10 @@ mod imp {
     }
 
     fn resolve_target_window(
-        app_name: Option<&str>,
-        window_title: Option<&str>,
+        target: &WindowTarget,
     ) -> Result<(Retained<NSRunningApplication>, CFRetained<AXUIElement>, String), OsToolError> {
         require_accessibility_trusted()?;
-        let app = resolve_target_running_app(app_name)?;
+        let app = resolve_target_running_app(target.app_name.as_deref())?;
         let pid = app.processIdentifier();
         let app_label = app
             .localizedName()
@@ -466,7 +482,9 @@ mod imp {
         let ax_app = unsafe { AXUIElement::new_application(pid) };
         let _ = unsafe { ax_app.set_messaging_timeout(AX_TIMEOUT_SECS) };
 
-        let title_needle = window_title
+        let title_needle = target
+            .window_title
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_lowercase);
@@ -484,9 +502,8 @@ mod imp {
                         {
                             let title = ax_window_title(win_el);
                             if title.to_lowercase().contains(needle) {
-                                let retained = unsafe {
-                                    CFRetained::retain(NonNull::from(win_el))
-                                };
+                                let retained =
+                                    unsafe { CFRetained::retain(NonNull::from(win_el)) };
                                 let _ = unsafe { retained.set_messaging_timeout(AX_TIMEOUT_SECS) };
                                 return Ok((app, retained, app_label));
                             }
@@ -528,30 +545,41 @@ mod imp {
         )))
     }
 
-    pub fn active_display_visible_frames_quartz() -> Vec<ScreenRect> {
-        // Use NSScreen directly when already on the main thread; otherwise use thread-safe
-        // CoreGraphics display bounds so worker threads never deadlock on dispatch_sync(main).
-        if let Some(mtm) = MainThreadMarker::new() {
+    pub fn active_display_visible_frames_quartz(
+        main_thread: Option<&Arc<dyn MainThreadRunner>>,
+    ) -> Vec<ScreenRect> {
+        // Dispatch to the AppKit main thread in production so NSScreen.visibleFrame
+        // accurately accounts for Dock, notch, and secondary menu bars (anchored at screens[0]).
+        if let Some(frames) = run_on_main_thread_sync(main_thread, || {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return Vec::new();
+            };
             let screens = NSScreen::screens(mtm);
-            if !screens.is_empty() {
-                let primary_height = screens.objectAtIndex(0).frame().size.height;
-                let mut out = Vec::with_capacity(screens.len());
-                for screen in screens.iter() {
-                    let vf = screen.visibleFrame();
-                    out.push(appkit_visible_frame_to_quartz(
-                        ScreenRect {
-                            x: vf.origin.x,
-                            y: vf.origin.y,
-                            width: vf.size.width,
-                            height: vf.size.height,
-                        },
-                        primary_height,
-                    ));
-                }
-                return out;
+            if screens.is_empty() {
+                return Vec::new();
+            }
+            let primary_height = screens.objectAtIndex(0).frame().size.height;
+            let mut out = Vec::with_capacity(screens.len());
+            for screen in screens.iter() {
+                let vf = screen.visibleFrame();
+                out.push(appkit_visible_frame_to_quartz(
+                    ScreenRect {
+                        x: vf.origin.x,
+                        y: vf.origin.y,
+                        width: vf.size.width,
+                        height: vf.size.height,
+                    },
+                    primary_height,
+                ));
+            }
+            out
+        }) {
+            if !frames.is_empty() {
+                return frames;
             }
         }
 
+        // Headless/non-Tauri fallback when no AppKit main runloop is available.
         let main_id = CGMainDisplayID();
         let mut ids: [CGDirectDisplayID; 16] = [0; 16];
         let mut count: u32 = 0;
@@ -585,11 +613,8 @@ mod imp {
             .collect()
     }
 
-    pub fn focus(
-        app_name: Option<&str>,
-        window_title: Option<&str>,
-    ) -> Result<String, OsToolError> {
-        let (app, win, app_label) = resolve_target_window(app_name, window_title)?;
+    pub fn focus(target: &WindowTarget) -> Result<String, OsToolError> {
+        let (app, win, app_label) = resolve_target_window(target)?;
         let _ = ax_perform(&win, "AXRaise");
         let _ = activate_running_app(&app);
         let title = ax_window_title(&win);
@@ -601,54 +626,43 @@ mod imp {
     }
 
     pub fn snap(
-        app_name: Option<&str>,
-        window_title: Option<&str>,
+        target: &WindowTarget,
         preset: SnapPreset,
+        main_thread: Option<&Arc<dyn MainThreadRunner>>,
     ) -> Result<String, OsToolError> {
-        let (app, win, app_label) = resolve_target_window(app_name, window_title)?;
+        let (app, win, app_label) = resolve_target_window(target)?;
         let current_bounds = ax_window_bounds(&win);
-        let displays = active_display_visible_frames_quartz();
+        let displays = active_display_visible_frames_quartz(main_thread);
         let display = select_display_for_window(&displays, current_bounds).ok_or_else(|| {
             OsToolError::Execution("no active display available for window snapping".to_string())
         })?;
         let target_bounds = compute_snap_rect(display, preset);
         ax_set_window_bounds(&win, target_bounds)?;
         let _ = activate_running_app(&app);
-        Ok(format!("{app_label} -> {}", preset.label()))
+        Ok(app_label)
     }
 
-    pub fn move_resize(
-        app_name: Option<&str>,
-        window_title: Option<&str>,
-        bounds: ScreenRect,
-    ) -> Result<String, OsToolError> {
+    pub fn move_resize(target: &WindowTarget, bounds: ScreenRect) -> Result<String, OsToolError> {
         if bounds.width <= 0.0 || bounds.height <= 0.0 {
             return Err(OsToolError::InvalidInput(
                 "window width and height must be positive".to_string(),
             ));
         }
-        let (app, win, app_label) = resolve_target_window(app_name, window_title)?;
+        let (app, win, app_label) = resolve_target_window(target)?;
         ax_set_window_bounds(&win, bounds)?;
         let _ = activate_running_app(&app);
         Ok(app_label)
     }
 
-    pub fn set_minimized(
-        app_name: Option<&str>,
-        window_title: Option<&str>,
-        minimized: bool,
-    ) -> Result<String, OsToolError> {
-        let (_app, win, app_label) = resolve_target_window(app_name, window_title)?;
+    pub fn set_minimized(target: &WindowTarget, minimized: bool) -> Result<String, OsToolError> {
+        let (_app, win, app_label) = resolve_target_window(target)?;
         let bool_cf: &CFType = CFBoolean::new(minimized).as_ref();
         ax_set_attribute(&win, "AXMinimized", bool_cf)?;
         Ok(app_label)
     }
 
-    pub fn close(
-        app_name: Option<&str>,
-        window_title: Option<&str>,
-    ) -> Result<String, OsToolError> {
-        let (_app, win, app_label) = resolve_target_window(app_name, window_title)?;
+    pub fn close(target: &WindowTarget) -> Result<String, OsToolError> {
+        let (_app, win, app_label) = resolve_target_window(target)?;
         let close_btn_cf = ax_copy_attribute(&win, "AXCloseButton").map_err(|_| {
             OsToolError::Execution(format!("window for '{app_label}' has no close button"))
         })?;
@@ -659,33 +673,26 @@ mod imp {
         Ok(app_label)
     }
 
-    pub fn toggle_fullscreen(
-        app_name: Option<&str>,
-        window_title: Option<&str>,
-    ) -> Result<String, OsToolError> {
-        let (_app, win, app_label) = resolve_target_window(app_name, window_title)?;
+    pub fn toggle_fullscreen(target: &WindowTarget) -> Result<(String, bool), OsToolError> {
+        let (_app, win, app_label) = resolve_target_window(target)?;
         let currently_fs = ax_copy_attribute(&win, "AXFullScreen")
             .ok()
             .and_then(|v| v.downcast_ref::<CFBoolean>().map(|b| b.as_bool()))
             .unwrap_or(false);
-        let next_cf: &CFType = CFBoolean::new(!currently_fs).as_ref();
+        let next_fs = !currently_fs;
+        let next_cf: &CFType = CFBoolean::new(next_fs).as_ref();
         ax_set_attribute(&win, "AXFullScreen", next_cf)?;
-        Ok(format!(
-            "{app_label} ({})",
-            if !currently_fs {
-                "entered full screen"
-            } else {
-                "exited full screen"
-            }
-        ))
+        Ok((app_label, next_fs))
     }
 
-    pub fn spaces_view(view: SpacesView) -> Result<String, OsToolError> {
+    pub fn spaces_view(view: SpacesView) -> Result<SpacesView, OsToolError> {
         // ADR-0004: try direct launcher first, then fall back automatically to public AppleScript/open.
         let primary = match view {
-            SpacesView::MissionControl => {
-                run_checked_command("/usr/bin/open", &["-a", "Mission Control"], "Mission Control failed")
-            }
+            SpacesView::MissionControl => run_checked_command(
+                "/usr/bin/open",
+                &["-a", "Mission Control"],
+                "Mission Control failed",
+            ),
             SpacesView::Desktop => run_checked_command(
                 "/usr/bin/open",
                 &["-b", "com.apple.exposelauncher", "--args", "1"],
@@ -715,15 +722,10 @@ mod imp {
             }),
         };
         primary?;
-        Ok(match view {
-            SpacesView::Desktop => "Show Desktop",
-            SpacesView::MissionControl => "Mission Control",
-            SpacesView::AppExpose => "App Exposé",
-        }
-        .to_string())
+        Ok(view)
     }
 
-    pub fn stage_manager(enabled: bool) -> Result<String, OsToolError> {
+    pub fn stage_manager(enabled: bool) -> Result<bool, OsToolError> {
         // ADR-0004: defaults write on WindowManager with public Shortcuts fallback.
         let val = if enabled { "true" } else { "false" };
         run_checked_command(
@@ -744,18 +746,36 @@ mod imp {
                 "Shortcuts Stage Manager fallback failed",
             )
         })?;
-        Ok(if enabled { "enabled" } else { "disabled" }.to_string())
+        Ok(enabled)
     }
 
-    pub fn tile_two_up(primary_app: &str, secondary_app: &str) -> Result<String, OsToolError> {
+    pub fn tile_two_up(
+        primary_app: &str,
+        secondary_app: &str,
+        main_thread: Option<&Arc<dyn MainThreadRunner>>,
+    ) -> Result<(String, String), OsToolError> {
         if primary_app.trim().is_empty() || secondary_app.trim().is_empty() {
             return Err(OsToolError::InvalidInput(
                 "primary and secondary app names are required for two-up tiling".to_string(),
             ));
         }
-        let left = snap(Some(primary_app), None, SnapPreset::LeftHalf)?;
-        let right = snap(Some(secondary_app), None, SnapPreset::RightHalf)?;
-        Ok(format!("{left}; {right}"))
+        let left = snap(
+            &WindowTarget {
+                app_name: Some(primary_app.to_string()),
+                window_title: None,
+            },
+            SnapPreset::LeftHalf,
+            main_thread,
+        )?;
+        let right = snap(
+            &WindowTarget {
+                app_name: Some(secondary_app.to_string()),
+                window_title: None,
+            },
+            SnapPreset::RightHalf,
+            main_thread,
+        )?;
+        Ok((left, right))
     }
 }
 
@@ -767,161 +787,168 @@ impl WindowManagerAdapter for MacOsWindowManager {
 
     #[cfg(not(target_os = "macos"))]
     fn list_windows(&self, _app_name: Option<&str>) -> Result<Vec<WindowInfo>, OsToolError> {
-        Err(OsToolError::Execution("Window management is only supported on macOS".to_string()))
+        Err(OsToolError::Execution(
+            "Window management is only supported on macOS".to_string(),
+        ))
     }
 
     #[cfg(target_os = "macos")]
-    fn focus_window(
-        &self,
-        app_name: Option<&str>,
-        window_title: Option<&str>,
-    ) -> Result<String, OsToolError> {
-        imp::focus(app_name, window_title)
+    fn focus_window(&self, target: &WindowTarget) -> Result<String, OsToolError> {
+        imp::focus(target)
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn focus_window(
-        &self,
-        _app_name: Option<&str>,
-        _window_title: Option<&str>,
-    ) -> Result<String, OsToolError> {
-        Err(OsToolError::Execution("Window management is only supported on macOS".to_string()))
+    fn focus_window(&self, _target: &WindowTarget) -> Result<String, OsToolError> {
+        Err(OsToolError::Execution(
+            "Window management is only supported on macOS".to_string(),
+        ))
     }
 
     #[cfg(target_os = "macos")]
     fn snap_window(
         &self,
-        app_name: Option<&str>,
-        window_title: Option<&str>,
+        target: &WindowTarget,
         preset: SnapPreset,
     ) -> Result<String, OsToolError> {
-        imp::snap(app_name, window_title, preset)
+        imp::snap(target, preset, self.main_thread.as_ref())
     }
 
     #[cfg(not(target_os = "macos"))]
     fn snap_window(
         &self,
-        _app_name: Option<&str>,
-        _window_title: Option<&str>,
+        _target: &WindowTarget,
         _preset: SnapPreset,
     ) -> Result<String, OsToolError> {
-        Err(OsToolError::Execution("Window management is only supported on macOS".to_string()))
+        Err(OsToolError::Execution(
+            "Window management is only supported on macOS".to_string(),
+        ))
     }
 
     #[cfg(target_os = "macos")]
     fn move_resize_window(
         &self,
-        app_name: Option<&str>,
-        window_title: Option<&str>,
+        target: &WindowTarget,
         bounds: ScreenRect,
     ) -> Result<String, OsToolError> {
-        imp::move_resize(app_name, window_title, bounds)
+        imp::move_resize(target, bounds)
     }
 
     #[cfg(not(target_os = "macos"))]
     fn move_resize_window(
         &self,
-        _app_name: Option<&str>,
-        _window_title: Option<&str>,
+        _target: &WindowTarget,
         _bounds: ScreenRect,
     ) -> Result<String, OsToolError> {
-        Err(OsToolError::Execution("Window management is only supported on macOS".to_string()))
+        Err(OsToolError::Execution(
+            "Window management is only supported on macOS".to_string(),
+        ))
     }
 
     #[cfg(target_os = "macos")]
-    fn tile_two_up(&self, primary_app: &str, secondary_app: &str) -> Result<String, OsToolError> {
-        imp::tile_two_up(primary_app, secondary_app)
+    fn tile_two_up(
+        &self,
+        primary_app: &str,
+        secondary_app: &str,
+    ) -> Result<(String, String), OsToolError> {
+        imp::tile_two_up(primary_app, secondary_app, self.main_thread.as_ref())
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn tile_two_up(&self, _primary_app: &str, _secondary_app: &str) -> Result<String, OsToolError> {
-        Err(OsToolError::Execution("Window management is only supported on macOS".to_string()))
+    fn tile_two_up(
+        &self,
+        _primary_app: &str,
+        _secondary_app: &str,
+    ) -> Result<(String, String), OsToolError> {
+        Err(OsToolError::Execution(
+            "Window management is only supported on macOS".to_string(),
+        ))
     }
 
     #[cfg(target_os = "macos")]
     fn set_minimized(
         &self,
-        app_name: Option<&str>,
-        window_title: Option<&str>,
+        target: &WindowTarget,
         minimized: bool,
     ) -> Result<String, OsToolError> {
-        imp::set_minimized(app_name, window_title, minimized)
+        imp::set_minimized(target, minimized)
     }
 
     #[cfg(not(target_os = "macos"))]
     fn set_minimized(
         &self,
-        _app_name: Option<&str>,
-        _window_title: Option<&str>,
+        _target: &WindowTarget,
         _minimized: bool,
     ) -> Result<String, OsToolError> {
-        Err(OsToolError::Execution("Window management is only supported on macOS".to_string()))
+        Err(OsToolError::Execution(
+            "Window management is only supported on macOS".to_string(),
+        ))
     }
 
     #[cfg(target_os = "macos")]
-    fn close_window(
-        &self,
-        app_name: Option<&str>,
-        window_title: Option<&str>,
-    ) -> Result<String, OsToolError> {
-        imp::close(app_name, window_title)
+    fn close_window(&self, target: &WindowTarget) -> Result<String, OsToolError> {
+        imp::close(target)
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn close_window(
-        &self,
-        _app_name: Option<&str>,
-        _window_title: Option<&str>,
-    ) -> Result<String, OsToolError> {
-        Err(OsToolError::Execution("Window management is only supported on macOS".to_string()))
+    fn close_window(&self, _target: &WindowTarget) -> Result<String, OsToolError> {
+        Err(OsToolError::Execution(
+            "Window management is only supported on macOS".to_string(),
+        ))
     }
 
     #[cfg(target_os = "macos")]
-    fn toggle_fullscreen(
-        &self,
-        app_name: Option<&str>,
-        window_title: Option<&str>,
-    ) -> Result<String, OsToolError> {
-        imp::toggle_fullscreen(app_name, window_title)
+    fn toggle_fullscreen(&self, target: &WindowTarget) -> Result<(String, bool), OsToolError> {
+        imp::toggle_fullscreen(target)
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn toggle_fullscreen(
-        &self,
-        _app_name: Option<&str>,
-        _window_title: Option<&str>,
-    ) -> Result<String, OsToolError> {
-        Err(OsToolError::Execution("Window management is only supported on macOS".to_string()))
+    fn toggle_fullscreen(&self, _target: &WindowTarget) -> Result<(String, bool), OsToolError> {
+        Err(OsToolError::Execution(
+            "Window management is only supported on macOS".to_string(),
+        ))
     }
 
     #[cfg(target_os = "macos")]
-    fn trigger_spaces_view(&self, view: SpacesView) -> Result<String, OsToolError> {
+    fn trigger_spaces_view(&self, view: SpacesView) -> Result<SpacesView, OsToolError> {
         imp::spaces_view(view)
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn trigger_spaces_view(&self, _view: SpacesView) -> Result<String, OsToolError> {
-        Err(OsToolError::Execution("Window management is only supported on macOS".to_string()))
+    fn trigger_spaces_view(&self, _view: SpacesView) -> Result<SpacesView, OsToolError> {
+        Err(OsToolError::Execution(
+            "Window management is only supported on macOS".to_string(),
+        ))
     }
 
     #[cfg(target_os = "macos")]
-    fn set_stage_manager(&self, enabled: bool) -> Result<String, OsToolError> {
+    fn set_stage_manager(&self, enabled: bool) -> Result<bool, OsToolError> {
         imp::stage_manager(enabled)
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn set_stage_manager(&self, _enabled: bool) -> Result<String, OsToolError> {
-        Err(OsToolError::Execution("Window management is only supported on macOS".to_string()))
+    fn set_stage_manager(&self, _enabled: bool) -> Result<bool, OsToolError> {
+        Err(OsToolError::Execution(
+            "Window management is only supported on macOS".to_string(),
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RecordingRunner(AtomicUsize);
+    impl MainThreadRunner for RecordingRunner {
+        fn dispatch(&self, task: Box<dyn FnOnce() + Send + 'static>) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            task();
+            Ok(())
+        }
+    }
 
     #[test]
     fn appkit_to_quartz_flip_anchors_at_primary_screen_zero_and_handles_negative_origins() {
-        // Primary display 1440x900 with 25pt menu bar and 70pt dock
         let primary = appkit_visible_frame_to_quartz(
             ScreenRect {
                 x: 0.0,
@@ -936,7 +963,6 @@ mod tests {
         assert_eq!(primary.width, 1440.0);
         assert_eq!(primary.height, 805.0);
 
-        // External display arranged above/left of primary: AppKit y=900..1980 -> Quartz y=-1080
         let external = appkit_visible_frame_to_quartz(
             ScreenRect {
                 x: -1920.0,
@@ -1008,12 +1034,16 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_window_manager_lists_windows_and_display_bounds_safely() {
-        let mgr = MacOsWindowManager;
+    fn macos_window_manager_lists_windows_and_dispatches_display_lookup_via_main_thread_runner() {
+        let mgr = MacOsWindowManager::default();
         let windows = mgr.list_windows(None).expect("CGWindowListCopyWindowInfo");
-        let displays = imp::active_display_visible_frames_quartz();
+        let runner = Arc::new(RecordingRunner(AtomicUsize::new(0)));
+        let runner_dyn: Arc<dyn MainThreadRunner> = runner.clone();
+        let displays = imp::active_display_visible_frames_quartz(Some(&runner_dyn));
         assert!(!displays.is_empty());
-        // Should return cleanly without hanging or panicking even from non-main test thread
+        if objc2::MainThreadMarker::new().is_none() {
+            assert_eq!(runner.0.load(Ordering::SeqCst), 1);
+        }
         let _ = windows.len();
     }
 }

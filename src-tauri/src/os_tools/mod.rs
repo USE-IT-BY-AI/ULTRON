@@ -1,6 +1,8 @@
 pub mod apps;
-pub mod dispatcher;
+pub mod executor;
 pub mod files;
+pub mod replies;
+pub mod secure_input;
 pub mod utilities;
 pub mod windows;
 
@@ -9,8 +11,57 @@ use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Se
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+pub trait MainThreadRunner: Send + Sync {
+    fn dispatch(&self, task: Box<dyn FnOnce() + Send + 'static>) -> Result<(), String>;
+}
+
+pub(crate) fn run_on_main_thread_sync<T: Send + 'static>(
+    runner: Option<&Arc<dyn MainThreadRunner>>,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    #[cfg(target_os = "macos")]
+    {
+        if objc2::MainThreadMarker::new().is_some() {
+            return Some(f());
+        }
+    }
+    let runner = runner?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    if runner
+        .dispatch(Box::new(move || {
+            let _ = tx.send(f());
+        }))
+        .is_err()
+    {
+        return None;
+    }
+    rx.recv_timeout(Duration::from_secs(2)).ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModifierKey {
+    Command,
+    Control,
+    Option,
+    Shift,
+}
+
+impl ModifierKey {
+    pub fn parse(raw: &str) -> Result<Self, OsToolError> {
+        match raw.trim().to_lowercase().as_str() {
+            "cmd" | "command" | "meta" | "super" => Ok(Self::Command),
+            "ctrl" | "control" => Ok(Self::Control),
+            "alt" | "opt" | "option" => Ok(Self::Option),
+            "shift" => Ok(Self::Shift),
+            other => Err(OsToolError::InvalidInput(format!(
+                "unsupported modifier key '{other}'"
+            ))),
+        }
+    }
+}
 
 pub(crate) fn run_checked_command(
     program: &str,
@@ -57,7 +108,7 @@ pub enum OsAction {
     KeyPress(SimulatedKey),
     KeyCombo {
         key: SimulatedKey,
-        modifiers: Vec<String>,
+        modifiers: Vec<ModifierKey>,
     },
     WaitMs(u64),
 }
@@ -135,10 +186,9 @@ impl InputSimulatorAdapter for EnigoSimulatorAdapter {
             OsAction::KeyCombo { key, modifiers } => {
                 let mut held = Vec::with_capacity(modifiers.len());
                 for m in modifiers {
-                    if let Some(mod_key) = map_modifier_key(m) {
-                        self.enigo.key(mod_key, Direction::Press).map_err(map_err)?;
-                        held.push(mod_key);
-                    }
+                    let mod_key = map_modifier_key(*m);
+                    self.enigo.key(mod_key, Direction::Press).map_err(map_err)?;
+                    held.push(mod_key);
                 }
                 let press_res = self.enigo.key(map_simulated_key(key), Direction::Click);
                 for mod_key in held.into_iter().rev() {
@@ -161,13 +211,12 @@ fn map_simulated_key(key: &SimulatedKey) -> Key {
     }
 }
 
-fn map_modifier_key(raw: &str) -> Option<Key> {
-    match raw.trim().to_lowercase().as_str() {
-        "cmd" | "command" | "meta" | "super" => Some(Key::Meta),
-        "ctrl" | "control" => Some(Key::Control),
-        "alt" | "opt" | "option" => Some(Key::Alt),
-        "shift" => Some(Key::Shift),
-        _ => None,
+fn map_modifier_key(modifier: ModifierKey) -> Key {
+    match modifier {
+        ModifierKey::Command => Key::Meta,
+        ModifierKey::Control => Key::Control,
+        ModifierKey::Option => Key::Alt,
+        ModifierKey::Shift => Key::Shift,
     }
 }
 

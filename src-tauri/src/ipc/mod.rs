@@ -1,3 +1,4 @@
+use crate::safety::confirmation::normalize_tier1_operation;
 use crate::safety::{
     CategoryLock, ConfirmationChannel, PendingConfirmation, SensitiveActionTarget,
 };
@@ -201,20 +202,20 @@ pub struct OsToolRequest {
 }
 
 impl OsToolRequest {
-    fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
-        raw.map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
+    pub fn is_arabic(&self) -> bool {
+        self.language
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|l| l.eq_ignore_ascii_case("ar"))
     }
 
-    fn effective_operation(&self) -> Option<String> {
-        if let Some(op) = Self::non_empty_trimmed(self.operation.as_deref()) {
-            return Some(op);
-        }
-        let args = self.arguments.as_ref()?;
-        Self::non_empty_trimmed(args.get("operation").and_then(|v| v.as_str())).or_else(|| {
-            Self::non_empty_trimmed(args.get("action").and_then(|v| v.as_str()))
-        })
+    pub fn effective_operation(&self) -> Option<String> {
+        normalize_tier1_operation(
+            &self.tool_name,
+            self.operation.as_deref(),
+            self.arguments.as_ref(),
+            self.key.is_some() || self.text.is_some(),
+        )
     }
 
     pub fn to_action_target(&self) -> SensitiveActionTarget {
@@ -242,90 +243,6 @@ impl OsToolRequest {
             }
         }
 
-        let mut effective_op = self.effective_operation();
-        let args = self.arguments.as_ref();
-
-        match tool_lower.as_str() {
-            "quit_application" => {
-                if args
-                    .and_then(|v| v.get("force"))
-                    .and_then(|v| v.as_bool())
-                    == Some(true)
-                {
-                    effective_op = Some("force_quit".to_string());
-                }
-            }
-            "manage_window" => {
-                let op_lower = effective_op
-                    .as_deref()
-                    .map(str::to_lowercase)
-                    .unwrap_or_default();
-                let has_keystroke_payload = self.key.is_some()
-                    || self.text.is_some()
-                    || args.is_some_and(|v| {
-                        v.get("key").is_some_and(|k| k.is_string())
-                            || v.get("text").is_some_and(|t| t.is_string())
-                    });
-                if has_keystroke_payload
-                    || matches!(
-                        op_lower.as_str(),
-                        "send_keystroke" | "type_text" | "keystroke" | "shortcut"
-                    )
-                {
-                    if op_lower != "type_text" {
-                        effective_op = Some("send_keystroke".to_string());
-                    }
-                }
-            }
-            "manage_files" => {
-                let op_lower = effective_op
-                    .as_deref()
-                    .map(str::to_lowercase)
-                    .unwrap_or_default();
-                let overwrite = args
-                    .and_then(|v| v.get("overwrite"))
-                    .and_then(|v| v.as_bool())
-                    == Some(true);
-                if overwrite && matches!(op_lower.as_str(), "copy" | "convert_image" | "convert_document") {
-                    effective_op = Some("overwrite".to_string());
-                } else if op_lower == "convert_image" || op_lower == "convert_document" {
-                    let in_path = args
-                        .and_then(|v| {
-                            v.get("input_path")
-                                .or_else(|| v.get("source_path"))
-                                .or_else(|| v.get("path"))
-                        })
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .unwrap_or("");
-                    let out_path = args
-                        .and_then(|v| v.get("output_path").or_else(|| v.get("dest_path")))
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .unwrap_or("");
-                    let inplace_or_missing_image = op_lower == "convert_image"
-                        && (out_path.is_empty() || (!in_path.is_empty() && out_path == in_path));
-                    let inplace_doc = op_lower == "convert_document"
-                        && !in_path.is_empty()
-                        && out_path == in_path;
-                    if inplace_or_missing_image || inplace_doc {
-                        effective_op = Some("overwrite".to_string());
-                    }
-                }
-            }
-            "trash_file" => {
-                if effective_op.is_none()
-                    && args
-                        .and_then(|v| v.get("empty_trash"))
-                        .and_then(|v| v.as_bool())
-                        == Some(true)
-                {
-                    effective_op = Some("empty_trash".to_string());
-                }
-            }
-            _ => {}
-        }
-
         let target_summary = if self.action_label.trim().is_empty() {
             self.arguments
                 .as_ref()
@@ -336,7 +253,7 @@ impl OsToolRequest {
         };
         SensitiveActionTarget::Tool {
             name: self.tool_name.clone(),
-            operation: effective_op,
+            operation: self.effective_operation(),
             target_summary,
         }
     }
@@ -800,6 +717,28 @@ mod tests {
         };
         assert!(matches!(
             overwrite_doc.to_action_target(),
+            SensitiveActionTarget::Tool {
+                name,
+                operation: Some(op),
+                ..
+            } if name == "manage_files" && op == "overwrite"
+        ));
+
+        let overwrite_compress = OsToolRequest {
+            request_id: "r6".to_string(),
+            tool_name: "manage_files".to_string(),
+            operation: Some("compress".to_string()),
+            action_label: "Compress folder".to_string(),
+            arguments: Some(serde_json::json!({
+                "operation": "compress",
+                "source_path": "/tmp/folder",
+                "output_path": "/tmp/folder.zip",
+                "overwrite": true
+            })),
+            ..Default::default()
+        };
+        assert!(matches!(
+            overwrite_compress.to_action_target(),
             SensitiveActionTarget::Tool {
                 name,
                 operation: Some(op),

@@ -1,10 +1,10 @@
 use super::apps::{AppManagerAdapter, LaunchAppOptions, MacOsAppManager};
 use super::files::{FileManagerAdapter, ImageConvertOptions, MacOsFileManager};
+use super::replies;
+use super::secure_input::{MacOsSecureInputGuard, SecureInputGuard, SecureInputState};
 use super::utilities::{MacOsUtilityAdapter, NotificationRequest, UtilityAdapter};
-use super::windows::{
-    MacOsWindowManager, ScreenRect, SnapPreset, SpacesView, WindowManagerAdapter,
-};
-use super::{OsAction, OsExecutor, OsToolError, SimulatedKey};
+use super::windows::{MacOsWindowManager, ScreenRect, SnapPreset, SpacesView, WindowManagerAdapter, WindowTarget};
+use super::{MainThreadRunner, ModifierKey, OsAction, OsExecutor, OsToolError, SimulatedKey};
 use crate::host::ToolExecutor;
 use crate::ipc::OsToolRequest;
 use serde_json::Value;
@@ -16,6 +16,7 @@ pub struct Tier1ToolExecutor {
     files: Arc<dyn FileManagerAdapter>,
     utilities: Arc<dyn UtilityAdapter>,
     os_executor: Option<Arc<OsExecutor>>,
+    secure_input: Arc<dyn SecureInputGuard>,
 }
 
 impl Tier1ToolExecutor {
@@ -25,6 +26,7 @@ impl Tier1ToolExecutor {
         files: Arc<dyn FileManagerAdapter>,
         utilities: Arc<dyn UtilityAdapter>,
         os_executor: Option<Arc<OsExecutor>>,
+        secure_input: Arc<dyn SecureInputGuard>,
     ) -> Self {
         Self {
             apps,
@@ -32,24 +34,26 @@ impl Tier1ToolExecutor {
             files,
             utilities,
             os_executor,
+            secure_input,
         }
     }
 
     pub fn macos(os_executor: Option<Arc<OsExecutor>>) -> Self {
+        Self::macos_with_main_thread(os_executor, None)
+    }
+
+    pub fn macos_with_main_thread(
+        os_executor: Option<Arc<OsExecutor>>,
+        main_thread: Option<Arc<dyn MainThreadRunner>>,
+    ) -> Self {
         Self::new(
             Arc::new(MacOsAppManager),
-            Arc::new(MacOsWindowManager),
+            Arc::new(MacOsWindowManager::new(main_thread.clone())),
             Arc::new(MacOsFileManager),
             Arc::new(MacOsUtilityAdapter),
             os_executor,
+            Arc::new(MacOsSecureInputGuard::new(main_thread)),
         )
-    }
-
-    fn is_arabic(req: &OsToolRequest) -> bool {
-        req.language
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|l| l.eq_ignore_ascii_case("ar"))
     }
 
     fn arg_str<'a>(args: Option<&'a Value>, key: &str) -> Option<&'a str> {
@@ -88,22 +92,10 @@ impl Tier1ToolExecutor {
             .unwrap_or_default()
     }
 
-    fn effective_op(req: &OsToolRequest) -> String {
-        req.operation
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| Self::arg_str(req.arguments.as_ref(), "operation"))
-            .or_else(|| Self::arg_str(req.arguments.as_ref(), "action"))
-            .unwrap_or("")
-            .to_lowercase()
-    }
-
-    fn msg(ar: bool, en: String, ar_text: String) -> String {
-        if ar {
-            ar_text
-        } else {
-            en
+    fn window_target(args: Option<&Value>) -> WindowTarget {
+        WindowTarget {
+            app_name: Self::arg_str(args, "app_name").map(str::to_string),
+            window_title: Self::arg_str(args, "window_title").map(str::to_string),
         }
     }
 
@@ -118,34 +110,18 @@ impl Tier1ToolExecutor {
             hidden: Self::arg_bool(args, "hidden").unwrap_or(false),
         };
         let launched = self.apps.launch_app(&opts)?;
-        Ok(Self::msg(
-            ar,
-            format!("Opened {launched}."),
-            format!("تم فتح {launched}."),
-        ))
+        Ok(replies::open_app(ar, &launched))
     }
 
     fn handle_quit_application(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
         let args = req.arguments.as_ref();
-        let op = Self::effective_op(req);
+        let op = req.effective_operation().unwrap_or_default().to_lowercase();
         let force = Self::arg_bool(args, "force").unwrap_or(false) || op.contains("force");
         let app_name = Self::arg_str(args, "app_name");
         let bundle_id = Self::arg_str(args, "bundle_id");
         let pid = Self::arg_i32(args, "pid");
         let quit_target = self.apps.quit_app(app_name, bundle_id, pid, force)?;
-        Ok(if force {
-            Self::msg(
-                ar,
-                format!("Force quit {quit_target}."),
-                format!("تم الإنهاء الإجباري لتطبيق {quit_target}."),
-            )
-        } else {
-            Self::msg(
-                ar,
-                format!("Quit {quit_target}."),
-                format!("تم إغلاق {quit_target}."),
-            )
-        })
+        Ok(replies::quit_app(ar, &quit_target, force))
     }
 
     fn handle_manage_applications(
@@ -154,54 +130,24 @@ impl Tier1ToolExecutor {
         ar: bool,
     ) -> Result<String, OsToolError> {
         let args = req.arguments.as_ref();
-        let op = Self::effective_op(req);
+        let op = req.effective_operation().unwrap_or_default().to_lowercase();
         match op.as_str() {
             "list_running" => {
                 let running = self.apps.list_running_apps()?;
-                if running.is_empty() {
-                    return Ok(Self::msg(
-                        ar,
-                        "No regular applications are running.".to_string(),
-                        "لا توجد تطبيقات مفتوحة حاليًا.".to_string(),
-                    ));
-                }
                 let names: Vec<String> = running.into_iter().map(|a| a.name).collect();
-                let joined = names.join(", ");
-                Ok(Self::msg(
+                Ok(replies::running_apps(ar, &names))
+            }
+            "frontmost" => {
+                let front = self.apps.frontmost_app()?;
+                Ok(replies::frontmost_app(
                     ar,
-                    format!("Running apps: {joined}."),
-                    format!("التطبيقات المفتوحة: {joined}."),
+                    front.as_ref().map(|a| a.name.as_str()),
                 ))
             }
-            "frontmost" => match self.apps.frontmost_app()? {
-                Some(app) => Ok(Self::msg(
-                    ar,
-                    format!("Frontmost app is {}.", app.name),
-                    format!("التطبيق النشط حاليًا هو {}.", app.name),
-                )),
-                None => Ok(Self::msg(
-                    ar,
-                    "No frontmost application found.".to_string(),
-                    "لم يتم العثور على تطبيق نشط.".to_string(),
-                )),
-            },
             "list_installed" => {
                 let query = Self::arg_str(args, "query").or_else(|| Self::arg_str(args, "app_name"));
                 let apps = self.apps.list_installed_apps(query)?;
-                if apps.is_empty() {
-                    return Ok(Self::msg(
-                        ar,
-                        "No matching installed applications found.".to_string(),
-                        "لم يتم العثور على تطبيقات مثبتة مطابقة.".to_string(),
-                    ));
-                }
-                let preview: Vec<String> = apps.iter().take(15).cloned().collect();
-                let joined = preview.join(", ");
-                Ok(Self::msg(
-                    ar,
-                    format!("Found {} installed apps: {joined}.", apps.len()),
-                    format!("تم العثور على {} تطبيقات مثبتة: {joined}.", apps.len()),
-                ))
+                Ok(replies::installed_apps(ar, &apps))
             }
             "hide" | "unhide" => {
                 let app_name = Self::arg_str(args, "app_name").ok_or_else(|| {
@@ -209,37 +155,17 @@ impl Tier1ToolExecutor {
                 })?;
                 let visible = op == "unhide";
                 let resolved = self.apps.set_app_visible(app_name, visible)?;
-                Ok(if visible {
-                    Self::msg(ar, format!("Showed {resolved}."), format!("تم إظهار {resolved}."))
-                } else {
-                    Self::msg(ar, format!("Hid {resolved}."), format!("تم إخفاء {resolved}."))
-                })
+                Ok(replies::app_visibility(ar, &resolved, visible))
             }
             "hide_others" => {
                 let keep = Self::arg_str(args, "keep_app_name")
                     .or_else(|| Self::arg_str(args, "app_name"));
                 let count = self.apps.hide_other_apps(keep)?;
-                Ok(Self::msg(
-                    ar,
-                    format!("Hid {count} other applications."),
-                    format!("تم إخفاء {count} تطبيقات أخرى."),
-                ))
+                Ok(replies::hid_other_apps(ar, count))
             }
             "list_login_items" => {
                 let items = self.apps.list_login_items()?;
-                if items.is_empty() {
-                    return Ok(Self::msg(
-                        ar,
-                        "No login items configured.".to_string(),
-                        "لا توجد عناصر بدء تشغيل.".to_string(),
-                    ));
-                }
-                let joined = items.join(", ");
-                Ok(Self::msg(
-                    ar,
-                    format!("Login items: {joined}."),
-                    format!("عناصر بدء التشغيل: {joined}."),
-                ))
+                Ok(replies::login_items(ar, &items))
             }
             "add_login_item" => {
                 let path = Self::arg_str(args, "item_path")
@@ -249,11 +175,7 @@ impl Tier1ToolExecutor {
                     })?;
                 let hidden = Self::arg_bool(args, "hidden").unwrap_or(false);
                 let added = self.apps.add_login_item(path, hidden)?;
-                Ok(Self::msg(
-                    ar,
-                    format!("Added login item {added}."),
-                    format!("تمت إضافة {added} إلى عناصر بدء التشغيل."),
-                ))
+                Ok(replies::login_item_changed(ar, &added, true))
             }
             "remove_login_item" => {
                 let name = Self::arg_str(args, "app_name")
@@ -262,11 +184,7 @@ impl Tier1ToolExecutor {
                         OsToolError::InvalidInput("app_name is required to remove login item".to_string())
                     })?;
                 let removed = self.apps.remove_login_item(name)?;
-                Ok(Self::msg(
-                    ar,
-                    format!("Removed login item {removed}."),
-                    format!("تمت إزالة {removed} من عناصر بدء التشغيل."),
-                ))
+                Ok(replies::login_item_changed(ar, &removed, false))
             }
             other => Err(OsToolError::InvalidInput(format!(
                 "unsupported manage_applications operation '{other}'"
@@ -274,30 +192,27 @@ impl Tier1ToolExecutor {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    fn is_secure_event_input_enabled() -> bool {
-        extern "C" {
-            fn IsSecureEventInputEnabled() -> u8;
-        }
-        unsafe { IsSecureEventInputEnabled() != 0 }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn is_secure_event_input_enabled() -> bool {
-        false
-    }
-
     fn execute_keystroke_via_os_executor(
         &self,
         req: &OsToolRequest,
         ar: bool,
     ) -> Result<String, OsToolError> {
-        if Self::is_secure_event_input_enabled() {
-            return Err(OsToolError::PermissionDenied(Self::msg(
-                ar,
-                "Secure Event Input is currently active (such as a password field or Terminal Secure Keyboard Entry); synthetic keystrokes are blocked.".to_string(),
-                "إدخال الأحداث الآمن نشط حاليًا؛ تم حظر إرسال ضغطات المفاتيح مؤقتًا.".to_string(),
-            )));
+        match self.secure_input.check() {
+            SecureInputState::Clear => {}
+            SecureInputState::SecureEventInputActive => {
+                return Err(OsToolError::PermissionDenied(replies::msg(
+                    ar,
+                    "Secure Event Input is currently active (for example in a password field or Terminal Secure Keyboard Entry); synthetic keystrokes are paused.".to_string(),
+                    "إدخال الأحداث الآمن نشط حاليًا؛ تم إيقاف إرسال ضغطات المفاتيح مؤقتًا.".to_string(),
+                )));
+            }
+            SecureInputState::SecureTextFieldFocused => {
+                return Err(OsToolError::PermissionDenied(replies::msg(
+                    ar,
+                    "A secure password field is focused; synthetic keystrokes are paused.".to_string(),
+                    "يوجد حقل كلمة مرور آمن قيد التركيز؛ تم إيقاف إرسال ضغطات المفاتيح مؤقتًا.".to_string(),
+                )));
+            }
         }
         let executor = self.os_executor.as_ref().ok_or_else(|| {
             OsToolError::Execution("OS input executor is unavailable".to_string())
@@ -311,11 +226,7 @@ impl Tier1ToolExecutor {
             .or_else(|| Self::arg_str(args, "text"))
         {
             executor.execute_sequence(vec![OsAction::TypeText(text.to_string())])?;
-            return Ok(Self::msg(
-                ar,
-                "Typed requested text.".to_string(),
-                "تمت كتابة النص المطلوب.".to_string(),
-            ));
+            return Ok(replies::typed_text(ar));
         }
 
         let key_str = req
@@ -344,11 +255,15 @@ impl Tier1ToolExecutor {
                 }
             }
         };
-        let modifiers = if !req.modifiers.is_empty() {
+        let raw_modifiers = if !req.modifiers.is_empty() {
             req.modifiers.clone()
         } else {
             Self::arg_str_list(args, "modifiers")
         };
+        let modifiers = raw_modifiers
+            .iter()
+            .map(|m| ModifierKey::parse(m))
+            .collect::<Result<Vec<_>, _>>()?;
         let action = if modifiers.is_empty() {
             OsAction::KeyPress(mapped)
         } else {
@@ -358,74 +273,31 @@ impl Tier1ToolExecutor {
             }
         };
         executor.execute_sequence(vec![action])?;
-        Ok(Self::msg(
-            ar,
-            format!("Sent keystroke {key_str}."),
-            format!("تم إرسال ضغطة المفتاح {key_str}."),
-        ))
+        Ok(replies::sent_keystroke(ar, key_str))
     }
 
     fn handle_manage_window(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
         let args = req.arguments.as_ref();
-        let op = Self::effective_op(req);
-        let app_name = Self::arg_str(args, "app_name");
-        let window_title = Self::arg_str(args, "window_title");
+        let op = req.effective_operation().unwrap_or_default().to_lowercase();
+        let target = Self::window_target(args);
 
-        if matches!(
-            op.as_str(),
-            "send_keystroke" | "type_text" | "keystroke" | "shortcut"
-        ) || req.key.is_some()
-            || req.text.is_some()
-            || Self::arg_str(args, "key").is_some()
-            || Self::arg_str(args, "text").is_some()
-        {
+        if matches!(op.as_str(), "send_keystroke" | "type_text") {
             return self.execute_keystroke_via_os_executor(req, ar);
         }
 
         if let Some(preset) = SnapPreset::parse(&op) {
-            let res = self.windows.snap_window(app_name, window_title, preset)?;
-            return Ok(Self::msg(
-                ar,
-                format!("Snapped window: {res}."),
-                format!("تم تعديل موضع النافذة: {res}."),
-            ));
+            let app = self.windows.snap_window(&target, preset)?;
+            return Ok(replies::snap_window(ar, &app, preset));
         }
 
         match op.as_str() {
             "list" => {
-                let wins = self.windows.list_windows(app_name)?;
-                if wins.is_empty() {
-                    return Ok(Self::msg(
-                        ar,
-                        "No open windows matched.".to_string(),
-                        "لا توجد نوافذ مفتوحة مطابقة.".to_string(),
-                    ));
-                }
-                let summary: Vec<String> = wins
-                    .iter()
-                    .take(12)
-                    .map(|w| {
-                        if w.title.is_empty() {
-                            w.owner_name.clone()
-                        } else {
-                            format!("{}: {}", w.owner_name, w.title)
-                        }
-                    })
-                    .collect();
-                let joined = summary.join("; ");
-                Ok(Self::msg(
-                    ar,
-                    format!("Open windows ({}): {joined}.", wins.len()),
-                    format!("النوافذ المفتوحة ({}): {joined}.", wins.len()),
-                ))
+                let wins = self.windows.list_windows(target.app_name.as_deref())?;
+                Ok(replies::list_windows(ar, &wins))
             }
             "focus" | "raise" => {
-                let focused = self.windows.focus_window(app_name, window_title)?;
-                Ok(Self::msg(
-                    ar,
-                    format!("Focused window {focused}."),
-                    format!("تم التركيز على نافذة {focused}."),
-                ))
+                let focused = self.windows.focus_window(&target)?;
+                Ok(replies::focus_window(ar, &focused))
             }
             "move_resize" => {
                 let bounds = ScreenRect {
@@ -438,17 +310,11 @@ impl Tier1ToolExecutor {
                         OsToolError::InvalidInput("height is required for move_resize".to_string())
                     })?,
                 };
-                let target = self
-                    .windows
-                    .move_resize_window(app_name, window_title, bounds)?;
-                Ok(Self::msg(
-                    ar,
-                    format!("Resized window for {target}."),
-                    format!("تم تغيير حجم نافذة {target}."),
-                ))
+                let app = self.windows.move_resize_window(&target, bounds)?;
+                Ok(replies::resize_window(ar, &app))
             }
             "tile_two_up" => {
-                let primary = app_name.ok_or_else(|| {
+                let primary = target.app_name.as_deref().ok_or_else(|| {
                     OsToolError::InvalidInput("app_name is required for tile_two_up".to_string())
                 })?;
                 let secondary = Self::arg_str(args, "secondary_app_name").ok_or_else(|| {
@@ -456,70 +322,38 @@ impl Tier1ToolExecutor {
                         "secondary_app_name is required for tile_two_up".to_string(),
                     )
                 })?;
-                let tiled = self.windows.tile_two_up(primary, secondary)?;
-                Ok(Self::msg(
-                    ar,
-                    format!("Tiled windows: {tiled}."),
-                    format!("تم ترتيب النافذتين: {tiled}."),
-                ))
+                let (left, right) = self.windows.tile_two_up(primary, secondary)?;
+                Ok(replies::tile_two_up(ar, &left, &right))
             }
             "minimize" | "unminimize" => {
                 let minimized = op == "minimize";
-                let target = self
-                    .windows
-                    .set_minimized(app_name, window_title, minimized)?;
-                Ok(if minimized {
-                    Self::msg(
-                        ar,
-                        format!("Minimized {target} window."),
-                        format!("تم تصغير نافذة {target}."),
-                    )
-                } else {
-                    Self::msg(
-                        ar,
-                        format!("Restored {target} window."),
-                        format!("تمت استعادة نافذة {target}."),
-                    )
-                })
+                let app = self.windows.set_minimized(&target, minimized)?;
+                Ok(replies::window_minimized(ar, &app, minimized))
             }
             "close" => {
-                let target = self.windows.close_window(app_name, window_title)?;
-                Ok(Self::msg(
-                    ar,
-                    format!("Closed {target} window."),
-                    format!("تم إغلاق نافذة {target}."),
-                ))
+                let app = self.windows.close_window(&target)?;
+                Ok(replies::closed_window(ar, &app))
             }
             "toggle_fullscreen" => {
-                let target = self.windows.toggle_fullscreen(app_name, window_title)?;
-                Ok(Self::msg(
-                    ar,
-                    format!("Toggled full screen for {target}."),
-                    format!("تم تبديل وضع ملء الشاشة لنافذة {target}."),
-                ))
+                let (app, active) = self.windows.toggle_fullscreen(&target)?;
+                Ok(replies::toggle_fullscreen(ar, &app, active))
             }
             "show_desktop" => {
                 let view = self.windows.trigger_spaces_view(SpacesView::Desktop)?;
-                Ok(Self::msg(ar, format!("Triggered {view}."), format!("تم تفعيل {view}.")))
+                Ok(replies::spaces_view(ar, view))
             }
             "mission_control" => {
-                let view = self
-                    .windows
-                    .trigger_spaces_view(SpacesView::MissionControl)?;
-                Ok(Self::msg(ar, format!("Opened {view}."), format!("تم فتح {view}.")))
+                let view = self.windows.trigger_spaces_view(SpacesView::MissionControl)?;
+                Ok(replies::spaces_view(ar, view))
             }
             "app_expose" => {
                 let view = self.windows.trigger_spaces_view(SpacesView::AppExpose)?;
-                Ok(Self::msg(ar, format!("Opened {view}."), format!("تم فتح {view}.")))
+                Ok(replies::spaces_view(ar, view))
             }
             "stage_manager" => {
                 let enabled = Self::arg_bool(args, "enabled").unwrap_or(true);
                 let state = self.windows.set_stage_manager(enabled)?;
-                Ok(Self::msg(
-                    ar,
-                    format!("Stage Manager {state}."),
-                    format!("منظم الواجهة: {state}."),
-                ))
+                Ok(replies::stage_manager(ar, state))
             }
             other => Err(OsToolError::InvalidInput(format!(
                 "unsupported manage_window operation '{other}'"
@@ -543,58 +377,37 @@ impl Tier1ToolExecutor {
             .files
             .search_files(query, scope_dir, file_type, by_name, limit)?;
         if matches.is_empty() {
-            return Ok(Self::msg(
-                ar,
-                format!("No files found matching '{query}'."),
-                format!("لم يتم العثور على ملفات مطابقة لـ '{query}'."),
-            ));
+            return Ok(replies::search_no_match(ar, query));
         }
-
         if Self::arg_bool(args, "reveal").unwrap_or(false) {
             let revealed = self.files.reveal_in_finder(&matches[0])?;
-            return Ok(Self::msg(
-                ar,
-                format!("Revealed {revealed} in Finder."),
-                format!("تم إظهار {revealed} في Finder."),
-            ));
+            return Ok(replies::revealed_path(ar, &revealed));
         }
         if Self::arg_bool(args, "open_after_find").unwrap_or(false) {
             let opened = self.files.open_path(&matches[0], None)?;
-            return Ok(Self::msg(
-                ar,
-                format!("Opened {opened}."),
-                format!("تم فتح {opened}."),
-            ));
+            return Ok(replies::opened_path(ar, &opened));
         }
-
-        let preview: Vec<String> = matches.iter().take(5).cloned().collect();
-        let joined = preview.join(", ");
-        Ok(Self::msg(
-            ar,
-            format!("Found {} matching files: {joined}.", matches.len()),
-            format!("تم العثور على {} ملفات: {joined}.", matches.len()),
-        ))
+        Ok(replies::search_matches(ar, &matches))
     }
 
     fn handle_manage_files(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
         let args = req.arguments.as_ref();
-        let op = Self::effective_op(req);
-        match op.as_str() {
+        let raw_op = req
+            .operation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| Self::arg_str(args, "operation"))
+            .or_else(|| Self::arg_str(args, "action"))
+            .unwrap_or("")
+            .to_lowercase();
+        match raw_op.as_str() {
             "metadata" => {
                 let path = Self::arg_str(args, "path").ok_or_else(|| {
                     OsToolError::InvalidInput("path is required for metadata".to_string())
                 })?;
                 let meta = self.files.file_metadata(path)?;
-                let kind = meta.kind.as_deref().unwrap_or(if meta.is_dir {
-                    "folder"
-                } else {
-                    "file"
-                });
-                Ok(Self::msg(
-                    ar,
-                    format!("{} ({kind}, {} bytes).", meta.path, meta.size_bytes),
-                    format!("{} ({kind}، {} بايت).", meta.path, meta.size_bytes),
-                ))
+                Ok(replies::file_metadata(ar, &meta))
             }
             "open" => {
                 let path = Self::arg_str(args, "path").ok_or_else(|| {
@@ -602,22 +415,14 @@ impl Tier1ToolExecutor {
                 })?;
                 let app_name = Self::arg_str(args, "app_name");
                 let opened = self.files.open_path(path, app_name)?;
-                Ok(Self::msg(
-                    ar,
-                    format!("Opened {opened}."),
-                    format!("تم فتح {opened}."),
-                ))
+                Ok(replies::opened_path(ar, &opened))
             }
             "reveal" => {
                 let path = Self::arg_str(args, "path").ok_or_else(|| {
                     OsToolError::InvalidInput("path is required for reveal".to_string())
                 })?;
                 let revealed = self.files.reveal_in_finder(path)?;
-                Ok(Self::msg(
-                    ar,
-                    format!("Revealed {revealed} in Finder."),
-                    format!("تم إظهار {revealed} في Finder."),
-                ))
+                Ok(replies::revealed_path(ar, &revealed))
             }
             "create_folder" => {
                 let folder_name = Self::arg_str(args, "folder_name")
@@ -629,11 +434,7 @@ impl Tier1ToolExecutor {
                     })?;
                 let parent = Self::arg_str(args, "parent_path");
                 let created = self.files.create_folder(parent, folder_name)?;
-                Ok(Self::msg(
-                    ar,
-                    format!("Created folder {created}."),
-                    format!("تم إنشاء المجلد {created}."),
-                ))
+                Ok(replies::created_folder(ar, &created))
             }
             "copy" => {
                 let src = Self::arg_str(args, "source_path")
@@ -646,11 +447,7 @@ impl Tier1ToolExecutor {
                 })?;
                 let overwrite = Self::arg_bool(args, "overwrite").unwrap_or(false);
                 let out = self.files.copy_path(src, dst, overwrite)?;
-                Ok(Self::msg(
-                    ar,
-                    format!("Copied to {out}."),
-                    format!("تم النسخ إلى {out}."),
-                ))
+                Ok(replies::copied_path(ar, &out))
             }
             "move" | "rename" => {
                 let src = Self::arg_str(args, "source_path")
@@ -662,16 +459,12 @@ impl Tier1ToolExecutor {
                     OsToolError::InvalidInput("dest_path is required for move/rename".to_string())
                 })?;
                 let out = self.files.move_or_rename(src, dst)?;
-                Ok(Self::msg(
-                    ar,
-                    format!("Moved to {out}."),
-                    format!("تم النقل إلى {out}."),
-                ))
+                Ok(replies::moved_path(ar, &out))
             }
             "trash" | "delete" => self.handle_trash_paths(args, ar),
             "empty_trash" => {
-                let res = self.files.empty_trash()?;
-                Ok(Self::msg(ar, format!("{res}."), "تم إفراغ سلة المهملات.".to_string()))
+                let _ = self.files.empty_trash()?;
+                Ok(replies::emptied_trash(ar))
             }
             "compress" => {
                 let mut sources = Self::arg_str_list(args, "source_paths");
@@ -687,12 +480,9 @@ impl Tier1ToolExecutor {
                     .ok_or_else(|| {
                         OsToolError::InvalidInput("output_path is required for compress".to_string())
                     })?;
-                let zip_out = self.files.compress_paths(&sources, out)?;
-                Ok(Self::msg(
-                    ar,
-                    format!("Created archive {zip_out}."),
-                    format!("تم إنشاء الأرشيف {zip_out}."),
-                ))
+                let overwrite = Self::arg_bool(args, "overwrite").unwrap_or(false);
+                let zip_out = self.files.compress_paths(&sources, out, overwrite)?;
+                Ok(replies::compressed_archive(ar, &zip_out))
             }
             "convert_image" => {
                 let input_path = Self::arg_str(args, "input_path")
@@ -720,11 +510,7 @@ impl Tier1ToolExecutor {
                     overwrite,
                 };
                 let out = self.files.convert_image(&opts)?;
-                Ok(Self::msg(
-                    ar,
-                    format!("Converted image to {out}."),
-                    format!("تم تحويل الصورة إلى {out}."),
-                ))
+                Ok(replies::converted_image(ar, &out))
             }
             "convert_document" => {
                 let input_path = Self::arg_str(args, "input_path")
@@ -745,11 +531,7 @@ impl Tier1ToolExecutor {
                 let out = self
                     .files
                     .convert_document(input_path, fmt, output_path, overwrite)?;
-                Ok(Self::msg(
-                    ar,
-                    format!("Converted document to {out}."),
-                    format!("تم تحويل المستند إلى {out}."),
-                ))
+                Ok(replies::converted_document(ar, &out))
             }
             other => Err(OsToolError::InvalidInput(format!(
                 "unsupported manage_files operation '{other}'"
@@ -759,12 +541,8 @@ impl Tier1ToolExecutor {
 
     fn handle_trash_paths(&self, args: Option<&Value>, ar: bool) -> Result<String, OsToolError> {
         if Self::arg_bool(args, "empty_trash").unwrap_or(false) {
-            let res = self.files.empty_trash()?;
-            return Ok(Self::msg(
-                ar,
-                format!("{res}."),
-                "تم إفراغ سلة المهملات.".to_string(),
-            ));
+            let _ = self.files.empty_trash()?;
+            return Ok(replies::emptied_trash(ar));
         }
         let mut paths = Self::arg_str_list(args, "paths");
         if paths.is_empty() {
@@ -773,38 +551,17 @@ impl Tier1ToolExecutor {
             }
         }
         let trashed = self.files.trash_paths(&paths)?;
-        let joined = trashed.join(", ");
-        Ok(Self::msg(
-            ar,
-            format!("Moved to Trash: {joined}."),
-            format!("تم النقل إلى سلة المهملات: {joined}."),
-        ))
+        Ok(replies::trashed_paths(ar, &trashed))
     }
 
     fn handle_clipboard_action(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
         let args = req.arguments.as_ref();
-        let op = Self::effective_op(req);
+        let op = req.effective_operation().unwrap_or_default().to_lowercase();
         match op.as_str() {
-            "read" | "get" => match self.utilities.read_clipboard()? {
-                Some(text) if !text.is_empty() => {
-                    let concise = if text.chars().count() > 200 {
-                        let truncated: String = text.chars().take(200).collect();
-                        format!("{truncated}...")
-                    } else {
-                        text
-                    };
-                    Ok(Self::msg(
-                        ar,
-                        format!("Clipboard contents: {concise}"),
-                        format!("محتوى الحافظة: {concise}"),
-                    ))
-                }
-                _ => Ok(Self::msg(
-                    ar,
-                    "Clipboard is empty.".to_string(),
-                    "الحافظة فارغة.".to_string(),
-                )),
-            },
+            "read" | "get" => {
+                let text = self.utilities.read_clipboard()?;
+                Ok(replies::clipboard_read(ar, text))
+            }
             "write" | "set" | "copy" => {
                 let value = Self::arg_str(args, "value")
                     .or_else(|| Self::arg_str(args, "text"))
@@ -812,11 +569,7 @@ impl Tier1ToolExecutor {
                         OsToolError::InvalidInput("value is required to write to clipboard".to_string())
                     })?;
                 self.utilities.write_clipboard(value)?;
-                Ok(Self::msg(
-                    ar,
-                    "Copied text to clipboard.".to_string(),
-                    "تم نسخ النص إلى الحافظة.".to_string(),
-                ))
+                Ok(replies::clipboard_written(ar))
             }
             "notify" | "notification" | "show_notification" => {
                 let title = Self::arg_str(args, "title")
@@ -827,16 +580,12 @@ impl Tier1ToolExecutor {
                     .unwrap_or("")
                     .to_string();
                 let subtitle = Self::arg_str(args, "subtitle").map(str::to_string);
-                let delivery = self.utilities.send_notification(&NotificationRequest {
+                let _delivery = self.utilities.send_notification(&NotificationRequest {
                     title: title.clone(),
                     body,
                     subtitle,
                 })?;
-                Ok(Self::msg(
-                    ar,
-                    format!("Sent notification '{title}' via {}.", delivery.backend),
-                    format!("تم إرسال الإشعار '{title}'."),
-                ))
+                Ok(replies::sent_notification(ar, &title))
             }
             other => Err(OsToolError::InvalidInput(format!(
                 "unsupported clipboard_action operation '{other}'"
@@ -847,7 +596,7 @@ impl Tier1ToolExecutor {
 
 impl ToolExecutor for Tier1ToolExecutor {
     fn execute(&self, request: &OsToolRequest) -> Result<String, String> {
-        let ar = Self::is_arabic(request);
+        let ar = request.is_arabic();
         let result = match request.tool_name.trim().to_lowercase().as_str() {
             "open_application" => self.handle_open_application(request, ar),
             "quit_application" => self.handle_quit_application(request, ar),
@@ -856,10 +605,12 @@ impl ToolExecutor for Tier1ToolExecutor {
             "search_files" => self.handle_search_files(request, ar),
             "manage_files" => self.handle_manage_files(request, ar),
             "trash_file" => {
-                if Self::effective_op(request) == "empty_trash" {
-                    self.files.empty_trash().map(|res| {
-                        Self::msg(ar, format!("{res}."), "تم إفراغ سلة المهملات.".to_string())
-                    })
+                if request
+                    .effective_operation()
+                    .as_deref()
+                    .is_some_and(|op| op.eq_ignore_ascii_case("empty_trash"))
+                {
+                    self.files.empty_trash().map(|_| replies::emptied_trash(ar))
                 } else {
                     self.handle_trash_paths(request.arguments.as_ref(), ar)
                 }
@@ -869,7 +620,7 @@ impl ToolExecutor for Tier1ToolExecutor {
                 "tool '{other}' is not handled by Tier 1 native OS executor"
             ))),
         };
-        result.map_err(|e| e.to_string())
+        result.map_err(|e| replies::format_error(ar, e))
     }
 }
 
@@ -878,12 +629,21 @@ mod tests {
     use super::*;
     use crate::os_tools::apps::RunningAppInfo;
     use crate::os_tools::files::FileMetadataInfo;
-    use crate::os_tools::utilities::NotificationDelivery;
+    use crate::os_tools::utilities::{NotificationBackend, NotificationDelivery};
     use crate::os_tools::windows::WindowInfo;
     use crate::os_tools::{InputSimulatorAdapter, InputSimulatorFactory};
-    use crate::safety::override_monitor::{generate_session_nonce, InputOverrideConfig, PhysicalInputOverrideMonitor};
+    use crate::safety::override_monitor::{
+        generate_session_nonce, InputOverrideConfig, PhysicalInputOverrideMonitor,
+    };
     use serde_json::json;
     use std::sync::Mutex;
+
+    struct StaticSecureInput(SecureInputState);
+    impl SecureInputGuard for StaticSecureInput {
+        fn check(&self) -> SecureInputState {
+            self.0.clone()
+        }
+    }
 
     #[derive(Default)]
     struct MockApps {
@@ -896,17 +656,32 @@ mod tests {
             self.calls.lock().unwrap().push(format!("launch:{name}"));
             Ok(name)
         }
-        fn quit_app(&self, app_name: Option<&str>, _: Option<&str>, _: Option<i32>, force: bool) -> Result<String, OsToolError> {
+        fn quit_app(
+            &self,
+            app_name: Option<&str>,
+            _: Option<&str>,
+            _: Option<i32>,
+            force: bool,
+        ) -> Result<String, OsToolError> {
             let name = app_name.unwrap_or("App").to_string();
-            self.calls.lock().unwrap().push(format!("quit:{name}:force={force}"));
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("quit:{name}:force={force}"));
             Ok(name)
         }
         fn set_app_visible(&self, app_name: &str, visible: bool) -> Result<String, OsToolError> {
-            self.calls.lock().unwrap().push(format!("visible:{app_name}:{visible}"));
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("visible:{app_name}:{visible}"));
             Ok(app_name.to_string())
         }
         fn hide_other_apps(&self, keep: Option<&str>) -> Result<usize, OsToolError> {
-            self.calls.lock().unwrap().push(format!("hide_others:{keep:?}"));
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("hide_others:{keep:?}"));
             Ok(3)
         }
         fn list_running_apps(&self) -> Result<Vec<RunningAppInfo>, OsToolError> {
@@ -932,11 +707,17 @@ mod tests {
             Ok(vec!["Raycast".to_string()])
         }
         fn add_login_item(&self, item_path: &str, _: bool) -> Result<String, OsToolError> {
-            self.calls.lock().unwrap().push(format!("add_login:{item_path}"));
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("add_login:{item_path}"));
             Ok("Spotify".to_string())
         }
         fn remove_login_item(&self, name: &str) -> Result<String, OsToolError> {
-            self.calls.lock().unwrap().push(format!("remove_login:{name}"));
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("remove_login:{name}"));
             Ok(name.to_string())
         }
     }
@@ -954,42 +735,92 @@ mod tests {
                 owner_name: "Safari".to_string(),
                 owner_pid: 42,
                 title: "Docs".to_string(),
-                bounds: ScreenRect { x: 0.0, y: 25.0, width: 720.0, height: 875.0 },
+                bounds: ScreenRect {
+                    x: 0.0,
+                    y: 25.0,
+                    width: 720.0,
+                    height: 875.0,
+                },
                 is_onscreen: true,
             }])
         }
-        fn focus_window(&self, app_name: Option<&str>, _: Option<&str>) -> Result<String, OsToolError> {
-            Ok(app_name.unwrap_or("Safari").to_string())
+        fn focus_window(&self, target: &WindowTarget) -> Result<String, OsToolError> {
+            Ok(target
+                .app_name
+                .clone()
+                .unwrap_or_else(|| "Safari".to_string()))
         }
-        fn snap_window(&self, app_name: Option<&str>, _: Option<&str>, preset: SnapPreset) -> Result<String, OsToolError> {
+        fn snap_window(
+            &self,
+            target: &WindowTarget,
+            preset: SnapPreset,
+        ) -> Result<String, OsToolError> {
             if self.deny_ax {
-                return Err(OsToolError::PermissionDenied("Accessibility denied".to_string()));
+                return Err(OsToolError::PermissionDenied(
+                    "Accessibility denied".to_string(),
+                ));
             }
-            let msg = format!("{} -> {}", app_name.unwrap_or("Frontmost"), preset.label());
-            self.calls.lock().unwrap().push(msg.clone());
-            Ok(msg)
+            let app = target
+                .app_name
+                .clone()
+                .unwrap_or_else(|| "Frontmost".to_string());
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("snap:{app}:{}", preset.label()));
+            Ok(app)
         }
-        fn move_resize_window(&self, app_name: Option<&str>, _: Option<&str>, _: ScreenRect) -> Result<String, OsToolError> {
-            Ok(app_name.unwrap_or("Frontmost").to_string())
+        fn move_resize_window(
+            &self,
+            target: &WindowTarget,
+            _: ScreenRect,
+        ) -> Result<String, OsToolError> {
+            Ok(target
+                .app_name
+                .clone()
+                .unwrap_or_else(|| "Frontmost".to_string()))
         }
-        fn tile_two_up(&self, primary: &str, secondary: &str) -> Result<String, OsToolError> {
-            Ok(format!("{primary} left; {secondary} right"))
+        fn tile_two_up(
+            &self,
+            primary: &str,
+            secondary: &str,
+        ) -> Result<(String, String), OsToolError> {
+            Ok((primary.to_string(), secondary.to_string()))
         }
-        fn set_minimized(&self, app_name: Option<&str>, _: Option<&str>, min: bool) -> Result<String, OsToolError> {
+        fn set_minimized(
+            &self,
+            target: &WindowTarget,
+            min: bool,
+        ) -> Result<String, OsToolError> {
             self.calls.lock().unwrap().push(format!("min:{min}"));
-            Ok(app_name.unwrap_or("Frontmost").to_string())
+            Ok(target
+                .app_name
+                .clone()
+                .unwrap_or_else(|| "Frontmost".to_string()))
         }
-        fn close_window(&self, app_name: Option<&str>, _: Option<&str>) -> Result<String, OsToolError> {
-            Ok(app_name.unwrap_or("Frontmost").to_string())
+        fn close_window(&self, target: &WindowTarget) -> Result<String, OsToolError> {
+            Ok(target
+                .app_name
+                .clone()
+                .unwrap_or_else(|| "Frontmost".to_string()))
         }
-        fn toggle_fullscreen(&self, app_name: Option<&str>, _: Option<&str>) -> Result<String, OsToolError> {
-            Ok(app_name.unwrap_or("Frontmost").to_string())
+        fn toggle_fullscreen(
+            &self,
+            target: &WindowTarget,
+        ) -> Result<(String, bool), OsToolError> {
+            Ok((
+                target
+                    .app_name
+                    .clone()
+                    .unwrap_or_else(|| "Frontmost".to_string()),
+                true,
+            ))
         }
-        fn trigger_spaces_view(&self, _: SpacesView) -> Result<String, OsToolError> {
-            Ok("Mission Control".to_string())
+        fn trigger_spaces_view(&self, view: SpacesView) -> Result<SpacesView, OsToolError> {
+            Ok(view)
         }
-        fn set_stage_manager(&self, enabled: bool) -> Result<String, OsToolError> {
-            Ok(if enabled { "enabled" } else { "disabled" }.to_string())
+        fn set_stage_manager(&self, enabled: bool) -> Result<bool, OsToolError> {
+            Ok(enabled)
         }
     }
 
@@ -999,7 +830,14 @@ mod tests {
     }
 
     impl FileManagerAdapter for MockFiles {
-        fn search_files(&self, q: &str, _: Option<&str>, _: Option<&str>, _: bool, _: usize) -> Result<Vec<String>, OsToolError> {
+        fn search_files(
+            &self,
+            q: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: bool,
+            _: usize,
+        ) -> Result<Vec<String>, OsToolError> {
             Ok(vec![format!("/Users/owner/Documents/{q}")])
         }
         fn file_metadata(&self, path: &str) -> Result<FileMetadataInfo, OsToolError> {
@@ -1033,13 +871,28 @@ mod tests {
         fn empty_trash(&self) -> Result<String, OsToolError> {
             Ok("Trash emptied".to_string())
         }
-        fn compress_paths(&self, _: &[String], out: &str) -> Result<String, OsToolError> {
+        fn compress_paths(
+            &self,
+            _: &[String],
+            out: &str,
+            overwrite: bool,
+        ) -> Result<String, OsToolError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("compress:{out}:overwrite={overwrite}"));
             Ok(out.to_string())
         }
         fn convert_image(&self, opts: &ImageConvertOptions) -> Result<String, OsToolError> {
             Ok(opts.output_path.clone())
         }
-        fn convert_document(&self, _: &str, fmt: &str, _: Option<&str>, _: bool) -> Result<String, OsToolError> {
+        fn convert_document(
+            &self,
+            _: &str,
+            fmt: &str,
+            _: Option<&str>,
+            _: bool,
+        ) -> Result<String, OsToolError> {
             Ok(format!("/tmp/doc.{fmt}"))
         }
     }
@@ -1058,18 +911,24 @@ mod tests {
             *self.clipboard.lock().unwrap() = Some(text.to_string());
             Ok(())
         }
-        fn send_notification(&self, n: &NotificationRequest) -> Result<NotificationDelivery, OsToolError> {
+        fn send_notification(
+            &self,
+            n: &NotificationRequest,
+        ) -> Result<NotificationDelivery, OsToolError> {
             self.notifications.lock().unwrap().push(n.clone());
             Ok(NotificationDelivery {
-                backend: "user_notifications",
-                bundle_id: Some("com.ultron.assistant".to_string()),
+                backend: NotificationBackend::UserNotifications(
+                    "com.ultron.assistant".to_string(),
+                ),
             })
         }
     }
 
     struct MockSim(i64, Arc<Mutex<Vec<OsAction>>>);
     impl InputSimulatorAdapter for MockSim {
-        fn session_nonce(&self) -> i64 { self.0 }
+        fn session_nonce(&self) -> i64 {
+            self.0
+        }
         fn perform(&mut self, action: &OsAction) -> Result<(), OsToolError> {
             self.1.lock().unwrap().push(action.clone());
             Ok(())
@@ -1083,7 +942,7 @@ mod tests {
     }
 
     #[test]
-    fn dispatcher_executes_all_tier1_domains_in_english_and_arabic_and_surfaces_errors() {
+    fn executor_handles_all_tier1_domains_localized_replies_secure_input_and_errors() {
         let apps = Arc::new(MockApps::default());
         let windows = Arc::new(MockWindows::default());
         let files = Arc::new(MockFiles::default());
@@ -1094,108 +953,217 @@ mod tests {
             1,
             InputOverrideConfig::default(),
         ));
-        let os_exec = Arc::new(OsExecutor::new(monitor, Arc::new(MockFactory(sim_actions.clone()))));
-        let exec = Tier1ToolExecutor::new(apps.clone(), windows.clone(), files.clone(), utilities.clone(), Some(os_exec));
+        let os_exec = Arc::new(OsExecutor::new(
+            monitor,
+            Arc::new(MockFactory(sim_actions.clone())),
+        ));
+        let clear_guard = Arc::new(StaticSecureInput(SecureInputState::Clear));
+        let exec = Tier1ToolExecutor::new(
+            apps.clone(),
+            windows.clone(),
+            files.clone(),
+            utilities.clone(),
+            Some(os_exec.clone()),
+            clear_guard,
+        );
 
         // Domain 1: launch + Arabic reply
-        let out = exec.execute(&OsToolRequest {
-            request_id: "1".into(),
-            tool_name: "open_application".into(),
-            language: Some("ar".into()),
-            arguments: Some(json!({"app_name": "Safari"})),
-            ..Default::default()
-        }).unwrap();
-        assert!(out.contains("تم فتح Safari"));
+        let out = exec
+            .execute(&OsToolRequest {
+                request_id: "1".into(),
+                tool_name: "open_application".into(),
+                language: Some("ar".into()),
+                arguments: Some(json!({"app_name": "Safari"})),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(out, "تم فتح Safari.");
 
         // Domain 1: force quit
-        let out_q = exec.execute(&OsToolRequest {
-            request_id: "2".into(),
-            tool_name: "quit_application".into(),
-            arguments: Some(json!({"app_name": "Chrome", "force": true})),
-            ..Default::default()
-        }).unwrap();
-        assert!(out_q.contains("Force quit Chrome"));
+        let out_q = exec
+            .execute(&OsToolRequest {
+                request_id: "2".into(),
+                tool_name: "quit_application".into(),
+                arguments: Some(json!({"app_name": "Chrome", "force": true})),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(out_q, "Force quit Chrome.");
 
-        // Domain 2: snap + keystroke combo
-        let out_w = exec.execute(&OsToolRequest {
-            request_id: "3".into(),
-            tool_name: "manage_window".into(),
-            operation: Some("snap_left".into()),
-            arguments: Some(json!({"action": "snap_left", "app_name": "Safari"})),
-            ..Default::default()
-        }).unwrap();
-        assert!(out_w.contains("Safari -> left half"));
+        // Domain 2: snap in pure Arabic (no English arrows/labels) + keystroke combo with ModifierKey
+        let out_w_ar = exec
+            .execute(&OsToolRequest {
+                request_id: "3".into(),
+                tool_name: "manage_window".into(),
+                language: Some("ar".into()),
+                operation: Some("snap_left".into()),
+                arguments: Some(json!({"action": "snap_left", "app_name": "Safari"})),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(out_w_ar, "تمت محاذاة نافذة Safari إلى النصف الأيسر.");
+        assert!(!out_w_ar.contains("left half") && !out_w_ar.contains("->"));
 
-        let out_k = exec.execute(&OsToolRequest {
-            request_id: "4".into(),
-            tool_name: "manage_window".into(),
-            operation: Some("send_keystroke".into()),
-            key: Some("s".into()),
-            modifiers: vec!["Cmd".into()],
-            ..Default::default()
-        }).unwrap();
-        assert!(out_k.contains("Sent keystroke s"));
+        let out_fs_ar = exec
+            .execute(&OsToolRequest {
+                request_id: "3b".into(),
+                tool_name: "manage_window".into(),
+                language: Some("ar".into()),
+                operation: Some("toggle_fullscreen".into()),
+                arguments: Some(json!({"action": "toggle_fullscreen", "app_name": "Safari"})),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(out_fs_ar, "تم تفعيل وضع ملء الشاشة لتطبيق Safari.");
+
+        let out_k = exec
+            .execute(&OsToolRequest {
+                request_id: "4".into(),
+                tool_name: "manage_window".into(),
+                operation: Some("send_keystroke".into()),
+                key: Some("s".into()),
+                modifiers: vec!["Cmd".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(out_k, "Sent keystroke s.");
         assert!(matches!(
             sim_actions.lock().unwrap().as_slice(),
-            [OsAction::KeyCombo { key: SimulatedKey::Char('s'), .. }]
+            [OsAction::KeyCombo {
+                key: SimulatedKey::Char('s'),
+                modifiers
+            }] if modifiers == &vec![ModifierKey::Command]
         ));
 
-        // Domain 3: search, trash, convert
-        let out_s = exec.execute(&OsToolRequest {
-            request_id: "5".into(),
-            tool_name: "search_files".into(),
-            arguments: Some(json!({"query": "ULTRON.md"})),
-            ..Default::default()
-        }).unwrap();
+        // Unknown modifier rejected cleanly instead of silently dropped
+        assert!(exec
+            .execute(&OsToolRequest {
+                request_id: "4b".into(),
+                tool_name: "manage_window".into(),
+                operation: Some("send_keystroke".into()),
+                key: Some("s".into()),
+                modifiers: vec!["BogusMod".into()],
+                ..Default::default()
+            })
+            .is_err());
+
+        // Domain 3: search, trash, compress overwrite forwarding
+        let out_s = exec
+            .execute(&OsToolRequest {
+                request_id: "5".into(),
+                tool_name: "search_files".into(),
+                arguments: Some(json!({"query": "ULTRON.md"})),
+                ..Default::default()
+            })
+            .unwrap();
         assert!(out_s.contains("Found 1 matching files"));
 
-        let out_t = exec.execute(&OsToolRequest {
-            request_id: "6".into(),
-            tool_name: "trash_file".into(),
-            arguments: Some(json!({"path": "~/Desktop/old.txt"})),
-            ..Default::default()
-        }).unwrap();
+        let out_t = exec
+            .execute(&OsToolRequest {
+                request_id: "6".into(),
+                tool_name: "trash_file".into(),
+                arguments: Some(json!({"path": "~/Desktop/old.txt"})),
+                ..Default::default()
+            })
+            .unwrap();
         assert!(out_t.contains("Moved to Trash"));
 
-        // Domain 10a: clipboard write, read, notify
+        exec.execute(&OsToolRequest {
+            request_id: "6b".into(),
+            tool_name: "manage_files".into(),
+            operation: Some("compress".into()),
+            arguments: Some(json!({
+                "operation": "compress",
+                "source_path": "/tmp/a",
+                "output_path": "/tmp/a.zip",
+                "overwrite": true
+            })),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(files
+            .calls
+            .lock()
+            .unwrap()
+            .contains(&"compress:/tmp/a.zip:overwrite=true".to_string()));
+
+        // Domain 10a: clipboard write, read, notify (no backend leak)
         exec.execute(&OsToolRequest {
             request_id: "7".into(),
             tool_name: "clipboard_action".into(),
             operation: Some("write".into()),
             arguments: Some(json!({"operation": "write", "value": "192.168.1.5"})),
             ..Default::default()
-        }).unwrap();
-        let read_out = exec.execute(&OsToolRequest {
-            request_id: "8".into(),
-            tool_name: "clipboard_action".into(),
-            operation: Some("read".into()),
-            ..Default::default()
-        }).unwrap();
+        })
+        .unwrap();
+        let read_out = exec
+            .execute(&OsToolRequest {
+                request_id: "8".into(),
+                tool_name: "clipboard_action".into(),
+                operation: Some("read".into()),
+                ..Default::default()
+            })
+            .unwrap();
         assert!(read_out.contains("192.168.1.5"));
 
-        let notify_out = exec.execute(&OsToolRequest {
-            request_id: "9".into(),
-            tool_name: "clipboard_action".into(),
-            operation: Some("notify".into()),
-            arguments: Some(json!({"operation": "notify", "title": "Build", "body": "Passed"})),
-            ..Default::default()
-        }).unwrap();
-        assert!(notify_out.contains("user_notifications"));
+        let notify_out = exec
+            .execute(&OsToolRequest {
+                request_id: "9".into(),
+                tool_name: "clipboard_action".into(),
+                operation: Some("notify".into()),
+                arguments: Some(json!({"operation": "notify", "title": "Build", "body": "Passed"})),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(notify_out, "Sent notification 'Build'.");
+        assert!(!notify_out.contains("user_notifications"));
 
-        // Permission error propagation
+        // SecureInputGuard blocks both SecureEventInputActive and AXSecureTextField
+        for state in [
+            SecureInputState::SecureEventInputActive,
+            SecureInputState::SecureTextFieldFocused,
+        ] {
+            let blocked_exec = Tier1ToolExecutor::new(
+                apps.clone(),
+                windows.clone(),
+                files.clone(),
+                utilities.clone(),
+                Some(os_exec.clone()),
+                Arc::new(StaticSecureInput(state)),
+            );
+            let err = blocked_exec
+                .execute(&OsToolRequest {
+                    request_id: "sec-1".into(),
+                    tool_name: "manage_window".into(),
+                    operation: Some("type_text".into()),
+                    text: Some("secret".into()),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert!(err.contains("permission denied"));
+        }
+
+        // Permission error localized in Arabic
         let denied_exec = Tier1ToolExecutor::new(
             apps,
-            Arc::new(MockWindows { deny_ax: true, ..Default::default() }),
+            Arc::new(MockWindows {
+                deny_ax: true,
+                ..Default::default()
+            }),
             files,
             utilities,
             None,
+            Arc::new(StaticSecureInput(SecureInputState::Clear)),
         );
-        let err = denied_exec.execute(&OsToolRequest {
-            request_id: "10".into(),
-            tool_name: "manage_window".into(),
-            operation: Some("left_half".into()),
-            ..Default::default()
-        }).unwrap_err();
-        assert!(err.contains("Accessibility denied"));
+        let err_ar = denied_exec
+            .execute(&OsToolRequest {
+                request_id: "10".into(),
+                tool_name: "manage_window".into(),
+                language: Some("ar".into()),
+                operation: Some("left_half".into()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(err_ar.contains("يلزم منح الإذن المطلوب"));
     }
 }

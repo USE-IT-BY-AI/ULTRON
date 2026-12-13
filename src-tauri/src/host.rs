@@ -790,11 +790,7 @@ impl UltronHost {
             }
             Err(err) => {
                 session.cancelled = true;
-                let summary = if req
-                    .language
-                    .as_deref()
-                    .is_some_and(|l| l.trim().eq_ignore_ascii_case("ar"))
-                {
+                let summary = if req.is_arabic() {
                     let completed_ar = if session.completed_steps.is_empty() {
                         "لا شيء".to_string()
                     } else {
@@ -3683,10 +3679,11 @@ mod tests {
         use crate::keychain::test_support::InMemoryKeychainAdapter;
         use crate::keychain::KeychainStore;
         use crate::os_tools::apps::{AppManagerAdapter, LaunchAppOptions, RunningAppInfo};
-        use crate::os_tools::dispatcher::Tier1ToolExecutor;
+        use crate::os_tools::executor::Tier1ToolExecutor;
         use crate::os_tools::files::{FileManagerAdapter, FileMetadataInfo, ImageConvertOptions};
-        use crate::os_tools::utilities::{NotificationDelivery, NotificationRequest, UtilityAdapter};
-        use crate::os_tools::windows::{ScreenRect, SnapPreset, SpacesView, WindowInfo, WindowManagerAdapter};
+        use crate::os_tools::secure_input::{SecureInputGuard, SecureInputState};
+        use crate::os_tools::utilities::{NotificationBackend, NotificationDelivery, NotificationRequest, UtilityAdapter};
+        use crate::os_tools::windows::{ScreenRect, SnapPreset, SpacesView, WindowInfo, WindowManagerAdapter, WindowTarget};
         use crate::os_tools::OsToolError;
         use crate::safety::{DeviceAuthError, DeviceAuthenticator};
         use crate::settings::audit::{AuditLogQuery, SidecarCliAuditStore};
@@ -3720,19 +3717,31 @@ mod tests {
         struct StubWindowAdapter(Mutex<Vec<String>>);
         impl WindowManagerAdapter for StubWindowAdapter {
             fn list_windows(&self, _: Option<&str>) -> Result<Vec<WindowInfo>, OsToolError> { Ok(vec![]) }
-            fn focus_window(&self, app: Option<&str>, _: Option<&str>) -> Result<String, OsToolError> { Ok(app.unwrap_or("Safari").to_string()) }
-            fn snap_window(&self, app: Option<&str>, _: Option<&str>, preset: SnapPreset) -> Result<String, OsToolError> {
-                let msg = format!("{} -> {}", app.unwrap_or("Frontmost"), preset.label());
-                self.0.lock().unwrap().push(msg.clone());
-                Ok(msg)
+            fn focus_window(&self, target: &WindowTarget) -> Result<String, OsToolError> {
+                Ok(target.app_name.clone().unwrap_or_else(|| "Safari".to_string()))
             }
-            fn move_resize_window(&self, app: Option<&str>, _: Option<&str>, _: ScreenRect) -> Result<String, OsToolError> { Ok(app.unwrap_or("Safari").to_string()) }
-            fn tile_two_up(&self, a: &str, b: &str) -> Result<String, OsToolError> { Ok(format!("{a};{b}")) }
-            fn set_minimized(&self, app: Option<&str>, _: Option<&str>, _: bool) -> Result<String, OsToolError> { Ok(app.unwrap_or("Safari").to_string()) }
-            fn close_window(&self, app: Option<&str>, _: Option<&str>) -> Result<String, OsToolError> { Ok(app.unwrap_or("Safari").to_string()) }
-            fn toggle_fullscreen(&self, app: Option<&str>, _: Option<&str>) -> Result<String, OsToolError> { Ok(app.unwrap_or("Safari").to_string()) }
-            fn trigger_spaces_view(&self, _: SpacesView) -> Result<String, OsToolError> { Ok("Mission Control".to_string()) }
-            fn set_stage_manager(&self, _: bool) -> Result<String, OsToolError> { Ok("enabled".to_string()) }
+            fn snap_window(&self, target: &WindowTarget, preset: SnapPreset) -> Result<String, OsToolError> {
+                let app = target.app_name.clone().unwrap_or_else(|| "Frontmost".to_string());
+                self.0.lock().unwrap().push(format!("{app}:{}", preset.label()));
+                Ok(app)
+            }
+            fn move_resize_window(&self, target: &WindowTarget, _: ScreenRect) -> Result<String, OsToolError> {
+                Ok(target.app_name.clone().unwrap_or_else(|| "Safari".to_string()))
+            }
+            fn tile_two_up(&self, a: &str, b: &str) -> Result<(String, String), OsToolError> {
+                Ok((a.to_string(), b.to_string()))
+            }
+            fn set_minimized(&self, target: &WindowTarget, _: bool) -> Result<String, OsToolError> {
+                Ok(target.app_name.clone().unwrap_or_else(|| "Safari".to_string()))
+            }
+            fn close_window(&self, target: &WindowTarget) -> Result<String, OsToolError> {
+                Ok(target.app_name.clone().unwrap_or_else(|| "Safari".to_string()))
+            }
+            fn toggle_fullscreen(&self, target: &WindowTarget) -> Result<(String, bool), OsToolError> {
+                Ok((target.app_name.clone().unwrap_or_else(|| "Safari".to_string()), true))
+            }
+            fn trigger_spaces_view(&self, v: SpacesView) -> Result<SpacesView, OsToolError> { Ok(v) }
+            fn set_stage_manager(&self, e: bool) -> Result<bool, OsToolError> { Ok(e) }
         }
 
         struct StubFileAdapter;
@@ -3748,7 +3757,7 @@ mod tests {
             fn move_or_rename(&self, _: &str, d: &str) -> Result<String, OsToolError> { Ok(d.to_string()) }
             fn trash_paths(&self, p: &[String]) -> Result<Vec<String>, OsToolError> { Ok(p.to_vec()) }
             fn empty_trash(&self) -> Result<String, OsToolError> { Ok("emptied".to_string()) }
-            fn compress_paths(&self, _: &[String], o: &str) -> Result<String, OsToolError> { Ok(o.to_string()) }
+            fn compress_paths(&self, _: &[String], o: &str, _: bool) -> Result<String, OsToolError> { Ok(o.to_string()) }
             fn convert_image(&self, o: &ImageConvertOptions) -> Result<String, OsToolError> { Ok(o.output_path.clone()) }
             fn convert_document(&self, _: &str, f: &str, _: Option<&str>, _: bool) -> Result<String, OsToolError> { Ok(f.to_string()) }
         }
@@ -3758,8 +3767,13 @@ mod tests {
             fn read_clipboard(&self) -> Result<Option<String>, OsToolError> { Ok(Some("hello".to_string())) }
             fn write_clipboard(&self, _: &str) -> Result<(), OsToolError> { Ok(()) }
             fn send_notification(&self, _: &NotificationRequest) -> Result<NotificationDelivery, OsToolError> {
-                Ok(NotificationDelivery { backend: "user_notifications", bundle_id: Some("com.ultron.assistant".to_string()) })
+                Ok(NotificationDelivery { backend: NotificationBackend::UserNotifications("com.ultron.assistant".to_string()) })
             }
+        }
+
+        struct ClearGuard;
+        impl SecureInputGuard for ClearGuard {
+            fn check(&self) -> SecureInputState { SecureInputState::Clear }
         }
 
         struct OkAuth;
@@ -3908,6 +3922,7 @@ mod tests {
             Arc::new(StubFileAdapter),
             Arc::new(StubUtilAdapter),
             None,
+            Arc::new(ClearGuard),
         ));
 
         let host = Arc::new(
@@ -3928,13 +3943,13 @@ mod tests {
         assert_eq!(res_open.reply, "Opened Safari.");
         assert_eq!(*apps.0.lock().unwrap(), vec!["launch:Safari"]);
 
-        // 2. Safe AR command runs immediately and replies in Arabic
+        // 2. Safe AR command runs immediately and replies in pure Arabic
         let res_win = host
             .issue_command("رتب نافذة Safari على اليسار")
             .expect("snap Safari in Arabic");
         assert_eq!(res_win.language, "ar");
-        assert!(res_win.reply.contains("تم تعديل موضع النافذة"));
-        assert_eq!(*windows.0.lock().unwrap(), vec!["Safari -> left half"]);
+        assert_eq!(res_win.reply, "تمت محاذاة نافذة Safari إلى النصف الأيسر.");
+        assert_eq!(*windows.0.lock().unwrap(), vec!["Safari:left half"]);
 
         // 3. Sensitive Force Quit triggers Confirmation Gate, confirms via strict voice, and records verified_strict
         let cmd_host = host.clone();

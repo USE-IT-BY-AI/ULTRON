@@ -10,47 +10,44 @@ class ToolDefinition:
     parameters: dict[str, object]
     safe_rankable: bool = False
     safe_operations: frozenset[str] = frozenset()
+    sensitive_flag_keys: frozenset[str] = frozenset({"force", "overwrite", "empty_trash"})
+    sensitive_presence_keys: frozenset[str] = frozenset()
+    require_distinct_output_ops: frozenset[str] = frozenset()
+    forbid_same_output_ops: frozenset[str] = frozenset()
 
     def is_safe_rankable(
         self, arguments: dict[str, object] | None = None
     ) -> bool:
+        op = ""
         if isinstance(arguments, dict):
-            if (
-                arguments.get("force") is True
-                or arguments.get("overwrite") is True
-                or arguments.get("empty_trash") is True
-            ):
+            if any(arguments.get(k) is True for k in self.sensitive_flag_keys):
                 return False
-            if self.name == "manage_window" and (
-                arguments.get("key") is not None or arguments.get("text") is not None
-            ):
+            if any(arguments.get(k) is not None for k in self.sensitive_presence_keys):
                 return False
-            if self.name == "manage_files":
-                op_check = str(
-                    arguments.get("operation") or arguments.get("action") or ""
-                ).strip().lower()
-                if op_check in {"convert_image", "convert_document"}:
-                    in_p = str(
-                        arguments.get("input_path")
-                        or arguments.get("source_path")
-                        or arguments.get("path")
-                        or ""
-                    ).strip()
-                    out_p = str(
-                        arguments.get("output_path")
-                        or arguments.get("dest_path")
-                        or ""
-                    ).strip()
-                    if op_check == "convert_image" and (not out_p or (in_p and out_p == in_p)):
-                        return False
-                    if op_check == "convert_document" and in_p and out_p == in_p:
-                        return False
-        if self.safe_rankable:
-            return True
-        if self.safe_operations and isinstance(arguments, dict):
             op = str(
                 arguments.get("operation") or arguments.get("action") or ""
             ).strip().lower()
+            if op in self.require_distinct_output_ops or op in self.forbid_same_output_ops:
+                in_p = str(
+                    arguments.get("input_path")
+                    or arguments.get("source_path")
+                    or arguments.get("path")
+                    or ""
+                ).strip()
+                out_p = str(
+                    arguments.get("output_path")
+                    or arguments.get("dest_path")
+                    or ""
+                ).strip()
+                if op in self.require_distinct_output_ops and (
+                    not out_p or (in_p and out_p == in_p)
+                ):
+                    return False
+                if op in self.forbid_same_output_ops and in_p and out_p == in_p:
+                    return False
+        if self.safe_rankable:
+            return True
+        if self.safe_operations and isinstance(arguments, dict):
             return op in self.safe_operations
         return False
 
@@ -152,10 +149,12 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
         name="manage_window",
         description=(
             "List, focus, resize, snap, tile, minimize, close, toggle fullscreen, "
-            "switch Spaces/Stage Manager, or send gated keystrokes."
+            "trigger Mission Control, Show Desktop, App Exposé, or Stage Manager, "
+            "or send gated keystrokes."
         ),
         tier=1,
         domain="window_management",
+        sensitive_presence_keys=frozenset({"key", "text"}),
         safe_operations=frozenset(
             {
                 "list",
@@ -247,6 +246,8 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
         ),
         tier=1,
         domain="file_management",
+        require_distinct_output_ops=frozenset({"convert_image"}),
+        forbid_same_output_ops=frozenset({"convert_document"}),
         safe_operations=frozenset(
             {
                 "metadata",

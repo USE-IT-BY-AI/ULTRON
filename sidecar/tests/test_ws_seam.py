@@ -2843,6 +2843,7 @@ def test_tier1_tool_registry_schemas_and_safe_rankable_guards() -> None:
     assert reg.is_safe_rankable("manage_window", {"action": "send_keystroke", "key": "s", "modifiers": ["Cmd"]}) is False
     assert reg.is_safe_rankable("manage_window", {"action": "focus", "key": "s"}) is False
     assert reg.is_safe_rankable("manage_files", {"operation": "copy", "source_path": "/a", "dest_path": "/b", "overwrite": True}) is False
+    assert reg.is_safe_rankable("manage_files", {"operation": "compress", "source_path": "/a", "output_path": "/a.zip", "overwrite": True}) is False
     assert reg.is_safe_rankable("manage_files", {"operation": "convert_document", "input_path": "/a.rtf", "format": "txt", "overwrite": True}) is False
     assert reg.is_safe_rankable("manage_files", {"operation": "move", "source_path": "/a", "dest_path": "/b"}) is False
     assert reg.is_safe_rankable("trash_file", {"path": "/a", "empty_trash": True}) is False
@@ -2941,7 +2942,7 @@ def test_ws_tier1_domains_language_strict_voice_clipboard_redaction_and_errors(
                     "type": "os.tool_response",
                     "request_id": req_win["request_id"],
                     "status": "executed",
-                    "summary": "تم تعديل موضع النافذة: Safari -> left half.",
+                    "summary": "تمت محاذاة نافذة Safari إلى النصف الأيسر.",
                 }
             )
             msgs_ar = _drain_audio_command(ws)
@@ -2950,7 +2951,7 @@ def test_ws_tier1_domains_language_strict_voice_clipboard_redaction_and_errors(
             assert piper_calls[0]["voice_name"] == "ar_JO-kareem-medium"
             res_ar = next(m for m in msgs_ar if m["type"] == "command.result")
             assert res_ar["language"] == "ar"
-            assert "تم تعديل موضع النافذة" in res_ar["reply"]
+            assert "النصف الأيسر" in res_ar["reply"]
 
             # 2) Force quit with strict_voice confirmation
             ws.send_json(

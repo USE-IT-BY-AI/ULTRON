@@ -15,8 +15,8 @@ use crate::host::{AbortReason, ConfirmationAnnouncer, UltronHost};
 use crate::hud::TauriHudHost;
 use crate::ipc::{TungsteniteIpcTransport, UiStateUpdate};
 use crate::keychain::{KeychainStore, MacOsKeychainAdapter};
-use crate::os_tools::dispatcher::Tier1ToolExecutor;
-use crate::os_tools::{EnigoSimulatorFactory, OsExecutor};
+use crate::os_tools::executor::Tier1ToolExecutor;
+use crate::os_tools::{EnigoSimulatorFactory, MainThreadRunner, OsExecutor};
 #[cfg(target_os = "macos")]
 use crate::safety::cgevent_tap::MacOsCgEventTapHandle;
 use crate::safety::kill_switch::{GlobalHotkeyWatcher, KillSwitchMonitor, KillSwitchSource};
@@ -37,6 +37,16 @@ use crate::voice::{VoicePipeline, VoiceprintUiSnapshot};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{Manager, RunEvent};
+
+struct TauriMainThreadRunner(tauri::AppHandle);
+
+impl MainThreadRunner for TauriMainThreadRunner {
+    fn dispatch(&self, task: Box<dyn FnOnce() + Send + 'static>) -> Result<(), String> {
+        self.0
+            .run_on_main_thread(task)
+            .map_err(|e| format!("main-thread dispatch failed: {e}"))
+    }
+}
 
 struct SystemVoiceConfirmationAnnouncer;
 
@@ -323,7 +333,12 @@ pub fn run() {
                 override_monitor.clone(),
                 Arc::new(EnigoSimulatorFactory),
             ));
-            let tier1_executor = Arc::new(Tier1ToolExecutor::macos(Some(os_executor.clone())));
+            let main_thread: Arc<dyn MainThreadRunner> =
+                Arc::new(TauriMainThreadRunner(app.handle().clone()));
+            let tier1_executor = Arc::new(Tier1ToolExecutor::macos_with_main_thread(
+                Some(os_executor.clone()),
+                Some(main_thread),
+            ));
 
             let hud = Arc::new(TauriHudHost::new(app.handle().clone()));
             let host = Arc::new(

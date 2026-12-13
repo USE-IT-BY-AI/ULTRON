@@ -85,6 +85,16 @@ pub enum SpacesView {
     AppExpose,
 }
 
+pub fn match_window_title_index(titles: &[&str], needle: &str) -> Option<usize> {
+    let needle_lower = needle.trim().to_lowercase();
+    if needle_lower.is_empty() {
+        return None;
+    }
+    titles
+        .iter()
+        .position(|t| t.to_lowercase().contains(&needle_lower))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowInfo {
     pub window_id: u32,
@@ -490,6 +500,8 @@ mod imp {
             .map(str::to_lowercase);
 
         if let Some(ref needle) = title_needle {
+            let mut candidate_titles = Vec::new();
+            let mut candidate_elements = Vec::new();
             if let Ok(wins_cf) = ax_copy_attribute(&ax_app, "AXWindows") {
                 if let Some(arr) = wins_cf.downcast_ref::<CFArray>() {
                     for idx in 0..arr.len() {
@@ -500,17 +512,23 @@ mod imp {
                         if let Some(win_el) =
                             (unsafe { &*(raw as *const CFType) }).downcast_ref::<AXUIElement>()
                         {
-                            let title = ax_window_title(win_el);
-                            if title.to_lowercase().contains(needle) {
-                                let retained =
-                                    unsafe { CFRetained::retain(NonNull::from(win_el)) };
-                                let _ = unsafe { retained.set_messaging_timeout(AX_TIMEOUT_SECS) };
-                                return Ok((app, retained, app_label));
-                            }
+                            candidate_titles.push(ax_window_title(win_el));
+                            candidate_elements.push(unsafe {
+                                CFRetained::retain(NonNull::from(win_el))
+                            });
                         }
                     }
                 }
             }
+            let title_refs: Vec<&str> = candidate_titles.iter().map(String::as_str).collect();
+            if let Some(matched_idx) = match_window_title_index(&title_refs, needle) {
+                let retained = candidate_elements.swap_remove(matched_idx);
+                let _ = unsafe { retained.set_messaging_timeout(AX_TIMEOUT_SECS) };
+                return Ok((app, retained, app_label));
+            }
+            return Err(OsToolError::Execution(format!(
+                "no window matching title '{needle}' found for '{app_label}'"
+            )));
         }
 
         for attr in ["AXFocusedWindow", "AXMainWindow"] {
@@ -525,7 +543,7 @@ mod imp {
 
         if let Ok(wins_cf) = ax_copy_attribute(&ax_app, "AXWindows") {
             if let Some(arr) = wins_cf.downcast_ref::<CFArray>() {
-                if arr.len() > 0 {
+                if !arr.is_empty() {
                     let raw = unsafe { arr.as_opaque().value_at_index(0) };
                     if !raw.is_null() {
                         if let Some(win_el) =
@@ -1030,6 +1048,13 @@ mod tests {
             Some(secondary)
         );
         assert_eq!(select_display_for_window(&displays, None), Some(primary));
+    }
+
+    #[test]
+    fn match_window_title_index_errors_instead_of_falling_back_when_no_title_matches() {
+        let titles = ["Inbox - Mail", "Downloads"];
+        assert_eq!(match_window_title_index(&titles, "downloads"), Some(1));
+        assert_eq!(match_window_title_index(&titles, "Settings"), None);
     }
 
     #[cfg(target_os = "macos")]

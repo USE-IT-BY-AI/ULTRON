@@ -790,21 +790,16 @@ impl UltronHost {
             }
             Err(err) => {
                 session.cancelled = true;
+                let completed = session.completed_label_localized(req.is_arabic());
                 let summary = if req.is_arabic() {
-                    let completed_ar = if session.completed_steps.is_empty() {
-                        "لا شيء".to_string()
-                    } else {
-                        session.completed_steps.join("، ")
-                    };
                     format!(
-                        "فشل تنفيذ '{}': {err}. ما اكتمل قبل التوقف: {completed_ar}",
+                        "فشل تنفيذ '{}': {err}. ما اكتمل قبل التوقف: {completed}",
                         req.action_label
                     )
                 } else {
                     format!(
-                        "Tool '{}' failed: {err}. Completed before stopping: {}",
-                        req.action_label,
-                        session.completed_label()
+                        "Tool '{}' failed: {err}. Completed before stopping: {completed}",
+                        req.action_label
                     )
                 };
                 session.response(
@@ -824,12 +819,20 @@ impl UltronHost {
         req: &OsToolRequest,
         session: &mut ToolSessionState,
     ) -> Result<OsToolResponse, HostError> {
+        let ar = req.is_arabic();
         if session.cancelled || self.is_aborted() {
-            let summary = format!(
-                "Cancelled '{}' (remaining steps halted). Completed before stopping: {}",
-                req.action_label,
-                session.completed_label()
-            );
+            let completed = session.completed_label_localized(ar);
+            let summary = if ar {
+                format!(
+                    "تم إلغاء '{}' (توقفت الخطوات المتبقية). ما اكتمل قبل التوقف: {completed}",
+                    req.action_label
+                )
+            } else {
+                format!(
+                    "Cancelled '{}' (remaining steps halted). Completed before stopping: {completed}",
+                    req.action_label
+                )
+            };
             return Ok(session.response(req, OsToolStatus::Rejected, summary, None, None, None));
         }
 
@@ -865,10 +868,15 @@ impl UltronHost {
             }
             GateOutcome::CategoryLocked { category, reason } => {
                 session.cancelled = true;
-                let summary = format!(
-                    "{reason}. Completed before stopping: {}",
-                    session.completed_label()
-                );
+                let completed = session.completed_label_localized(ar);
+                let summary = if ar {
+                    format!(
+                        "هذه الفئة مقفلة ({}). ما اكتمل قبل التوقف: {completed}",
+                        category.label()
+                    )
+                } else {
+                    format!("{reason}. Completed before stopping: {completed}")
+                };
                 Ok(session.response(
                     req,
                     OsToolStatus::CategoryLocked,
@@ -906,11 +914,18 @@ impl UltronHost {
                         "Confirmation timed out; remaining steps cancelled.",
                     ));
                 }
-                let summary = format!(
-                    "Confirmation timed out for '{}'; cancelled remaining steps. Completed before stopping: {}",
-                    req.action_label,
-                    session.completed_label()
-                );
+                let completed = session.completed_label_localized(ar);
+                let summary = if ar {
+                    format!(
+                        "انتهت مهلة تأكيد '{}'؛ تم إلغاء الخطوات المتبقية. ما اكتمل قبل التوقف: {completed}",
+                        req.action_label
+                    )
+                } else {
+                    format!(
+                        "Confirmation timed out for '{}'; cancelled remaining steps. Completed before stopping: {completed}",
+                        req.action_label
+                    )
+                };
                 Ok(session.response(req, OsToolStatus::TimedOut, summary, None, None, None))
             }
             GateOutcome::Rejected { reason, .. } => {
@@ -922,11 +937,18 @@ impl UltronHost {
                         "Confirmation cancelled; remaining steps halted.",
                     ));
                 }
-                let summary = format!(
-                    "Cancelled '{}' ({reason}); cancelled remaining steps. Completed before stopping: {}",
-                    req.action_label,
-                    session.completed_label()
-                );
+                let completed = session.completed_label_localized(ar);
+                let summary = if ar {
+                    format!(
+                        "تم إلغاء '{}'. ما اكتمل قبل التوقف: {completed}",
+                        req.action_label
+                    )
+                } else {
+                    format!(
+                        "Cancelled '{}' ({reason}); cancelled remaining steps. Completed before stopping: {completed}",
+                        req.action_label
+                    )
+                };
                 Ok(session.response(req, OsToolStatus::Rejected, summary, None, None, None))
             }
         }
@@ -1377,9 +1399,15 @@ struct ToolSessionState {
 }
 
 impl ToolSessionState {
-    fn completed_label(&self) -> String {
+    fn completed_label_localized(&self, ar: bool) -> String {
         if self.completed_steps.is_empty() {
-            "none".to_string()
+            if ar {
+                "لا شيء".to_string()
+            } else {
+                "none".to_string()
+            }
+        } else if ar {
+            self.completed_steps.join("، ")
         } else {
             self.completed_steps.join(", ")
         }

@@ -357,15 +357,14 @@ pub fn normalize_tier1_operation(
                 }
             }
         }
-        "trash_file" => {
+        "trash_file"
             if effective_op.is_none()
                 && arguments
                     .and_then(|v| v.get("empty_trash"))
                     .and_then(|v| v.as_bool())
-                    == Some(true)
-            {
-                effective_op = Some("empty_trash".to_string());
-            }
+                    == Some(true) =>
+        {
+            effective_op = Some("empty_trash".to_string());
         }
         _ => {}
     }
@@ -468,34 +467,24 @@ pub fn classify_action_risk(target: &SensitiveActionTarget) -> ActionRisk {
                             category: CategoryLock::SystemAndSecurity,
                             reason: format!("sending synthetic keystroke/text ({target_summary})"),
                         }
-                    } else if matches!(
-                        op.as_str(),
-                        "list"
-                            | "focus"
-                            | "raise"
-                            | "snap_left"
-                            | "snap_right"
-                            | "left_half"
-                            | "right_half"
-                            | "top_half"
-                            | "bottom_half"
-                            | "top_left"
-                            | "top_right"
-                            | "bottom_left"
-                            | "bottom_right"
-                            | "maximize"
-                            | "center"
-                            | "move_resize"
-                            | "tile_two_up"
-                            | "minimize"
-                            | "unminimize"
-                            | "close"
-                            | "toggle_fullscreen"
-                            | "show_desktop"
-                            | "mission_control"
-                            | "app_expose"
-                            | "stage_manager"
-                    ) {
+                    } else if crate::os_tools::windows::SnapPreset::parse(&op).is_some()
+                        || matches!(
+                            op.as_str(),
+                            "list"
+                                | "focus"
+                                | "raise"
+                                | "move_resize"
+                                | "tile_two_up"
+                                | "minimize"
+                                | "unminimize"
+                                | "close"
+                                | "toggle_fullscreen"
+                                | "show_desktop"
+                                | "mission_control"
+                                | "app_expose"
+                                | "stage_manager"
+                        )
+                    {
                         ActionRisk::Safe
                     } else {
                         let combined = format!("{op} {}", target_summary.to_lowercase());
@@ -1331,6 +1320,13 @@ mod tests {
             ("manage_window", Some("list"), "Safari"),
             ("manage_window", Some("focus"), "Safari"),
             ("manage_window", Some("left_half"), "Safari"),
+            ("manage_window", Some("left"), "Safari"),
+            ("manage_window", Some("right"), "Safari"),
+            ("manage_window", Some("tile_left"), "Safari"),
+            ("manage_window", Some("full"), "Safari"),
+            ("manage_window", Some("fill"), "Safari"),
+            ("manage_window", Some("zoom"), "Safari"),
+            ("manage_window", Some("snap-left"), "Safari"),
             ("manage_window", Some("tile_two_up"), "Safari, Terminal"),
             ("manage_window", Some("minimize"), "Safari"),
             ("manage_window", Some("close"), "Safari"),

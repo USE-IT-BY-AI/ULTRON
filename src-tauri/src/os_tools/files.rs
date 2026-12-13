@@ -594,16 +594,16 @@ mod tests {
         assert!(moved.exists());
 
         let zip_path = root.join("bundle.zip");
-        mgr.compress_paths(&[created_dir.clone()], &zip_path.to_string_lossy(), false)
+        mgr.compress_paths(std::slice::from_ref(&created_dir), &zip_path.to_string_lossy(), false)
             .expect("compress with ditto");
         assert!(zip_path.exists());
         assert!(fs::metadata(&zip_path).unwrap().len() > 0);
         // Existing zip must fail without overwrite=true, and succeed with overwrite=true
         assert!(matches!(
-            mgr.compress_paths(&[created_dir.clone()], &zip_path.to_string_lossy(), false),
+            mgr.compress_paths(std::slice::from_ref(&created_dir), &zip_path.to_string_lossy(), false),
             Err(OsToolError::InvalidInput(_))
         ));
-        mgr.compress_paths(&[created_dir.clone()], &zip_path.to_string_lossy(), true)
+        mgr.compress_paths(std::slice::from_ref(&created_dir), &zip_path.to_string_lossy(), true)
             .expect("compress with overwrite=true");
 
         let pred = build_spotlight_predicate("O'Reilly\\book", Some("pdf"), true);

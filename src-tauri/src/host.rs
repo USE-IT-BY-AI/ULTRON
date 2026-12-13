@@ -790,11 +790,18 @@ impl UltronHost {
             }
             Err(err) => {
                 session.cancelled = true;
-                let summary = format!(
-                    "Tool '{}' failed: {err}. Completed before stopping: {}",
-                    req.action_label,
-                    session.completed_label()
-                );
+                let completed = session.completed_label_localized(req.is_arabic());
+                let summary = if req.is_arabic() {
+                    format!(
+                        "فشل تنفيذ '{}': {err}. ما اكتمل قبل التوقف: {completed}",
+                        req.action_label
+                    )
+                } else {
+                    format!(
+                        "Tool '{}' failed: {err}. Completed before stopping: {completed}",
+                        req.action_label
+                    )
+                };
                 session.response(
                     req,
                     OsToolStatus::Error,
@@ -812,12 +819,20 @@ impl UltronHost {
         req: &OsToolRequest,
         session: &mut ToolSessionState,
     ) -> Result<OsToolResponse, HostError> {
+        let ar = req.is_arabic();
         if session.cancelled || self.is_aborted() {
-            let summary = format!(
-                "Cancelled '{}' (remaining steps halted). Completed before stopping: {}",
-                req.action_label,
-                session.completed_label()
-            );
+            let completed = session.completed_label_localized(ar);
+            let summary = if ar {
+                format!(
+                    "تم إلغاء '{}' (توقفت الخطوات المتبقية). ما اكتمل قبل التوقف: {completed}",
+                    req.action_label
+                )
+            } else {
+                format!(
+                    "Cancelled '{}' (remaining steps halted). Completed before stopping: {completed}",
+                    req.action_label
+                )
+            };
             return Ok(session.response(req, OsToolStatus::Rejected, summary, None, None, None));
         }
 
@@ -853,10 +868,15 @@ impl UltronHost {
             }
             GateOutcome::CategoryLocked { category, reason } => {
                 session.cancelled = true;
-                let summary = format!(
-                    "{reason}. Completed before stopping: {}",
-                    session.completed_label()
-                );
+                let completed = session.completed_label_localized(ar);
+                let summary = if ar {
+                    format!(
+                        "هذه الفئة مقفلة ({}). ما اكتمل قبل التوقف: {completed}",
+                        category.label()
+                    )
+                } else {
+                    format!("{reason}. Completed before stopping: {completed}")
+                };
                 Ok(session.response(
                     req,
                     OsToolStatus::CategoryLocked,
@@ -894,11 +914,18 @@ impl UltronHost {
                         "Confirmation timed out; remaining steps cancelled.",
                     ));
                 }
-                let summary = format!(
-                    "Confirmation timed out for '{}'; cancelled remaining steps. Completed before stopping: {}",
-                    req.action_label,
-                    session.completed_label()
-                );
+                let completed = session.completed_label_localized(ar);
+                let summary = if ar {
+                    format!(
+                        "انتهت مهلة تأكيد '{}'؛ تم إلغاء الخطوات المتبقية. ما اكتمل قبل التوقف: {completed}",
+                        req.action_label
+                    )
+                } else {
+                    format!(
+                        "Confirmation timed out for '{}'; cancelled remaining steps. Completed before stopping: {completed}",
+                        req.action_label
+                    )
+                };
                 Ok(session.response(req, OsToolStatus::TimedOut, summary, None, None, None))
             }
             GateOutcome::Rejected { reason, .. } => {
@@ -910,11 +937,18 @@ impl UltronHost {
                         "Confirmation cancelled; remaining steps halted.",
                     ));
                 }
-                let summary = format!(
-                    "Cancelled '{}' ({reason}); cancelled remaining steps. Completed before stopping: {}",
-                    req.action_label,
-                    session.completed_label()
-                );
+                let completed = session.completed_label_localized(ar);
+                let summary = if ar {
+                    format!(
+                        "تم إلغاء '{}'. ما اكتمل قبل التوقف: {completed}",
+                        req.action_label
+                    )
+                } else {
+                    format!(
+                        "Cancelled '{}' ({reason}); cancelled remaining steps. Completed before stopping: {completed}",
+                        req.action_label
+                    )
+                };
                 Ok(session.response(req, OsToolStatus::Rejected, summary, None, None, None))
             }
         }
@@ -1365,9 +1399,15 @@ struct ToolSessionState {
 }
 
 impl ToolSessionState {
-    fn completed_label(&self) -> String {
+    fn completed_label_localized(&self, ar: bool) -> String {
         if self.completed_steps.is_empty() {
-            "none".to_string()
+            if ar {
+                "لا شيء".to_string()
+            } else {
+                "none".to_string()
+            }
+        } else if ar {
+            self.completed_steps.join("، ")
         } else {
             self.completed_steps.join(", ")
         }
@@ -3072,6 +3112,7 @@ mod tests {
                 text_input_focused: false,
                 text: None,
                 arguments: None,
+                language: None,
             }))))
             .unwrap();
 
@@ -3098,6 +3139,7 @@ mod tests {
                 text_input_focused: false,
                 text: None,
                 arguments: None,
+                language: None,
             }))))
             .unwrap();
 
@@ -3124,6 +3166,7 @@ mod tests {
                 text_input_focused: false,
                 text: None,
                 arguments: None,
+                language: None,
             }))))
             .unwrap();
 
@@ -3288,6 +3331,7 @@ mod tests {
                 text_input_focused: false,
                 text: None,
                 arguments: None,
+                language: None,
             }))))
             .unwrap();
         let dl = std::time::Instant::now() + Duration::from_secs(2);
@@ -3374,6 +3418,7 @@ mod tests {
                 text_input_focused: false,
                 text: None,
                 arguments: None,
+                language: None,
             }))))
             .unwrap();
 
@@ -3655,5 +3700,318 @@ mod tests {
         assert_eq!(launcher.spawn_count(), 0);
 
         let _ = std::fs::remove_dir_all(&db_dir);
+    }
+
+    #[test]
+    fn host_tier1_tools_end_to_end_with_real_python_sidecar_and_confirmation_gate() {
+        use crate::keychain::test_support::InMemoryKeychainAdapter;
+        use crate::keychain::KeychainStore;
+        use crate::os_tools::apps::{AppManagerAdapter, LaunchAppOptions, RunningAppInfo};
+        use crate::os_tools::executor::Tier1ToolExecutor;
+        use crate::os_tools::files::{FileManagerAdapter, FileMetadataInfo, ImageConvertOptions};
+        use crate::os_tools::secure_input::{SecureInputGuard, SecureInputState};
+        use crate::os_tools::utilities::{NotificationBackend, NotificationDelivery, NotificationRequest, UtilityAdapter};
+        use crate::os_tools::windows::{ScreenRect, SnapPreset, SpacesView, WindowInfo, WindowManagerAdapter, WindowTarget};
+        use crate::os_tools::OsToolError;
+        use crate::safety::{DeviceAuthError, DeviceAuthenticator};
+        use crate::settings::audit::{AuditLogQuery, SidecarCliAuditStore};
+        use crate::settings::{LlmSlotConfig, ProviderId};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct StubAppAdapter(Mutex<Vec<String>>);
+        impl AppManagerAdapter for StubAppAdapter {
+            fn launch_app(&self, opts: &LaunchAppOptions) -> Result<String, OsToolError> {
+                let name = opts.app_name.clone().unwrap_or_else(|| "Safari".to_string());
+                self.0.lock().unwrap().push(format!("launch:{name}"));
+                Ok(name)
+            }
+            fn quit_app(&self, app_name: Option<&str>, _: Option<&str>, _: Option<i32>, force: bool) -> Result<String, OsToolError> {
+                let name = app_name.unwrap_or("App").to_string();
+                self.0.lock().unwrap().push(format!("quit:{name}:force={force}"));
+                Ok(name)
+            }
+            fn set_app_visible(&self, n: &str, _: bool) -> Result<String, OsToolError> { Ok(n.to_string()) }
+            fn hide_other_apps(&self, _: Option<&str>) -> Result<usize, OsToolError> { Ok(0) }
+            fn list_running_apps(&self) -> Result<Vec<RunningAppInfo>, OsToolError> { Ok(vec![]) }
+            fn frontmost_app(&self) -> Result<Option<RunningAppInfo>, OsToolError> { Ok(None) }
+            fn list_installed_apps(&self, _: Option<&str>) -> Result<Vec<String>, OsToolError> { Ok(vec![]) }
+            fn list_login_items(&self) -> Result<Vec<String>, OsToolError> { Ok(vec![]) }
+            fn add_login_item(&self, p: &str, _: bool) -> Result<String, OsToolError> { Ok(p.to_string()) }
+            fn remove_login_item(&self, n: &str) -> Result<String, OsToolError> { Ok(n.to_string()) }
+        }
+
+        struct StubWindowAdapter(Mutex<Vec<String>>);
+        impl WindowManagerAdapter for StubWindowAdapter {
+            fn list_windows(&self, _: Option<&str>) -> Result<Vec<WindowInfo>, OsToolError> { Ok(vec![]) }
+            fn focus_window(&self, target: &WindowTarget) -> Result<String, OsToolError> {
+                Ok(target.app_name.clone().unwrap_or_else(|| "Safari".to_string()))
+            }
+            fn snap_window(&self, target: &WindowTarget, preset: SnapPreset) -> Result<String, OsToolError> {
+                let app = target.app_name.clone().unwrap_or_else(|| "Frontmost".to_string());
+                self.0.lock().unwrap().push(format!("{app}:{}", preset.label()));
+                Ok(app)
+            }
+            fn move_resize_window(&self, target: &WindowTarget, _: ScreenRect) -> Result<String, OsToolError> {
+                Ok(target.app_name.clone().unwrap_or_else(|| "Safari".to_string()))
+            }
+            fn tile_two_up(&self, a: &str, b: &str) -> Result<(String, String), OsToolError> {
+                Ok((a.to_string(), b.to_string()))
+            }
+            fn set_minimized(&self, target: &WindowTarget, _: bool) -> Result<String, OsToolError> {
+                Ok(target.app_name.clone().unwrap_or_else(|| "Safari".to_string()))
+            }
+            fn close_window(&self, target: &WindowTarget) -> Result<String, OsToolError> {
+                Ok(target.app_name.clone().unwrap_or_else(|| "Safari".to_string()))
+            }
+            fn toggle_fullscreen(&self, target: &WindowTarget) -> Result<(String, bool), OsToolError> {
+                Ok((target.app_name.clone().unwrap_or_else(|| "Safari".to_string()), true))
+            }
+            fn trigger_spaces_view(&self, v: SpacesView) -> Result<SpacesView, OsToolError> { Ok(v) }
+            fn set_stage_manager(&self, e: bool) -> Result<bool, OsToolError> { Ok(e) }
+        }
+
+        struct StubFileAdapter;
+        impl FileManagerAdapter for StubFileAdapter {
+            fn search_files(&self, _: &str, _: Option<&str>, _: Option<&str>, _: bool, _: usize) -> Result<Vec<String>, OsToolError> { Ok(vec![]) }
+            fn file_metadata(&self, p: &str) -> Result<FileMetadataInfo, OsToolError> {
+                Ok(FileMetadataInfo { path: p.to_string(), is_dir: false, size_bytes: 0, modified_epoch_secs: None, kind: None })
+            }
+            fn open_path(&self, p: &str, _: Option<&str>) -> Result<String, OsToolError> { Ok(p.to_string()) }
+            fn reveal_in_finder(&self, p: &str) -> Result<String, OsToolError> { Ok(p.to_string()) }
+            fn create_folder(&self, _: Option<&str>, n: &str) -> Result<String, OsToolError> { Ok(n.to_string()) }
+            fn copy_path(&self, _: &str, d: &str, _: bool) -> Result<String, OsToolError> { Ok(d.to_string()) }
+            fn move_or_rename(&self, _: &str, d: &str) -> Result<String, OsToolError> { Ok(d.to_string()) }
+            fn trash_paths(&self, p: &[String]) -> Result<Vec<String>, OsToolError> { Ok(p.to_vec()) }
+            fn empty_trash(&self) -> Result<String, OsToolError> { Ok("emptied".to_string()) }
+            fn compress_paths(&self, _: &[String], o: &str, _: bool) -> Result<String, OsToolError> { Ok(o.to_string()) }
+            fn convert_image(&self, o: &ImageConvertOptions) -> Result<String, OsToolError> { Ok(o.output_path.clone()) }
+            fn convert_document(&self, _: &str, f: &str, _: Option<&str>, _: bool) -> Result<String, OsToolError> { Ok(f.to_string()) }
+        }
+
+        struct StubUtilAdapter;
+        impl UtilityAdapter for StubUtilAdapter {
+            fn read_clipboard(&self) -> Result<Option<String>, OsToolError> { Ok(Some("hello".to_string())) }
+            fn write_clipboard(&self, _: &str) -> Result<(), OsToolError> { Ok(()) }
+            fn send_notification(&self, _: &NotificationRequest) -> Result<NotificationDelivery, OsToolError> {
+                Ok(NotificationDelivery { backend: NotificationBackend::UserNotifications("com.ultron.assistant".to_string()) })
+            }
+        }
+
+        struct ClearGuard;
+        impl SecureInputGuard for ClearGuard {
+            fn check(&self) -> SecureInputState { SecureInputState::Clear }
+        }
+
+        struct OkAuth;
+        impl DeviceAuthenticator for OkAuth {
+            fn authenticate_owner(&self, _: &str) -> Result<(), DeviceAuthError> { Ok(()) }
+        }
+
+        fn tool_completion_json(name: &str, args: serde_json::Value) -> String {
+            serde_json::json!({
+                "id": "chatcmpl-rust-e2e",
+                "object": "chat.completion",
+                "created": 1_700_000_000,
+                "model": "stub-model",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": args.to_string(),
+                            }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            }).to_string()
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stub_port = listener.local_addr().unwrap().port();
+        let bodies = std::collections::VecDeque::from([
+            tool_completion_json("open_application", serde_json::json!({"app_name": "Safari"})),
+            tool_completion_json("manage_window", serde_json::json!({"action": "snap_left", "app_name": "Safari"})),
+            tool_completion_json("quit_application", serde_json::json!({"app_name": "Chrome", "force": true})),
+        ]);
+        let bodies_mutex = Arc::new(Mutex::new(bodies));
+        let server_bodies = bodies_mutex.clone();
+        let server_stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = server_stop.clone();
+        listener.set_nonblocking(true).unwrap();
+        let srv_handle = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        let mut header_end = None;
+                        while header_end.is_none() {
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    header_end = buf.windows(4).position(|w| w == b"\r\n\r\n");
+                                }
+                            }
+                        }
+                        if let Some(hend) = header_end {
+                            let hdr = String::from_utf8_lossy(&buf[..hend]);
+                            let content_len = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            let total_needed = hend + 4 + content_len;
+                            while buf.len() < total_needed {
+                                match stream.read(&mut chunk) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                                }
+                            }
+                        }
+                        let body = server_bodies
+                            .lock()
+                            .unwrap()
+                            .pop_front()
+                            .unwrap_or_else(|| "{}".to_string());
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let uniq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("ultron-tier1-e2e-{uniq}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("memory.db");
+
+        let settings = Arc::new(
+            ByokSettingsManager::load_or_default(
+                dir.join("byok_settings.json"),
+                KeychainStore::new(Arc::new(InMemoryKeychainAdapter::new())),
+            )
+            .unwrap(),
+        );
+        settings.set_provider_api_key(ProviderId::Custom, "sk-stub-key").unwrap();
+        let base_url = format!("http://127.0.0.1:{stub_port}/v1");
+        settings
+            .update_slots(
+                LlmSlotConfig {
+                    provider: ProviderId::Custom,
+                    model: "stub-router".to_string(),
+                    base_url: Some(base_url.clone()),
+                },
+                LlmSlotConfig {
+                    provider: ProviderId::Custom,
+                    model: "stub-vision".to_string(),
+                    base_url: Some(base_url),
+                },
+            )
+            .unwrap();
+
+        let (sidecar_dir, python_bin) = crate::sidecar::PythonSidecarLauncher::discover_paths().unwrap();
+        let launcher = Arc::new(dev_sidecar_launcher().with_memory_db_path(db_path.clone()));
+        let sidecar = SidecarManager::new(launcher, Arc::new(SystemClock::new()));
+        let hud = Arc::new(FakeHudHost::new());
+        let engine = Arc::new(ConfirmationGateEngine::with_timeout(
+            Duration::from_secs(3),
+            Arc::new(OkAuth),
+        ));
+        let apps = Arc::new(StubAppAdapter(Mutex::new(Vec::new())));
+        let windows = Arc::new(StubWindowAdapter(Mutex::new(Vec::new())));
+        let tier1 = Arc::new(Tier1ToolExecutor::new(
+            apps.clone(),
+            windows.clone(),
+            Arc::new(StubFileAdapter),
+            Arc::new(StubUtilAdapter),
+            None,
+            Arc::new(ClearGuard),
+        ));
+
+        let host = Arc::new(
+            UltronHost::new(sidecar, Arc::new(TungsteniteIpcTransport), hud.clone())
+                .with_settings(settings)
+                .with_audit_store(Arc::new(SidecarCliAuditStore::with_paths(
+                    db_path,
+                    sidecar_dir,
+                    python_bin,
+                )))
+                .with_confirmation_engine(engine.clone())
+                .with_tool_executor(tier1),
+        );
+
+        // 1. Safe EN command runs immediately without Confirmation Gate
+        let res_open = host.issue_command("Open Safari").expect("open Safari");
+        assert_eq!(res_open.tool_name.as_deref(), Some("open_application"));
+        assert_eq!(res_open.reply, "Opened Safari.");
+        assert_eq!(*apps.0.lock().unwrap(), vec!["launch:Safari"]);
+
+        // 2. Safe AR command runs immediately and replies in pure Arabic
+        let res_win = host
+            .issue_command("رتب نافذة Safari على اليسار")
+            .expect("snap Safari in Arabic");
+        assert_eq!(res_win.language, "ar");
+        assert_eq!(res_win.reply, "تمت محاذاة نافذة Safari إلى النصف الأيسر.");
+        assert_eq!(*windows.0.lock().unwrap(), vec!["Safari:left half"]);
+
+        // 3. Sensitive Force Quit triggers Confirmation Gate, confirms via strict voice, and records verified_strict
+        let cmd_host = host.clone();
+        let fq_handle = std::thread::spawn(move || cmd_host.issue_command("Force quit Chrome"));
+        let dl = std::time::Instant::now() + Duration::from_secs(5);
+        let action_id = loop {
+            if let Some(pending) = engine.active_pending() {
+                break pending.action_id;
+            }
+            assert!(std::time::Instant::now() < dl, "timed out waiting for force quit confirmation");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(engine
+            .submit_strict_voice(Some(&action_id), true, false)
+            .unwrap());
+        let res_fq = fq_handle.join().unwrap().expect("force quit completes");
+        assert_eq!(res_fq.reply, "Force quit Chrome.");
+        assert_eq!(
+            *apps.0.lock().unwrap(),
+            vec!["launch:Safari", "quit:Chrome:force=true"]
+        );
+
+        let audit = host
+            .query_audit_logs(&AuditLogQuery {
+                tool_name: Some("quit_application".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(audit.total_count, 1);
+        assert_eq!(audit.entries[0].voiceprint_status, "verified_strict");
+
+        host.shutdown().expect("clean shutdown");
+        server_stop.store(true, Ordering::SeqCst);
+        let _ = srv_handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

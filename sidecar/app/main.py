@@ -247,9 +247,14 @@ class _WsSession:
 
     @staticmethod
     def _build_os_tool_payload(
-        request_id: str, tool_name: str, args: dict[str, object], label: str
+        request_id: str,
+        tool_name: str,
+        args: dict[str, object],
+        label: str,
+        *,
+        language: str = "en",
     ) -> dict[str, object]:
-        raw_op = args.get("operation")
+        raw_op = args.get("operation") or args.get("action")
         operation = str(raw_op) if raw_op is not None else None
         payload: dict[str, object] = {
             "type": "os.tool_request",
@@ -257,6 +262,7 @@ class _WsSession:
             "tool_name": tool_name,
             "operation": operation,
             "action_label": label,
+            "language": language,
             "arguments": args,
         }
         for optional_key in (
@@ -274,14 +280,28 @@ class _WsSession:
     @staticmethod
     def _format_step_label(step: ToolCallStep) -> str:
         args = sanitize_audit_mapping(step.tool_arguments) or {}
+        if step.tool_name == "clipboard_action":
+            op = str(args.get("operation") or "").strip()
+            title = str(args.get("title") or "").strip()
+            if op.lower() in {"notify", "notification", "show_notification"} and title:
+                return f"{step.tool_name}({op}: {title})"
+            return f"{step.tool_name}({op})" if op else step.tool_name
         target = (
             args.get("app_name")
             or args.get("path")
+            or args.get("source_path")
+            or args.get("dest_path")
+            or args.get("input_path")
+            or args.get("output_path")
+            or args.get("item_path")
+            or args.get("bundle_id")
             or args.get("recipient")
             or args.get("setting")
             or args.get("query")
             or args.get("goal")
             or args.get("title")
+            or args.get("action")
+            or args.get("operation")
             or ""
         )
         return f"{step.tool_name}({target})" if target else step.tool_name
@@ -318,7 +338,11 @@ class _WsSession:
                 )
             args = dict(step.tool_arguments)
             tool_req_payload = self._build_os_tool_payload(
-                f"{cmd_id}-step-{index}", step.tool_name, args, label
+                f"{cmd_id}-step-{index}",
+                step.tool_name,
+                args,
+                label,
+                language=outcome.language,
             )
             response = await self._request_os_tool(tool_req_payload)
             status_str = str(response.get("status", "error"))
@@ -351,6 +375,7 @@ class _WsSession:
                             step.tool_name,
                             cand_args,
                             resolved_label,
+                            language=outcome.language,
                         )
                         response = await self._request_os_tool(resolved_payload)
                         status_str = str(response.get("status", "error"))
@@ -398,7 +423,10 @@ class _WsSession:
                         strict_voice_confirmed=strict_voice_confirmed,
                     )
 
-            if str(response.get("confirmed_by") or "").strip().lower() == "voice":
+            if str(response.get("confirmed_by") or "").strip().lower() in {
+                "voice",
+                "strict_voice",
+            }:
                 strict_voice_confirmed = True
 
             if status_str == "executed":

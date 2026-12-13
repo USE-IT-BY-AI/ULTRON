@@ -10,14 +10,44 @@ class ToolDefinition:
     parameters: dict[str, object]
     safe_rankable: bool = False
     safe_operations: frozenset[str] = frozenset()
+    sensitive_flag_keys: frozenset[str] = frozenset({"force", "overwrite", "empty_trash"})
+    sensitive_presence_keys: frozenset[str] = frozenset()
+    require_distinct_output_ops: frozenset[str] = frozenset()
+    forbid_same_output_ops: frozenset[str] = frozenset()
 
     def is_safe_rankable(
         self, arguments: dict[str, object] | None = None
     ) -> bool:
+        op = ""
+        if isinstance(arguments, dict):
+            if any(arguments.get(k) is True for k in self.sensitive_flag_keys):
+                return False
+            if any(arguments.get(k) is not None for k in self.sensitive_presence_keys):
+                return False
+            op = str(
+                arguments.get("operation") or arguments.get("action") or ""
+            ).strip().lower()
+            if op in self.require_distinct_output_ops or op in self.forbid_same_output_ops:
+                in_p = str(
+                    arguments.get("input_path")
+                    or arguments.get("source_path")
+                    or arguments.get("path")
+                    or ""
+                ).strip()
+                out_p = str(
+                    arguments.get("output_path")
+                    or arguments.get("dest_path")
+                    or ""
+                ).strip()
+                if op in self.require_distinct_output_ops and (
+                    not out_p or (in_p and out_p == in_p)
+                ):
+                    return False
+                if op in self.forbid_same_output_ops and in_p and out_p == in_p:
+                    return False
         if self.safe_rankable:
             return True
         if self.safe_operations and isinstance(arguments, dict):
-            op = str(arguments.get("operation") or "").strip().lower()
             return op in self.safe_operations
         return False
 
@@ -35,7 +65,7 @@ class ToolDefinition:
 DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
     ToolDefinition(
         name="open_application",
-        description="Launch or focus a macOS application by name.",
+        description="Launch or focus a macOS application by name or bundle ID.",
         tier=1,
         domain="app_management",
         safe_rankable=True,
@@ -45,51 +75,165 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                 "app_name": {
                     "type": "string",
                     "description": "Name of the application to open or focus.",
-                }
+                },
+                "bundle_id": {"type": "string"},
+                "new_instance": {"type": "boolean"},
+                "fresh": {"type": "boolean"},
+                "background": {"type": "boolean"},
+                "hidden": {"type": "boolean"},
             },
-            "required": ["app_name"],
         },
     ),
     ToolDefinition(
         name="quit_application",
-        description="Quit a running macOS application gracefully.",
+        description="Quit a running macOS application gracefully or force-quit (Sensitive).",
         tier=1,
         domain="app_management",
+        safe_operations=frozenset({"quit", "graceful"}),
         parameters={
             "type": "object",
             "properties": {
                 "app_name": {
                     "type": "string",
                     "description": "Name of the application to quit.",
-                }
+                },
+                "bundle_id": {"type": "string"},
+                "pid": {"type": "integer"},
+                "force": {"type": "boolean"},
+                "operation": {
+                    "type": "string",
+                    "description": "quit (Safe) or force_quit (Sensitive).",
+                },
             },
-            "required": ["app_name"],
+        },
+    ),
+    ToolDefinition(
+        name="manage_applications",
+        description=(
+            "List running/installed apps, inspect frontmost app, hide/unhide apps, "
+            "or inspect/manage Login Items (add/remove Login Items are Sensitive)."
+        ),
+        tier=1,
+        domain="app_management",
+        safe_operations=frozenset(
+            {
+                "list_running",
+                "frontmost",
+                "list_installed",
+                "hide",
+                "unhide",
+                "hide_others",
+                "list_login_items",
+            }
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "operation": {
+                    "type": "string",
+                    "description": (
+                        "Operation: list_running, frontmost, list_installed, hide, unhide, "
+                        "hide_others, list_login_items, add_login_item, remove_login_item."
+                    ),
+                },
+                "app_name": {"type": "string"},
+                "keep_app_name": {"type": "string"},
+                "query": {"type": "string"},
+                "item_path": {"type": "string"},
+                "hidden": {"type": "boolean"},
+            },
+            "required": ["operation"],
         },
     ),
     ToolDefinition(
         name="manage_window",
-        description="Resize, snap, tile, minimize, or focus an application window.",
+        description=(
+            "List, focus, resize, snap, tile, minimize, close, toggle fullscreen, "
+            "trigger Mission Control, Show Desktop, App Exposé, or Stage Manager, "
+            "or send gated keystrokes."
+        ),
         tier=1,
         domain="window_management",
-        safe_rankable=True,
+        sensitive_presence_keys=frozenset({"key", "text"}),
+        safe_operations=frozenset(
+            {
+                "list",
+                "focus",
+                "raise",
+                "left",
+                "left_half",
+                "snap_left",
+                "tile_left",
+                "right",
+                "right_half",
+                "snap_right",
+                "tile_right",
+                "top",
+                "top_half",
+                "snap_top",
+                "bottom",
+                "bottom_half",
+                "snap_bottom",
+                "top_left",
+                "snap_top_left",
+                "top_right",
+                "snap_top_right",
+                "bottom_left",
+                "snap_bottom_left",
+                "bottom_right",
+                "snap_bottom_right",
+                "maximize",
+                "full",
+                "fill",
+                "zoom",
+                "center",
+                "centre",
+                "move_resize",
+                "tile_two_up",
+                "minimize",
+                "unminimize",
+                "close",
+                "toggle_fullscreen",
+                "show_desktop",
+                "mission_control",
+                "app_expose",
+                "stage_manager",
+            }
+        ),
         parameters={
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "description": "Window action such as snap_left, snap_right, maximize, minimize, focus.",
+                    "description": (
+                        "Window action: list, focus, snap_left, snap_right, left_half, right_half, "
+                        "top_half, bottom_half, top_left, top_right, bottom_left, bottom_right, "
+                        "maximize, center, move_resize, tile_two_up, minimize, unminimize, close, "
+                        "toggle_fullscreen, show_desktop, mission_control, app_expose, stage_manager, "
+                        "or send_keystroke (Sensitive)."
+                    ),
                 },
                 "app_name": {
                     "type": "string",
                     "description": "Target application name if specified.",
                 },
+                "secondary_app_name": {"type": "string"},
+                "window_title": {"type": "string"},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "width": {"type": "number"},
+                "height": {"type": "number"},
+                "enabled": {"type": "boolean"},
+                "key": {"type": "string"},
+                "modifiers": {"type": "array", "items": {"type": "string"}},
+                "text": {"type": "string"},
             },
             "required": ["action"],
         },
     ),
     ToolDefinition(
         name="search_files",
-        description="Search local files via Spotlight or reveal a file in Finder.",
+        description="Search local files via Spotlight (mdfind) or reveal/open the matched file.",
         tier=1,
         domain="file_management",
         safe_rankable=True,
@@ -99,14 +243,70 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                 "query": {
                     "type": "string",
                     "description": "Filename or Spotlight search query.",
-                }
+                },
+                "scope_dir": {"type": "string"},
+                "file_type": {"type": "string"},
+                "by_name": {"type": "boolean"},
+                "limit": {"type": "integer"},
+                "reveal": {"type": "boolean"},
+                "open_after_find": {"type": "boolean"},
             },
             "required": ["query"],
         },
     ),
     ToolDefinition(
+        name="manage_files",
+        description=(
+            "Inspect file metadata, open/reveal files, create folders, copy/compress/convert files "
+            "(Safe unless overwriting), or move/rename/trash/empty Trash (Sensitive)."
+        ),
+        tier=1,
+        domain="file_management",
+        require_distinct_output_ops=frozenset({"convert_image"}),
+        forbid_same_output_ops=frozenset({"convert_document"}),
+        safe_operations=frozenset(
+            {
+                "metadata",
+                "open",
+                "reveal",
+                "create_folder",
+                "copy",
+                "compress",
+                "convert_image",
+                "convert_document",
+            }
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "operation": {
+                    "type": "string",
+                    "description": (
+                        "Operation: metadata, open, reveal, create_folder, copy, move, rename, "
+                        "trash, empty_trash, compress, convert_image, convert_document."
+                    ),
+                },
+                "path": {"type": "string"},
+                "source_path": {"type": "string"},
+                "source_paths": {"type": "array", "items": {"type": "string"}},
+                "dest_path": {"type": "string"},
+                "parent_path": {"type": "string"},
+                "folder_name": {"type": "string"},
+                "app_name": {"type": "string"},
+                "overwrite": {"type": "boolean"},
+                "input_path": {"type": "string"},
+                "output_path": {"type": "string"},
+                "format": {"type": "string"},
+                "max_dimension": {"type": "integer"},
+                "width": {"type": "integer"},
+                "height": {"type": "integer"},
+            },
+            "required": ["operation"],
+        },
+    ),
+    ToolDefinition(
         name="trash_file",
-        description="Move a specified file or folder to the macOS Trash (Sensitive).",
+        description="Move specified file(s) or folder(s) to the macOS Trash, or empty Trash (Sensitive).",
         tier=1,
         domain="file_management",
         parameters={
@@ -115,9 +315,10 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                 "path": {
                     "type": "string",
                     "description": "Path of the file or folder to move to Trash.",
-                }
+                },
+                "paths": {"type": "array", "items": {"type": "string"}},
+                "empty_trash": {"type": "boolean"},
             },
-            "required": ["path"],
         },
     ),
     ToolDefinition(
@@ -198,14 +399,23 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
     ),
     ToolDefinition(
         name="clipboard_action",
-        description="Read or write the system clipboard, show a notification, or run a named Shortcut.",
-        tier=3,
+        description="Read or write the macOS system clipboard (NSPasteboard) or show a native notification.",
+        tier=1,
         domain="shortcuts_utilities",
+        safe_operations=frozenset(
+            {"read", "get", "write", "set", "copy", "notify", "notification", "show_notification"}
+        ),
         parameters={
             "type": "object",
             "properties": {
-                "operation": {"type": "string"},
+                "operation": {
+                    "type": "string",
+                    "description": "Operation: read, write, or notify.",
+                },
                 "value": {"type": "string"},
+                "title": {"type": "string"},
+                "body": {"type": "string"},
+                "subtitle": {"type": "string"},
             },
             "required": ["operation"],
         },

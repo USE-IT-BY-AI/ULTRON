@@ -4,5 +4,7 @@
 <dict>
     <key>NSMicrophoneUsageDescription</key>
     <string>ULTRON needs microphone access to listen locally for the Wake Word and capture voice Commands.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>ULTRON uses macOS Automation to manage Login Items, empty Trash, and run scriptable system fallbacks when requested.</string>
 </dict>
 </plist>

@@ -1,3 +1,4 @@
+use crate::safety::confirmation::normalize_tier1_operation;
 use crate::safety::{
     CategoryLock, ConfirmationChannel, PendingConfirmation, SensitiveActionTarget,
 };
@@ -174,7 +175,7 @@ pub struct AudioReplyPayload {
     pub text: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OsToolRequest {
     pub request_id: String,
     pub tool_name: String,
@@ -196,29 +197,52 @@ pub struct OsToolRequest {
     pub text: Option<String>,
     #[serde(default)]
     pub arguments: Option<serde_json::Value>,
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 impl OsToolRequest {
+    pub fn is_arabic(&self) -> bool {
+        self.language
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|l| l.eq_ignore_ascii_case("ar"))
+    }
+
+    pub fn effective_operation(&self) -> Option<String> {
+        normalize_tier1_operation(
+            &self.tool_name,
+            self.operation.as_deref(),
+            self.arguments.as_ref(),
+            self.key.is_some() || self.text.is_some(),
+        )
+    }
+
     pub fn to_action_target(&self) -> SensitiveActionTarget {
-        if let Some(element_label) = &self.element_label {
-            return SensitiveActionTarget::ComputerUseClick {
-                element_label: element_label.clone(),
-                element_role: self
-                    .element_role
-                    .clone()
-                    .unwrap_or_else(|| "AXButton".to_string()),
-            };
+        let tool_lower = self.tool_name.trim().to_lowercase();
+        let is_computer_use = tool_lower.is_empty() || tool_lower == "computer_use";
+        if is_computer_use {
+            if let Some(element_label) = &self.element_label {
+                return SensitiveActionTarget::ComputerUseClick {
+                    element_label: element_label.clone(),
+                    element_role: self
+                        .element_role
+                        .clone()
+                        .unwrap_or_else(|| "AXButton".to_string()),
+                };
+            }
+            if let Some(key) = &self.key {
+                return SensitiveActionTarget::ComputerUseKeystroke {
+                    key: key.clone(),
+                    modifiers: self.modifiers.clone(),
+                    text_input_focused: self.text_input_focused,
+                };
+            }
+            if let Some(text) = &self.text {
+                return SensitiveActionTarget::ComputerUseTypeText { text: text.clone() };
+            }
         }
-        if let Some(key) = &self.key {
-            return SensitiveActionTarget::ComputerUseKeystroke {
-                key: key.clone(),
-                modifiers: self.modifiers.clone(),
-                text_input_focused: self.text_input_focused,
-            };
-        }
-        if let Some(text) = &self.text {
-            return SensitiveActionTarget::ComputerUseTypeText { text: text.clone() };
-        }
+
         let target_summary = if self.action_label.trim().is_empty() {
             self.arguments
                 .as_ref()
@@ -229,7 +253,7 @@ impl OsToolRequest {
         };
         SensitiveActionTarget::Tool {
             name: self.tool_name.clone(),
-            operation: self.operation.clone(),
+            operation: self.effective_operation(),
             target_summary,
         }
     }
@@ -596,5 +620,130 @@ mod tests {
         drop(receiver);
         proc.terminate().expect("clean terminate");
         assert!(!proc.is_running());
+    }
+
+    #[test]
+    fn os_tool_request_to_action_target_cannot_downgrade_sensitive_tier1_flags() {
+        let force_quit = OsToolRequest {
+            request_id: "r1".to_string(),
+            tool_name: "quit_application".to_string(),
+            operation: None,
+            action_label: "Quit Finder".to_string(),
+            arguments: Some(serde_json::json!({"app_name": "Finder", "force": true})),
+            ..Default::default()
+        };
+        assert!(matches!(
+            force_quit.to_action_target(),
+            SensitiveActionTarget::Tool {
+                name,
+                operation: Some(op),
+                ..
+            } if name == "quit_application" && op == "force_quit"
+        ));
+
+        let overwrite_copy = OsToolRequest {
+            request_id: "r2".to_string(),
+            tool_name: "manage_files".to_string(),
+            operation: Some("copy".to_string()),
+            action_label: "Copy file".to_string(),
+            arguments: Some(serde_json::json!({
+                "operation": "copy",
+                "source_path": "/tmp/a",
+                "dest_path": "/tmp/b",
+                "overwrite": true
+            })),
+            ..Default::default()
+        };
+        assert!(matches!(
+            overwrite_copy.to_action_target(),
+            SensitiveActionTarget::Tool {
+                name,
+                operation: Some(op),
+                ..
+            } if name == "manage_files" && op == "overwrite"
+        ));
+
+        let inplace_sips = OsToolRequest {
+            request_id: "r3".to_string(),
+            tool_name: "manage_files".to_string(),
+            operation: Some("convert_image".to_string()),
+            action_label: "Convert image".to_string(),
+            arguments: Some(serde_json::json!({
+                "operation": "convert_image",
+                "input_path": "/tmp/a.png"
+            })),
+            ..Default::default()
+        };
+        assert!(matches!(
+            inplace_sips.to_action_target(),
+            SensitiveActionTarget::Tool {
+                name,
+                operation: Some(op),
+                ..
+            } if name == "manage_files" && op == "overwrite"
+        ));
+
+        let window_keystroke = OsToolRequest {
+            request_id: "r4".to_string(),
+            tool_name: "manage_window".to_string(),
+            operation: Some("snap_left".to_string()),
+            action_label: "Send keystroke".to_string(),
+            key: Some("s".to_string()),
+            modifiers: vec!["Cmd".to_string()],
+            text_input_focused: false,
+            ..Default::default()
+        };
+        assert!(matches!(
+            window_keystroke.to_action_target(),
+            SensitiveActionTarget::Tool {
+                name,
+                operation: Some(op),
+                ..
+            } if name == "manage_window" && op == "send_keystroke"
+        ));
+
+        let overwrite_doc = OsToolRequest {
+            request_id: "r5".to_string(),
+            tool_name: "manage_files".to_string(),
+            operation: Some("convert_document".to_string()),
+            action_label: "Convert doc".to_string(),
+            arguments: Some(serde_json::json!({
+                "operation": "convert_document",
+                "input_path": "/tmp/a.rtf",
+                "format": "txt",
+                "overwrite": true
+            })),
+            ..Default::default()
+        };
+        assert!(matches!(
+            overwrite_doc.to_action_target(),
+            SensitiveActionTarget::Tool {
+                name,
+                operation: Some(op),
+                ..
+            } if name == "manage_files" && op == "overwrite"
+        ));
+
+        let overwrite_compress = OsToolRequest {
+            request_id: "r6".to_string(),
+            tool_name: "manage_files".to_string(),
+            operation: Some("compress".to_string()),
+            action_label: "Compress folder".to_string(),
+            arguments: Some(serde_json::json!({
+                "operation": "compress",
+                "source_path": "/tmp/folder",
+                "output_path": "/tmp/folder.zip",
+                "overwrite": true
+            })),
+            ..Default::default()
+        };
+        assert!(matches!(
+            overwrite_compress.to_action_target(),
+            SensitiveActionTarget::Tool {
+                name,
+                operation: Some(op),
+                ..
+            } if name == "manage_files" && op == "overwrite"
+        ));
     }
 }

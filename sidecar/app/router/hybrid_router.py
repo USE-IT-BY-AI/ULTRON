@@ -1,8 +1,11 @@
+from collections.abc import Sequence
 from dataclasses import dataclass
 import re
 import unicodedata
 
 from app.brain.llm_client import BrainClient, BrainError, RuntimeLlmConfig, ToolCallStep
+from app.memory.messages import format_chosen_top_match_localized
+from app.memory.store import PendingClarification, SessionTurn
 from app.speech.language import detect_dominant_language
 from app.tools.registry import ToolRegistry
 
@@ -224,6 +227,10 @@ class CommandOutcome:
     tts_engine: str | None = None
     tts_fallback_used: bool | None = None
     tool_steps: tuple[ToolCallStep, ...] = ()
+    needs_follow_up: bool = False
+    chosen_target: str | None = None
+    clarification: PendingClarification | None = None
+    strict_voice_confirmed: bool = False
 
     def to_ipc_payload(self, cmd_id: str) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -251,6 +258,10 @@ class CommandOutcome:
             payload["tts_engine"] = self.tts_engine
         if self.tts_fallback_used is not None:
             payload["tts_fallback_used"] = self.tts_fallback_used
+        if self.needs_follow_up:
+            payload["needs_follow_up"] = True
+        if self.chosen_target is not None:
+            payload["chosen_target"] = self.chosen_target
         return payload
 
 
@@ -265,11 +276,19 @@ class HybridRouter:
         self._brain = brain or BrainClient()
         self._tools = tools or ToolRegistry()
 
+    def is_safe_rankable_tool(
+        self, tool_name: str, arguments: dict[str, object] | None = None
+    ) -> bool:
+        return self._tools.is_safe_rankable(tool_name, arguments)
+
     async def handle_command(
         self,
         text: str,
         config: RuntimeLlmConfig | None = None,
         detected_language: str | None = None,
+        *,
+        session_turns: Sequence[SessionTurn] = (),
+        pending_clarification: PendingClarification | None = None,
     ) -> CommandOutcome:
         fast_match = match_fast_path(text)
         if fast_match is not None:
@@ -282,8 +301,15 @@ class HybridRouter:
             )
 
         lang = detect_dominant_language(text, detected_language)
+
         try:
-            decision = await self._brain.route_command(text, config, self._tools)
+            decision = await self._brain.route_command(
+                text,
+                config,
+                self._tools,
+                session_turns=session_turns,
+                pending_clarification=pending_clarification,
+            )
         except BrainError as err:
             return CommandOutcome(
                 handled_by="error",
@@ -294,10 +320,25 @@ class HybridRouter:
                 error_code=err.code,
             )
 
+        if decision.kind == "clarifying_question":
+            return CommandOutcome(
+                handled_by="router",
+                action="clarifying_question",
+                language=lang,
+                reply=decision.reply,
+                aborted=False,
+                slot_used=decision.slot_used,
+                tool_name=decision.tool_name,
+                needs_follow_up=True,
+                clarification=decision.clarification,
+            )
+
         if decision.kind == "tool_call":
             reply = decision.reply
             if lang == "ar" and reply.startswith("Routing to "):
                 reply = "جاري تنفيذ الأمر."
+            elif decision.chosen_target and reply.startswith("Chosen top match: "):
+                reply = format_chosen_top_match_localized(lang, decision.chosen_target)
             return CommandOutcome(
                 handled_by="router",
                 action="tool_call",
@@ -309,6 +350,7 @@ class HybridRouter:
                 tool_tier=decision.tool_tier,
                 slot_used=decision.slot_used,
                 tool_steps=decision.tool_steps,
+                chosen_target=decision.chosen_target,
             )
 
         return CommandOutcome(

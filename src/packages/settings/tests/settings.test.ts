@@ -12,6 +12,11 @@ import {
   type SttConfig,
   type TtsConfig,
 } from "../index.ts";
+import {
+  AUDIT_VOICEPRINT_OPTIONS,
+  DEFAULT_SESSION_TIMEOUT_SECONDS,
+  createAuditWorkspaceController,
+} from "../audit.ts";
 import { createSettingsClient } from "../bridge.ts";
 
 function assertEqual<T>(actual: T, expected: T, message: string): void {
@@ -378,4 +383,221 @@ export async function runSettingsTests(): Promise<void> {
     "updates file_deletion Category Lock"
   );
   assertEqual(updatedSafety.touch_id_enabled, true, "enables Touch ID setting");
+
+  // 8. Session Memory timeout & Owner-purgeable Audit Log workspace controller
+  assertEqual(
+    DEFAULT_SESSION_TIMEOUT_SECONDS,
+    300,
+    "Session Memory idle timeout defaults to 300 seconds (5 minutes)"
+  );
+  assertTrue(
+    AUDIT_VOICEPRINT_OPTIONS.includes("failed") &&
+      AUDIT_VOICEPRINT_OPTIONS.includes("verified_strict"),
+    "exposes failed and strict voiceprint filter options"
+  );
+
+  let memoryTimeout = 300;
+  let auditRows = [
+    {
+      id: 1,
+      created_at: "2026-12-09T10:00:00.000Z",
+      created_at_ms: 1765274400000,
+      cmd_id: "cmd-1",
+      command_text: "Open Safari",
+      voiceprint_status: "verified_standard",
+      voiceprint_score: 0.72,
+      handled_by: "router",
+      action: "tool_call",
+      tool_tier: 1,
+      tool_name: "open_application",
+      action_summary: "Safari",
+      outcome: "success",
+      reply_text: "Opened Safari.",
+      error_code: null,
+    },
+    {
+      id: 2,
+      created_at: "2026-12-10T10:00:00.000Z",
+      created_at_ms: 1765360800000,
+      cmd_id: "cmd-2",
+      command_text: "Send message to Ahmed",
+      voiceprint_status: "verified_strict",
+      voiceprint_score: 0.89,
+      handled_by: "router",
+      action: "clarifying_question",
+      tool_tier: 2,
+      tool_name: "send_message",
+      action_summary: "Ahmed",
+      outcome: "clarifying_question",
+      reply_text: "Which Ahmed: Ahmed Ali or Ahmed Hassan?",
+      error_code: null,
+    },
+  ];
+
+  const auditClient = createSettingsClient(
+    async <T>(command: string, args?: Record<string, unknown>) => {
+      if (command === "get_memory_settings") {
+        return { session_timeout_seconds: memoryTimeout } as T;
+      }
+      if (command === "update_memory_settings") {
+        const mem = args?.memory as { session_timeout_seconds: number };
+        memoryTimeout = mem.session_timeout_seconds;
+        return { session_timeout_seconds: memoryTimeout } as T;
+      }
+      if (command === "query_audit_logs") {
+        const query = (args?.query ?? {}) as Record<string, unknown>;
+        const search = String(query.search ?? "").toLowerCase();
+        const outcome = String(query.outcome ?? "");
+        const filtered = auditRows.filter((row) => {
+          if (search && !row.command_text.toLowerCase().includes(search)) {
+            return false;
+          }
+          if (outcome && row.outcome !== outcome) {
+            return false;
+          }
+          return true;
+        });
+        return { entries: filtered, total_count: filtered.length } as T;
+      }
+      if (command === "purge_audit_logs") {
+        const req = args?.request as {
+          scope: "all" | "date_range";
+          start_at?: string;
+          end_at?: string;
+        };
+        if (req.scope === "all") {
+          const deleted = auditRows.length;
+          auditRows = [];
+          return { scope: "all", deleted } as T;
+        }
+        const before = auditRows.length;
+        auditRows = auditRows.filter((row) => {
+          const day = row.created_at.slice(0, 10);
+          return !(
+            (!req.start_at || day >= req.start_at) &&
+            (!req.end_at || day <= req.end_at)
+          );
+        });
+        return { scope: "date_range", deleted: before - auditRows.length } as T;
+      }
+      throw new Error(`unexpected audit/memory command: ${command}`);
+    }
+  );
+
+  const workspace = createAuditWorkspaceController(auditClient);
+  assertEqual(
+    workspace.getState().canPurgeRange,
+    false,
+    "range purge disabled until a date bound is entered"
+  );
+
+  const hydrated = await workspace.hydrate();
+  assertEqual(
+    hydrated.memory.session_timeout_seconds,
+    300,
+    "hydrates default timeout"
+  );
+  assertEqual(hydrated.page.total_count, 2, "hydrates initial audit entries");
+
+  workspace.setTimeoutDraft(-5);
+  const negativeTimeout = await workspace.saveTimeout();
+  assertEqual(
+    negativeTimeout.ok,
+    false,
+    "workspace rejects negative session timeout"
+  );
+
+  workspace.setTimeoutDraft(90_000);
+  const excessiveTimeout = await workspace.saveTimeout();
+  assertEqual(
+    excessiveTimeout.ok,
+    false,
+    "workspace rejects session timeout exceeding 24h"
+  );
+
+  workspace.setTimeoutDraft(0);
+  const badTimeout = await workspace.saveTimeout();
+  assertEqual(badTimeout.ok, false, "workspace rejects zero timeout");
+
+  workspace.updateFilters({ start_at: "", end_at: "" });
+  const missingRange = await workspace.purgeRange();
+  assertEqual(
+    missingRange.ok,
+    false,
+    "workspace rejects date_range purge when both bounds are empty"
+  );
+
+  workspace.updateFilters({ start_at: "2026-12-10", end_at: "2026-12-09" });
+  const reversedRange = await workspace.purgeRange();
+  assertEqual(reversedRange.ok, false, "workspace rejects inverted date range");
+
+  workspace.setTimeoutDraft(180);
+  const savedTimeout = await workspace.saveTimeout();
+  assertEqual(savedTimeout.ok, true, "workspace saves valid timeout");
+  assertEqual(
+    workspace.getState().memory.session_timeout_seconds,
+    180,
+    "updates session timeout state"
+  );
+
+  workspace.updateFilters({
+    search: "Ahmed",
+    outcome: "clarifying_question",
+  });
+  await workspace.refresh();
+  assertEqual(
+    workspace.getState().page.total_count,
+    1,
+    "filters audit logs by keyword and outcome"
+  );
+  assertEqual(
+    workspace.getState().page.entries[0]?.voiceprint_status,
+    "verified_strict",
+    "preserves voiceprint verification status"
+  );
+
+  workspace.updateFilters({
+    search: "",
+    outcome: "",
+    start_at: "2026-12-09",
+    end_at: "2026-12-09",
+  });
+  assertEqual(
+    workspace.getState().canPurgeRange,
+    true,
+    "enables range purge once date bounds are present"
+  );
+  const rangePurge = await workspace.purgeRange();
+  assertEqual(
+    rangePurge.result?.deleted,
+    1,
+    "date-range purge removes matching day"
+  );
+
+  // Even when a search filter currently matches 0 rows, Purge All deletes remaining DB rows
+  workspace.updateFilters({
+    search: "nonexistent-keyword",
+    start_at: "",
+    end_at: "",
+  });
+  await workspace.refresh();
+  assertEqual(
+    workspace.getState().page.total_count,
+    0,
+    "filtered view currently shows 0 rows"
+  );
+  const fullPurge = await workspace.purgeAll();
+  assertEqual(
+    fullPurge.result?.deleted,
+    1,
+    "complete purge deletes remaining DB rows despite empty filtered view"
+  );
+
+  workspace.updateFilters({ search: "" });
+  await workspace.refresh();
+  assertEqual(
+    workspace.getState().page.total_count,
+    0,
+    "Audit Log is empty after full Owner purge"
+  );
 }

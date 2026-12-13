@@ -13,6 +13,10 @@ use crate::safety::{
     GateOutcome, HidEventSource, LocalAuthenticationAuthenticator, PendingConfirmation,
     SpokenConfirmationIntent,
 };
+use crate::settings::audit::{
+    AuditAppendRequest, AuditLogPage, AuditLogQuery, AuditLogStore, AuditOutcomeKind,
+    AuditPurgeRequest, AuditPurgeResult, NoopAuditLogStore, VoiceprintAuditStatus,
+};
 use crate::settings::{ByokSettingsManager, SafetySettingsSnapshot, SettingsError};
 use crate::sidecar::{SidecarError, SidecarManager};
 use base64::Engine as _;
@@ -182,6 +186,7 @@ pub struct UltronHost {
     tool_executor: Mutex<Arc<dyn ToolExecutor>>,
     confirmation_announcer: Mutex<Arc<dyn ConfirmationAnnouncer>>,
     os_executor: Mutex<Option<Arc<OsExecutor>>>,
+    audit_store: Mutex<Arc<dyn AuditLogStore>>,
     settings: Option<Arc<ByokSettingsManager>>,
     synced_config_revision: Mutex<Option<u64>>,
     session_sender: Mutex<Option<Arc<dyn IpcSender>>>,
@@ -227,6 +232,7 @@ impl UltronHost {
             tool_executor: Mutex::new(Arc::new(NoopToolExecutor)),
             confirmation_announcer: Mutex::new(Arc::new(NoopConfirmationAnnouncer)),
             os_executor: Mutex::new(None),
+            audit_store: Mutex::new(Arc::new(NoopAuditLogStore)),
             settings: None,
             synced_config_revision: Mutex::new(None),
             session_sender: Mutex::new(None),
@@ -250,6 +256,37 @@ impl UltronHost {
     pub fn with_audio_output(mut self, audio_output: Arc<dyn AudioOutputAdapter>) -> Self {
         self.audio_output = audio_output;
         self
+    }
+
+    pub fn with_audit_store(self, store: Arc<dyn AuditLogStore>) -> Self {
+        if let Ok(mut guard) = self.audit_store.lock() {
+            *guard = store;
+        }
+        self
+    }
+
+    pub fn query_audit_logs(&self, query: &AuditLogQuery) -> Result<AuditLogPage, HostError> {
+        let store = self
+            .audit_store
+            .lock()
+            .map_err(|_| HostError::LockPoisoned)?
+            .clone();
+        Ok(store.query_entries(query)?)
+    }
+
+    pub fn purge_audit_logs(&self, request: &AuditPurgeRequest) -> Result<AuditPurgeResult, HostError> {
+        let store = self
+            .audit_store
+            .lock()
+            .map_err(|_| HostError::LockPoisoned)?
+            .clone();
+        Ok(store.purge_entries(request)?)
+    }
+
+    pub fn record_audit_event(&self, event: AuditAppendRequest) {
+        if let Ok(store) = self.audit_store.lock() {
+            let _ = store.append_entry(&event);
+        }
     }
 
     pub fn with_voiceprint_gate(self, gate: Arc<VoiceprintGate>) -> Self {
@@ -450,6 +487,17 @@ impl UltronHost {
         }
 
         if !outcome.passed {
+            self.record_audit_event(AuditAppendRequest {
+                cmd_id: action_id.to_string(),
+                command_text: transcript.unwrap_or("[voice_confirmation]").to_string(),
+                voiceprint_status: VoiceprintAuditStatus::Failed,
+                voiceprint_score: Some(f64::from(outcome.score)),
+                handled_by: "voiceprint_gate".to_string(),
+                action: "confirmation_gate".to_string(),
+                outcome: AuditOutcomeKind::Rejected,
+                reply_text: "Strict Voiceprint check failed.".to_string(),
+                error_code: None,
+            });
             return Ok(false);
         }
         let _ = self
@@ -561,11 +609,40 @@ impl UltronHost {
         })
     }
 
+    fn infer_audio_voiceprint_status(&self, score: f32) -> VoiceprintAuditStatus {
+        let Some(gate) = self.voiceprint_gate() else {
+            return VoiceprintAuditStatus::Unknown;
+        };
+        let snap = gate.snapshot();
+        if !gate.can_use_wake_word() {
+            return VoiceprintAuditStatus::Unenrolled;
+        }
+        if score >= snap.strict_threshold {
+            VoiceprintAuditStatus::VerifiedStrict
+        } else if score >= snap.standard_threshold {
+            VoiceprintAuditStatus::VerifiedStandard
+        } else {
+            VoiceprintAuditStatus::Failed
+        }
+    }
+
     pub fn issue_audio_command(&self, audio: PostVadAudioBuffer) -> Result<CommandResult, HostError> {
+        self.issue_audio_command_with_context(audio, None, None)
+    }
+
+    pub fn issue_audio_command_with_context(
+        &self,
+        audio: PostVadAudioBuffer,
+        voiceprint_status: Option<VoiceprintAuditStatus>,
+        is_follow_up: Option<bool>,
+    ) -> Result<CommandResult, HostError> {
         let audio_base64 = base64::engine::general_purpose::STANDARD.encode(&audio.pcm_s16le);
         let sample_rate = audio.sample_rate;
         let channels = audio.channels;
         let voiceprint_score = audio.voiceprint_score;
+        let vp_status = Some(
+            voiceprint_status.unwrap_or_else(|| self.infer_audio_voiceprint_status(voiceprint_score)),
+        );
         self.execute_with_session(|cmd_id| IpcOutbound::AudioCommandStream {
             id: cmd_id.to_string(),
             audio_base64,
@@ -573,6 +650,8 @@ impl UltronHost {
             sample_rate,
             channels,
             voiceprint_score,
+            voiceprint_status: vp_status,
+            is_follow_up,
         })
     }
 
@@ -649,6 +728,8 @@ impl UltronHost {
                     transcript: None,
                     tts_engine: None,
                     tts_fallback_used: None,
+                    needs_follow_up: false,
+                    chosen_target: None,
                 });
             }
 
@@ -927,7 +1008,7 @@ impl UltronHost {
         let wake_word_enrolled = self
             .voiceprint_gate()
             .is_some_and(|gate| gate.can_use_wake_word());
-        if reply_spoken
+        if (reply_spoken || result.needs_follow_up)
             && !result.aborted
             && result.action != "abort"
             && !self.is_aborted()
@@ -1146,6 +1227,7 @@ impl UltronHost {
             capabilities: Some(IpcCapabilities {
                 os_tool_bridge: true,
             }),
+            session_timeout_seconds: runtime_cfg.session_timeout_seconds,
         })?;
 
         loop {
@@ -1308,6 +1390,10 @@ impl ToolSessionState {
             category,
             confirmed_by,
             touch_id_verified,
+            is_safe: None,
+            rankable: None,
+            candidates: Vec::new(),
+            question: None,
         }
     }
 }
@@ -1371,6 +1457,8 @@ mod tests {
             transcript: None,
             tts_engine: None,
             tts_fallback_used: None,
+            needs_follow_up: false,
+            chosen_target: None,
         }))));
     }
 
@@ -1431,6 +1519,8 @@ mod tests {
                             transcript: None,
                             tts_engine: None,
                             tts_fallback_used: None,
+                            needs_follow_up: false,
+                            chosen_target: None,
                         },
                     ))));
                     let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
@@ -1482,6 +1572,8 @@ mod tests {
                             transcript: Some("Who created you?".to_string()),
                             tts_engine: Some("piper".to_string()),
                             tts_fallback_used: Some(false),
+                            needs_follow_up: false,
+                            chosen_target: None,
                         },
                     ))));
                     let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
@@ -1979,6 +2071,8 @@ mod tests {
             transcript: None,
             tts_engine: None,
             tts_fallback_used: None,
+            needs_follow_up: false,
+            chosen_target: None,
         }))));
         let _ = inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(UiStateUpdate::new(
             UltronState::Standby,
@@ -2244,6 +2338,8 @@ mod tests {
             transcript: Some("افتح Safari".to_string()),
             tts_engine: Some("piper".to_string()),
             tts_fallback_used: Some(false),
+            needs_follow_up: false,
+            chosen_target: None,
         }))));
         let _ = inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(UiStateUpdate::new(
             UltronState::Standby,
@@ -2550,10 +2646,30 @@ mod tests {
         let _ = std::fs::remove_file(&vp_path);
     }
 
-    #[test]
-    fn spoken_reply_opens_follow_up_window_when_capture_controller_supports_it() {
+    struct RecordingFollowUpController {
+        follow_up_calls: AtomicUsize,
+    }
+
+    impl AudioCaptureController for RecordingFollowUpController {
+        fn set_paused(&self, _paused: bool) -> Result<(), AudioError> {
+            Ok(())
+        }
+        fn abort_capture(&self) {}
+        fn begin_follow_up_window(&self) -> Result<(), AudioError> {
+            self.follow_up_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn make_follow_up_test_voiceprint_gate(
+        vp_path: &std::path::Path,
+        enrolled: bool,
+    ) -> (
+        Arc<crate::audio::voiceprint::VoiceprintProfileStore>,
+        Arc<VoiceprintGate>,
+    ) {
         use crate::audio::voiceprint::{
-            LazyVoiceprintVerifier, VoiceprintEmbedder, VoiceprintGate, VoiceprintModelFactory,
+            LazyVoiceprintVerifier, VoiceprintEmbedder, VoiceprintModelFactory,
             VoiceprintProfileStore, WESPEAKER_EMBEDDING_DIM,
         };
 
@@ -2572,42 +2688,37 @@ mod tests {
                 true
             }
         }
-        struct RecordingCaptureController {
-            follow_up_calls: AtomicUsize,
-        }
-        impl AudioCaptureController for RecordingCaptureController {
-            fn set_paused(&self, _paused: bool) -> Result<(), AudioError> {
-                Ok(())
-            }
-            fn abort_capture(&self) {}
-            fn begin_follow_up_window(&self) -> Result<(), AudioError> {
-                self.follow_up_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }
-        }
 
+        let store = Arc::new(VoiceprintProfileStore::load_or_default(vp_path).unwrap());
+        if enrolled {
+            let vec = vec![1.0f32; WESPEAKER_EMBEDDING_DIM];
+            store
+                .enroll_embeddings(&[vec.clone(), vec.clone(), vec], true)
+                .unwrap();
+        }
+        let gate = Arc::new(VoiceprintGate::new(
+            store.clone(),
+            Arc::new(LazyVoiceprintVerifier::new(Arc::new(DummyFactory))),
+            3,
+        ));
+        (store, gate)
+    }
+
+    #[test]
+    fn spoken_reply_opens_follow_up_window_when_capture_controller_supports_it() {
         let uniq = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let vp_path = std::env::temp_dir().join(format!("ultron-host-followup-vp-{uniq}.json"));
-        let store = Arc::new(VoiceprintProfileStore::load_or_default(&vp_path).unwrap());
-        let vec = vec![1.0f32; WESPEAKER_EMBEDDING_DIM];
-        store
-            .enroll_embeddings(&[vec.clone(), vec.clone(), vec], true)
-            .unwrap();
-        let gate = Arc::new(VoiceprintGate::new(
-            store,
-            Arc::new(LazyVoiceprintVerifier::new(Arc::new(DummyFactory))),
-            3,
-        ));
+        let (_store, gate) = make_follow_up_test_voiceprint_gate(&vp_path, true);
 
         let launcher = Arc::new(FakeLauncher::new());
         let sidecar = SidecarManager::new(launcher, Arc::new(FakeClock::new()));
         let hud = Arc::new(FakeHudHost::new());
         let host = UltronHost::new(sidecar, Arc::new(FakeTransport::auto()), hud.clone())
             .with_voiceprint_gate(gate);
-        let controller = Arc::new(RecordingCaptureController {
+        let controller = Arc::new(RecordingFollowUpController {
             follow_up_calls: AtomicUsize::new(0),
         });
         host.set_audio_capture_controller(controller.clone()).unwrap();
@@ -3217,6 +3328,8 @@ mod tests {
                 transcript: None,
                 tts_engine: None,
                 tts_fallback_used: None,
+                needs_follow_up: false,
+                chosen_target: None,
             }))))
             .unwrap();
         let _ = handle.join().unwrap().unwrap();
@@ -3320,10 +3433,227 @@ mod tests {
                 transcript: None,
                 tts_engine: None,
                 tts_fallback_used: None,
+                needs_follow_up: false,
+                chosen_target: None,
             }))))
             .unwrap();
 
         let _ = handle2.join().unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[test]
+    fn clarifying_question_command_opens_follow_up_window_when_enrolled_and_syncs_session_timeout() {
+        use crate::audio::voiceprint::WESPEAKER_EMBEDDING_DIM;
+        use crate::keychain::test_support::InMemoryKeychainAdapter;
+        use crate::settings::{ByokSettingsManager, MemorySettingsSnapshot};
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cfg_dir = std::env::temp_dir().join(format!("ultron-host-clarify-{uniq}"));
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let settings = Arc::new(
+            ByokSettingsManager::load_or_default(
+                cfg_dir.join("byok_settings.json"),
+                crate::keychain::KeychainStore::new(Arc::new(InMemoryKeychainAdapter::new())),
+            )
+            .unwrap(),
+        );
+        settings
+            .update_memory_settings(MemorySettingsSnapshot {
+                session_timeout_seconds: 180,
+            })
+            .unwrap();
+
+        let vp_path = cfg_dir.join("vp.json");
+        let (vp_store, vp_gate) = make_follow_up_test_voiceprint_gate(&vp_path, false);
+
+        let (transport, inbound_tx, outbound) = FakeTransport::with_manual_channel();
+        let sidecar = SidecarManager::new(Arc::new(FakeLauncher::new()), Arc::new(FakeClock::new()));
+        let hud = Arc::new(FakeHudHost::new());
+        let capture = Arc::new(RecordingFollowUpController {
+            follow_up_calls: AtomicUsize::new(0),
+        });
+        let host = Arc::new(
+            UltronHost::new(sidecar, Arc::new(transport), hud.clone())
+                .with_settings(settings)
+                .with_voiceprint_gate(vp_gate),
+        );
+        host.set_audio_capture_controller(capture.clone()).unwrap();
+
+        // When Owner Voiceprint is NOT enrolled, needs_follow_up must NOT bypass ADR-0001 gate.
+        let send_clarify = |cmd_text: &'static str, min_cmds: usize| {
+            let cmd_host = host.clone();
+            let handle = std::thread::spawn(move || cmd_host.issue_command(cmd_text));
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            if min_cmds == 1 {
+                while !outbound
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|m| matches!(m, IpcOutbound::ConfigSync { .. }))
+                    && std::time::Instant::now() < dl
+                {
+                    std::thread::yield_now();
+                }
+                let _ = inbound_tx.send(Ok(Some(IpcInbound::ConfigSynced)));
+            }
+            while outbound
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| matches!(m, IpcOutbound::CommandExecute { .. }))
+                .count()
+                < min_cmds
+                && std::time::Instant::now() < dl
+            {
+                std::thread::yield_now();
+            }
+            let cmd_id = outbound
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|m| match m {
+                    IpcOutbound::CommandExecute { id, .. } => Some(id.clone()),
+                    _ => None,
+                })
+                .next_back()
+                .unwrap();
+            inbound_tx
+                .send(Ok(Some(IpcInbound::UiStateUpdate(UiStateUpdate::new(
+                    UltronState::Standby,
+                    "",
+                    "",
+                )))))
+                .unwrap();
+            inbound_tx
+                .send(Ok(Some(IpcInbound::CommandResult(CommandResult {
+                    id: cmd_id,
+                    handled_by: "router".to_string(),
+                    action: "clarifying_question".to_string(),
+                    language: "en".to_string(),
+                    reply: "Which Ahmed: Ahmed Ali or Ahmed Hassan?".to_string(),
+                    aborted: false,
+                    tool_name: Some("send_message".to_string()),
+                    tool_arguments: None,
+                    tool_tier: Some(2),
+                    slot_used: Some("fast_router".to_string()),
+                    error_code: None,
+                    transcript: None,
+                    tts_engine: None,
+                    tts_fallback_used: None,
+                    needs_follow_up: true,
+                    chosen_target: None,
+                }))))
+                .unwrap();
+            handle.join().unwrap().unwrap()
+        };
+
+        let res_unenrolled = send_clarify("Send message to Ahmed", 1);
+        assert!(res_unenrolled.needs_follow_up);
+        assert_eq!(capture.follow_up_calls.load(Ordering::SeqCst), 0);
+
+        // Once enrolled, Clarifying Question opens the Follow-up Window.
+        let vec = vec![1.0f32; WESPEAKER_EMBEDDING_DIM];
+        vp_store
+            .enroll_embeddings(&[vec.clone(), vec.clone(), vec], true)
+            .unwrap();
+        let res_enrolled = send_clarify("Send message to Ahmed", 2);
+        assert!(res_enrolled.needs_follow_up);
+        assert_eq!(capture.follow_up_calls.load(Ordering::SeqCst), 1);
+
+        let sent = outbound.lock().unwrap();
+        assert!(matches!(
+            &sent[0],
+            IpcOutbound::ConfigSync {
+                session_timeout_seconds: 180,
+                ..
+            }
+        ));
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[test]
+    fn host_queries_and_purges_audit_logs_via_cli_without_spawning_sidecar() {
+        use crate::settings::audit::{
+            AuditLogQuery, AuditPurgeRequest, AuditPurgeScope, SidecarCliAuditStore,
+        };
+
+        let launcher = Arc::new(FakeLauncher::new());
+        let sidecar = SidecarManager::new(launcher.clone(), Arc::new(FakeClock::new()));
+        let hud = Arc::new(FakeHudHost::new());
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_dir = std::env::temp_dir().join(format!("ultron-audit-host-{uniq}"));
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let db_path = db_dir.join("ultron_memory.db");
+
+        let (sidecar_dir, python_bin) =
+            crate::sidecar::PythonSidecarLauncher::discover_paths().unwrap();
+        let seed = std::process::Command::new(&python_bin)
+            .args([
+                "-c",
+                "import sys; from app.memory.store import MemoryStore; s = MemoryStore(sys.argv[1]); s.append_audit_entry(cmd_id='cmd-r1', command_text='Open Notes', voiceprint_status='verified_standard', voiceprint_score=0.72, handled_by='router', action='tool_call', tool_tier=1, tool_name='open_application', action_summary='Notes', outcome='success', reply_text='Opened Notes.')",
+                db_path.to_str().unwrap(),
+            ])
+            .current_dir(&sidecar_dir)
+            .status()
+            .unwrap();
+        assert!(seed.success());
+
+        let host = UltronHost::new(sidecar, Arc::new(FakeTransport::auto()), hud).with_audit_store(
+            Arc::new(SidecarCliAuditStore::with_paths(
+                db_path,
+                sidecar_dir,
+                python_bin,
+            )),
+        );
+
+        let page = host
+            .query_audit_logs(&AuditLogQuery {
+                search: Some("Notes".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.total_count, 1);
+        assert_eq!(page.entries[0].cmd_id, "cmd-r1");
+        assert_eq!(page.entries[0].voiceprint_status, "verified_standard");
+
+        let purged = host
+            .purge_audit_logs(&AuditPurgeRequest {
+                scope: AuditPurgeScope::All,
+                start_at: None,
+                end_at: None,
+            })
+            .unwrap();
+        assert_eq!(purged.deleted, 1);
+
+        host.record_audit_event(AuditAppendRequest {
+            cmd_id: "vp-fail-1".to_string(),
+            command_text: "[voiceprint_rejected]".to_string(),
+            voiceprint_status: VoiceprintAuditStatus::Failed,
+            voiceprint_score: Some(0.35),
+            handled_by: "voiceprint_gate".to_string(),
+            action: "voiceprint_check".to_string(),
+            outcome: AuditOutcomeKind::Rejected,
+            reply_text: "Voiceprint below Standard Threshold.".to_string(),
+            error_code: None,
+        });
+        let failed_page = host
+            .query_audit_logs(&AuditLogQuery {
+                voiceprint_status: Some("failed".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(failed_page.total_count, 1);
+        assert_eq!(failed_page.entries[0].voiceprint_status, "failed");
+        assert_eq!(launcher.spawn_count(), 0);
+
+        let _ = std::fs::remove_dir_all(&db_dir);
     }
 }

@@ -13,6 +13,7 @@ use crate::audio::voiceprint::{
 use crate::audio::wakeword::{NoopWakeWordDetector, OpenWakeWordDetector, WakeWordDetector};
 use crate::audio::{AudioError, PostVadAudioBuffer};
 use crate::host::{NoopAudioCaptureController, UltronHost};
+use crate::settings::audit::{AuditAppendRequest, AuditOutcomeKind, VoiceprintAuditStatus};
 #[cfg(target_os = "macos")]
 use crate::safety::iohid::MacOsIoHidAdapter;
 use crate::safety::kill_switch::KillSwitchMonitor;
@@ -260,9 +261,15 @@ impl VoicePipeline {
                                 CommandTrigger::PushToTalk => {
                                     buffer.voiceprint_score = 1.0;
                                     dispatch_voiceprint.reset_failures();
-                                    let _ = dispatch_host.issue_audio_command(buffer);
+                                    let _ = dispatch_host.issue_audio_command_with_context(
+                                        buffer,
+                                        Some(VoiceprintAuditStatus::PttBypass),
+                                        Some(false),
+                                    );
                                 }
                                 CommandTrigger::WakeWord | CommandTrigger::FollowUp => {
+                                    let is_follow_up =
+                                        matches!(trigger, CommandTrigger::FollowUp);
                                     let outcome = buffer.to_i16_samples().and_then(|pcm| {
                                         dispatch_voiceprint
                                             .verify_command(&pcm, VerificationTier::Standard)
@@ -271,9 +278,29 @@ impl VoicePipeline {
                                         Ok(verdict) if verdict.passed => {
                                             dispatch_voiceprint.reset_failures();
                                             buffer.voiceprint_score = verdict.score;
-                                            let _ = dispatch_host.issue_audio_command(buffer);
+                                            let _ = dispatch_host.issue_audio_command_with_context(
+                                                buffer,
+                                                Some(VoiceprintAuditStatus::VerifiedStandard),
+                                                Some(is_follow_up),
+                                            );
                                         }
-                                        _ => {
+                                        Err(_) | Ok(_) => {
+                                            let failed_score = match outcome {
+                                                Ok(v) => Some(f64::from(v.score)),
+                                                Err(_) => None,
+                                            };
+                                            dispatch_host.record_audit_event(AuditAppendRequest {
+                                                cmd_id: "wake_word_rejected".to_string(),
+                                                command_text: "[voiceprint_rejected]".to_string(),
+                                                voiceprint_status: VoiceprintAuditStatus::Failed,
+                                                voiceprint_score: failed_score,
+                                                handled_by: "voiceprint_gate".to_string(),
+                                                action: "voiceprint_check".to_string(),
+                                                outcome: AuditOutcomeKind::Rejected,
+                                                reply_text: "Voiceprint below Standard Threshold."
+                                                    .to_string(),
+                                                error_code: None,
+                                            });
                                             let (_count, hit_limit) =
                                                 dispatch_voiceprint.record_failure();
                                             dispatch_voiceprint.release_on_standby();
@@ -775,6 +802,8 @@ mod tests {
                             transcript: None,
                             tts_engine: None,
                             tts_fallback_used: None,
+                            needs_follow_up: false,
+                            chosen_target: None,
                         },
                     ))));
                 }
@@ -816,6 +845,8 @@ mod tests {
                             transcript: Some("Who created you?".to_string()),
                             tts_engine: Some("piper".to_string()),
                             tts_fallback_used: Some(false),
+                            needs_follow_up: false,
+                            chosen_target: None,
                         },
                     ))));
                     let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(

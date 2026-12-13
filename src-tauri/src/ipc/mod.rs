@@ -1,6 +1,7 @@
 use crate::safety::{
     CategoryLock, ConfirmationChannel, PendingConfirmation, SensitiveActionTarget,
 };
+use crate::settings::audit::VoiceprintAuditStatus;
 use crate::settings::{RuntimeSlotConfig, RuntimeSttConfig, RuntimeTtsConfig, TtsProviderId};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -144,6 +145,10 @@ pub struct CommandResult {
     pub tts_engine: Option<String>,
     #[serde(default)]
     pub tts_fallback_used: Option<bool>,
+    #[serde(default)]
+    pub needs_follow_up: bool,
+    #[serde(default)]
+    pub chosen_target: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,13 +239,23 @@ impl OsToolRequest {
 #[serde(rename_all = "snake_case")]
 pub enum OsToolStatus {
     Executed,
+    Ambiguous,
     CategoryLocked,
     Rejected,
     TimedOut,
     Error,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OsToolCandidate {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OsToolResponse {
     pub request_id: String,
     pub status: OsToolStatus,
@@ -253,6 +268,14 @@ pub struct OsToolResponse {
     pub confirmed_by: Option<ConfirmationChannel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub touch_id_verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_safe: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rankable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<OsToolCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +294,7 @@ pub enum IpcOutbound {
         tts: Box<RuntimeTtsConfig>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         capabilities: Option<IpcCapabilities>,
+        session_timeout_seconds: u64,
     },
     #[serde(rename = "command.execute")]
     CommandExecute { id: String, text: String },
@@ -282,6 +306,10 @@ pub enum IpcOutbound {
         sample_rate: u32,
         channels: u8,
         voiceprint_score: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voiceprint_status: Option<VoiceprintAuditStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        is_follow_up: Option<bool>,
     },
     #[serde(rename = "os.tool_response")]
     OsToolResponse(OsToolResponse),

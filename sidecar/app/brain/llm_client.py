@@ -1,9 +1,11 @@
+from collections.abc import Sequence
 from dataclasses import dataclass
 import json
 from typing import Literal
 
 import httpx
 
+from app.memory.store import ClarificationCandidate, PendingClarification, SessionTurn
 from app.speech.http_utils import is_valid_http_url, sanitize_secret
 from app.tools.registry import ToolRegistry
 
@@ -30,9 +32,47 @@ Whenever the Owner asks directly or indirectly, in any language or context, who 
 You MUST translate that response naturally into the language of the Owner's Command, while ALWAYS keeping the name "Abdelhamid Alm-eldeen" unchanged.
 
 ROUTING AND TOOL RULES:
+- Use prior Session Memory turns (if supplied) to resolve references like "it", "that", "them", or "there".
 - Select a single deterministic Tool when a tool matches the Owner's Command.
 - Select the `computer_use` tool when no deterministic Tool fits or for unscripted multi-step GUI workflows.
+- AMBIGUITY & CLARIFYING QUESTIONS:
+  - If targets are ambiguous for a rankable Safe Tool (such as launching apps, managing windows, searching files, opening URLs, media controls, or read-only calendar/notes queries), execute the top-ranked candidate directly and state which target was chosen.
+  - Otherwise, if a Command is genuinely ambiguous (especially for Sensitive or non-rankable actions), ask AT MOST ONE concise spoken Clarifying Question via `ask_clarifying_question`. Never ask a second Clarifying Question when `PENDING CLARIFICATION` context is already present.
 - If no tool is needed, reply concisely in the dominant language of the Owner's Command (use simplified Modern Standard Arabic for Arabic replies)."""
+
+_CLARIFY_VIRTUAL_TOOL_NAME = "ask_clarifying_question"
+
+_CLARIFY_VIRTUAL_TOOL_SCHEMA: dict[str, object] = {
+    "type": "function",
+    "function": {
+        "name": _CLARIFY_VIRTUAL_TOOL_NAME,
+        "description": (
+            "Ask the Owner at most one concise spoken Clarifying Question when targets are ambiguous, "
+            "or auto-resolve when is_safe_rankable is true."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string"},
+                "target_tool": {"type": "string"},
+                "is_safe_rankable": {"type": "boolean"},
+                "candidates": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "label": {"type": "string"},
+                            "score": {"type": "number"},
+                            "arguments": {"type": "object"},
+                        },
+                        "required": ["label"],
+                    },
+                },
+            },
+            "required": ["question", "candidates"],
+        },
+    },
+}
 
 
 @dataclass(frozen=True)
@@ -134,13 +174,15 @@ class ToolCallStep:
 
 @dataclass(frozen=True)
 class RouterDecision:
-    kind: Literal["tool_call", "reply"]
+    kind: Literal["tool_call", "clarifying_question", "reply"]
     reply: str
     slot_used: str = "fast_router"
     tool_name: str | None = None
     tool_arguments: dict[str, object] | None = None
     tool_tier: int | None = None
     tool_steps: tuple[ToolCallStep, ...] = ()
+    chosen_target: str | None = None
+    clarification: PendingClarification | None = None
 
 
 def resolve_litellm_model(provider: str, model: str) -> str:
@@ -209,6 +251,89 @@ def _classify_exception(exc: Exception, api_key: str | None) -> BrainError:
     return BrainError("provider_error", detail)
 
 
+def _build_conversation_messages(
+    command_text: str,
+    session_turns: Sequence[SessionTurn],
+    pending_clarification: PendingClarification | None,
+) -> list[dict[str, str]]:
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": CORE_SYSTEM_PROMPT},
+    ]
+    for turn in session_turns:
+        messages.append({"role": "user", "content": turn.command_text})
+        assistant_summary = turn.reply_text
+        if turn.tool_name:
+            target = f" ({turn.target_summary})" if turn.target_summary else ""
+            assistant_summary = f"{turn.reply_text} [Tool: {turn.tool_name}{target}]".strip()
+        if assistant_summary:
+            messages.append({"role": "assistant", "content": assistant_summary})
+
+    if pending_clarification is not None:
+        formatted_candidates: list[str] = []
+        for c in pending_clarification.candidates:
+            if c.arguments:
+                args_json = json.dumps(
+                    c.arguments, ensure_ascii=False, sort_keys=True
+                )
+                formatted_candidates.append(f"{c.label} (arguments={args_json})")
+            else:
+                formatted_candidates.append(c.label)
+        candidate_list = "; ".join(formatted_candidates)
+        tool_hint = ""
+        if pending_clarification.tool_name:
+            tool_hint = f" Pending tool: {pending_clarification.tool_name}"
+            if pending_clarification.tool_arguments:
+                tool_args_json = json.dumps(
+                    pending_clarification.tool_arguments,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+                tool_hint += f" base_arguments={tool_args_json}"
+            tool_hint += "."
+        messages.append(
+            {
+                "role": "system",
+                "content": (
+                    "PENDING CLARIFICATION (ONE QUESTION ALREADY ASKED): "
+                    f"Original command: {pending_clarification.original_command!r}. "
+                    f"Question asked: {pending_clarification.question!r}.{tool_hint} "
+                    f"Candidates: [{candidate_list}]. "
+                    "Do NOT ask another Clarifying Question; resolve the Owner's follow-up now "
+                    "and merge the chosen candidate's arguments into the tool call."
+                ),
+            }
+        )
+
+    messages.append({"role": "user", "content": command_text})
+    return messages
+
+
+def pick_top_candidate(
+    candidates: Sequence[ClarificationCandidate],
+) -> ClarificationCandidate | None:
+    if not candidates:
+        return None
+    return max(candidates, key=lambda cand: cand.score)
+
+
+def _decode_raw_args(raw_args: object) -> dict[str, object]:
+    if isinstance(raw_args, dict):
+        return raw_args
+    if isinstance(raw_args, str) and raw_args.strip():
+        try:
+            loaded = json.loads(raw_args)
+        except json.JSONDecodeError as exc:
+            raise BrainError(
+                "invalid_tool_call", f"Invalid tool JSON arguments: {exc}"
+            ) from exc
+        if not isinstance(loaded, dict):
+            raise BrainError(
+                "invalid_tool_call", "Tool arguments must decode to a JSON object."
+            )
+        return loaded
+    return {}
+
+
 class BrainClient:
     """Routes non-Fast-Path Commands through a single litellm-core tool-calling step."""
 
@@ -217,6 +342,9 @@ class BrainClient:
         command_text: str,
         config: RuntimeLlmConfig | None,
         tools: ToolRegistry,
+        *,
+        session_turns: Sequence[SessionTurn] = (),
+        pending_clarification: PendingClarification | None = None,
     ) -> RouterDecision:
         slot = config.fast_router if config is not None else None
         litellm_model, effective_key = _validate_fast_slot(slot)
@@ -226,13 +354,16 @@ class BrainClient:
 
         litellm.num_retries = 0
 
+        openai_tools = list(tools.to_openai_tools())
+        if pending_clarification is None:
+            openai_tools.append(_CLARIFY_VIRTUAL_TOOL_SCHEMA)
+
         kwargs: dict[str, object] = {
             "model": litellm_model,
-            "messages": [
-                {"role": "system", "content": CORE_SYSTEM_PROMPT},
-                {"role": "user", "content": command_text},
-            ],
-            "tools": tools.to_openai_tools(),
+            "messages": _build_conversation_messages(
+                command_text, session_turns, pending_clarification
+            ),
+            "tools": openai_tools,
             "tool_choice": "auto",
             "api_key": effective_key,
             "num_retries": 0,
@@ -258,6 +389,15 @@ class BrainClient:
 
         tool_calls = getattr(message, "tool_calls", None) or []
         if tool_calls:
+            first_func = getattr(tool_calls[0], "function", None)
+            if str(getattr(first_func, "name", "") or "").strip() == _CLARIFY_VIRTUAL_TOOL_NAME:
+                return _handle_clarify_virtual_call(
+                    command_text=command_text,
+                    raw_args=getattr(first_func, "arguments", None),
+                    tools=tools,
+                    pending_clarification=pending_clarification,
+                )
+
             steps = tuple(_parse_tool_call(call, tools) for call in tool_calls)
             first = steps[0]
             content = str(getattr(message, "content", None) or "").strip()
@@ -282,6 +422,86 @@ class BrainClient:
         )
 
 
+def _build_candidate_tool_decision(
+    top: ClarificationCandidate,
+    tool_def: object,
+    *,
+    reply_prefix: str,
+) -> RouterDecision:
+    cand_args = dict(top.arguments) if isinstance(top.arguments, dict) else {}
+    tool_name = getattr(tool_def, "name")
+    tool_tier = getattr(tool_def, "tier")
+    step = ToolCallStep(
+        tool_name=tool_name,
+        tool_arguments=cand_args,
+        tool_tier=tool_tier,
+    )
+    return RouterDecision(
+        kind="tool_call",
+        reply=f"{reply_prefix}: {top.label}.",
+        slot_used="fast_router",
+        tool_name=step.tool_name,
+        tool_arguments=step.tool_arguments,
+        tool_tier=step.tool_tier,
+        tool_steps=(step,),
+        chosen_target=top.label,
+    )
+
+
+def _handle_clarify_virtual_call(
+    *,
+    command_text: str,
+    raw_args: object,
+    tools: ToolRegistry,
+    pending_clarification: PendingClarification | None,
+) -> RouterDecision:
+    parsed = _decode_raw_args(raw_args)
+    question = str(parsed.get("question") or "").strip() or "Which option do you mean?"
+    candidates = list(ClarificationCandidate.parse_list(parsed.get("candidates")))
+    target_tool = str(parsed.get("target_tool") or "").strip() or None
+    is_safe_rankable = bool(parsed.get("is_safe_rankable"))
+    tool_def = tools.get(target_tool) if target_tool else None
+
+    # Rankable Safe targets execute top candidate directly and state which target was chosen.
+    top = pick_top_candidate(candidates)
+    if (
+        is_safe_rankable
+        and tool_def is not None
+        and top is not None
+        and tools.is_safe_rankable(tool_def.name, top.arguments)
+    ):
+        return _build_candidate_tool_decision(
+            top, tool_def, reply_prefix="Chosen top match"
+        )
+
+    # At most one Clarifying Question is permitted for a command.
+    if pending_clarification is not None:
+        if tool_def is not None and top is not None:
+            return _build_candidate_tool_decision(
+                top, tool_def, reply_prefix="Proceeding with"
+            )
+        return RouterDecision(
+            kind="reply",
+            reply="Please repeat the exact target you want to use.",
+            slot_used="fast_router",
+        )
+
+    clarification = PendingClarification(
+        original_command=command_text,
+        question=question,
+        candidates=tuple(candidates),
+        tool_name=target_tool,
+        tool_arguments=None,
+    )
+    return RouterDecision(
+        kind="clarifying_question",
+        reply=question,
+        slot_used="fast_router",
+        tool_name=target_tool,
+        clarification=clarification,
+    )
+
+
 def _parse_tool_call(call: object, tools: ToolRegistry) -> ToolCallStep:
     func = getattr(call, "function", None)
     tool_name = str(getattr(func, "name", "") or "").strip()
@@ -289,24 +509,7 @@ def _parse_tool_call(call: object, tools: ToolRegistry) -> ToolCallStep:
     if tool_def is None:
         raise BrainError("invalid_tool_call", f"Unknown tool requested: {tool_name}")
 
-    raw_args = getattr(func, "arguments", None)
-    if isinstance(raw_args, dict):
-        parsed_args = raw_args
-    elif isinstance(raw_args, str) and raw_args.strip():
-        try:
-            loaded = json.loads(raw_args)
-        except json.JSONDecodeError as exc:
-            raise BrainError(
-                "invalid_tool_call", f"Invalid tool JSON arguments: {exc}"
-            ) from exc
-        if not isinstance(loaded, dict):
-            raise BrainError(
-                "invalid_tool_call", "Tool arguments must decode to a JSON object."
-            )
-        parsed_args = loaded
-    else:
-        parsed_args = {}
-
+    parsed_args = _decode_raw_args(getattr(func, "arguments", None))
     return ToolCallStep(
         tool_name=tool_name,
         tool_arguments=parsed_args,

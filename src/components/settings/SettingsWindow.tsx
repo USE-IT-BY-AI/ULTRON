@@ -26,6 +26,7 @@ import {
   type VoiceprintSnapshot,
 } from "../../packages/settings/index.ts";
 import { createSettingsClient } from "../../packages/settings/bridge.ts";
+import { AuditLogSection } from "./AuditLogSection.tsx";
 
 interface SlotEditorProps {
   title: string;
@@ -823,6 +824,16 @@ export function SettingsWindow() {
             </div>
           </div>
         </section>
+
+        <AuditLogSection
+          client={client}
+          busy={busy}
+          onBusyAction={runBusyAction}
+          onFeedback={(nextStatus, nextError) => {
+            setStatusMessage(nextStatus);
+            setErrorMessage(nextError);
+          }}
+        />
       </div>
     </main>
   );

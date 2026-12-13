@@ -1,3 +1,9 @@
+pub mod apps;
+pub mod dispatcher;
+pub mod files;
+pub mod utilities;
+pub mod windows;
+
 use crate::safety::override_monitor::PhysicalInputOverrideMonitor;
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use std::collections::VecDeque;
@@ -5,6 +11,26 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+pub(crate) fn run_checked_command(
+    program: &str,
+    args: &[&str],
+    err_ctx: &str,
+) -> Result<String, OsToolError> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|e| OsToolError::Execution(format!("{err_ctx}: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(OsToolError::Execution(if stderr.is_empty() {
+            err_ctx.to_string()
+        } else {
+            format!("{err_ctx}: {stderr}")
+        }));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MouseButton {
@@ -29,6 +55,10 @@ pub enum OsAction {
     Scroll { dx: i32, dy: i32 },
     TypeText(String),
     KeyPress(SimulatedKey),
+    KeyCombo {
+        key: SimulatedKey,
+        modifiers: Vec<String>,
+    },
     WaitMs(u64),
 }
 
@@ -36,6 +66,9 @@ pub enum OsAction {
 pub enum OsToolError {
     Aborted(String),
     InputSimulation(String),
+    InvalidInput(String),
+    PermissionDenied(String),
+    Execution(String),
 }
 
 impl fmt::Display for OsToolError {
@@ -43,6 +76,9 @@ impl fmt::Display for OsToolError {
         match self {
             Self::Aborted(reason) => write!(f, "OS execution aborted: {reason}"),
             Self::InputSimulation(msg) => write!(f, "OS input simulation failed: {msg}"),
+            Self::InvalidInput(msg) => write!(f, "invalid OS tool input: {msg}"),
+            Self::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
+            Self::Execution(msg) => write!(f, "OS execution failed: {msg}"),
         }
     }
 }
@@ -93,17 +129,45 @@ impl InputSimulatorAdapter for EnigoSimulatorAdapter {
             }
             OsAction::TypeText(text) => self.enigo.text(text).map_err(map_err),
             OsAction::KeyPress(key) => {
-                let mapped = match key {
-                    SimulatedKey::Return => Key::Return,
-                    SimulatedKey::Escape => Key::Escape,
-                    SimulatedKey::Tab => Key::Tab,
-                    SimulatedKey::Space => Key::Space,
-                    SimulatedKey::Char(ch) => Key::Unicode(*ch),
-                };
+                let mapped = map_simulated_key(key);
                 self.enigo.key(mapped, Direction::Click).map_err(map_err)
+            }
+            OsAction::KeyCombo { key, modifiers } => {
+                let mut held = Vec::with_capacity(modifiers.len());
+                for m in modifiers {
+                    if let Some(mod_key) = map_modifier_key(m) {
+                        self.enigo.key(mod_key, Direction::Press).map_err(map_err)?;
+                        held.push(mod_key);
+                    }
+                }
+                let press_res = self.enigo.key(map_simulated_key(key), Direction::Click);
+                for mod_key in held.into_iter().rev() {
+                    let _ = self.enigo.key(mod_key, Direction::Release);
+                }
+                press_res.map_err(map_err)
             }
             OsAction::WaitMs(_) => Ok(()),
         }
+    }
+}
+
+fn map_simulated_key(key: &SimulatedKey) -> Key {
+    match key {
+        SimulatedKey::Return => Key::Return,
+        SimulatedKey::Escape => Key::Escape,
+        SimulatedKey::Tab => Key::Tab,
+        SimulatedKey::Space => Key::Space,
+        SimulatedKey::Char(ch) => Key::Unicode(*ch),
+    }
+}
+
+fn map_modifier_key(raw: &str) -> Option<Key> {
+    match raw.trim().to_lowercase().as_str() {
+        "cmd" | "command" | "meta" | "super" => Some(Key::Meta),
+        "ctrl" | "control" => Some(Key::Control),
+        "alt" | "opt" | "option" => Some(Key::Alt),
+        "shift" => Some(Key::Shift),
+        _ => None,
     }
 }
 

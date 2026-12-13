@@ -2808,6 +2808,226 @@ def test_ws_hardening_followup_clear_multistep_audit_abort_and_date_range_purge(
         llm_stub.close()
 
 
+def test_tier1_tool_registry_schemas_and_safe_rankable_guards() -> None:
+    from app.tools.registry import ToolRegistry
+
+    reg = ToolRegistry()
+    expected_tier1 = {
+        "open_application",
+        "quit_application",
+        "manage_applications",
+        "manage_window",
+        "search_files",
+        "manage_files",
+        "trash_file",
+        "clipboard_action",
+    }
+    for name in expected_tier1:
+        tool = reg.get(name)
+        assert tool is not None, f"missing Tier 1 tool {name}"
+        assert tool.tier == 1, f"{name} must be Tier 1, got tier={tool.tier}"
+
+    # Safe rankable checks
+    assert reg.is_safe_rankable("open_application", {"app_name": "Safari"}) is True
+    assert reg.is_safe_rankable("search_files", {"query": "ULTRON.md"}) is True
+    assert reg.is_safe_rankable("manage_window", {"action": "snap_left"}) is True
+    assert reg.is_safe_rankable("quit_application", {"app_name": "Music"}) is False
+    assert reg.is_safe_rankable("quit_application", {"app_name": "Music", "operation": "quit"}) is True
+    assert reg.is_safe_rankable("manage_applications", {"operation": "list_running"}) is True
+    assert reg.is_safe_rankable("manage_files", {"operation": "reveal", "path": "~/Desktop/a.txt"}) is True
+    assert reg.is_safe_rankable("clipboard_action", {"operation": "read"}) is True
+
+    # Sensitive flags / operations must NEVER be safe-rankable
+    assert reg.is_safe_rankable("quit_application", {"app_name": "Chrome", "force": True}) is False
+    assert reg.is_safe_rankable("manage_applications", {"operation": "add_login_item", "item_path": "/Applications/Spotify.app"}) is False
+    assert reg.is_safe_rankable("manage_window", {"action": "send_keystroke", "key": "s", "modifiers": ["Cmd"]}) is False
+    assert reg.is_safe_rankable("manage_window", {"action": "focus", "key": "s"}) is False
+    assert reg.is_safe_rankable("manage_files", {"operation": "copy", "source_path": "/a", "dest_path": "/b", "overwrite": True}) is False
+    assert reg.is_safe_rankable("manage_files", {"operation": "convert_document", "input_path": "/a.rtf", "format": "txt", "overwrite": True}) is False
+    assert reg.is_safe_rankable("manage_files", {"operation": "move", "source_path": "/a", "dest_path": "/b"}) is False
+    assert reg.is_safe_rankable("trash_file", {"path": "/a", "empty_trash": True}) is False
+    assert reg.is_safe_rankable("clipboard_action", {"operation": "run_shortcut", "value": "Work space"}) is False
+
+
+def test_ws_tier1_domains_language_strict_voice_clipboard_redaction_and_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import base64
+
+    db_path = tmp_path / "tier1_ws.db"
+    monkeypatch.setenv("ULTRON_MEMORY_DB_PATH", str(db_path))
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+    piper_calls = _install_fake_piper(monkeypatch)
+    stt_stub = _StubSpeechHttpServer()
+    llm_stub = _StubLlmServer()
+
+    # 1) Domain 2: Arabic audio command -> manage_window(snap_left) -> os.tool_request carries language="ar" & operation="snap_left"
+    stt_stub.queue_json(200, {"text": "رتب نافذة Safari على اليسار", "language": "arabic"})
+    llm_stub.queue_response(
+        200,
+        _chat_tool_call_response("manage_window", {"action": "snap_left", "app_name": "Safari"}),
+    )
+    # 2) Domain 1: Force quit -> confirmed_by="strict_voice" -> Audit Log must upgrade to verified_strict
+    llm_stub.queue_response(
+        200,
+        _chat_tool_call_response("quit_application", {"app_name": "Chrome", "force": True}),
+    )
+    # 3) Domain 10a: clipboard_action write -> _format_step_label must NOT leak raw clipboard value
+    llm_stub.queue_response(
+        200,
+        _chat_tool_call_response("clipboard_action", {"operation": "write", "value": "super-private-clipboard-text"}),
+    )
+    # 4) Domain 3: manage_files error -> outcome="error" in Audit Log
+    llm_stub.queue_response(
+        200,
+        _chat_tool_call_response("manage_files", {"operation": "metadata", "path": "/nonexistent"}),
+    )
+
+    pcm_bytes = _build_pcm16_samples(320)
+    client = TestClient(app)
+    try:
+        with client.websocket_connect(
+            "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+        ) as ws:
+            ws.send_json(
+                {
+                    "type": "config.sync",
+                    "capabilities": {"os_tool_bridge": True},
+                    "fast_router": {
+                        "provider": "custom",
+                        "model": "router-fast-v1",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-router-secret",
+                    },
+                    "vision_computer_use": {
+                        "provider": "custom",
+                        "model": "vision-v1",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-vision-secret",
+                    },
+                    "stt": {
+                        "provider": "groq",
+                        "model": "whisper-large-v3-turbo",
+                        "base_url": stt_stub.base_url,
+                        "api_key": "gsk-stt-secret",
+                    },
+                    "tts": {"provider": "piper", "voice": "auto"},
+                }
+            )
+            assert ws.receive_json() == {"type": "config.synced"}
+
+            # 1) Arabic audio command -> manage_window
+            ws.send_json(
+                {
+                    "type": "audio.command_stream",
+                    "id": "cmd-t1-ar",
+                    "audio_base64": base64.b64encode(pcm_bytes).decode("ascii"),
+                    "encoding": "pcm_s16le",
+                    "sample_rate": 16000,
+                    "channels": 1,
+                    "voiceprint_score": 0.90,
+                    "voiceprint_status": "verified_standard",
+                }
+            )
+            assert ws.receive_json()["state"] == "listening"
+            assert ws.receive_json()["state"] == "thinking"
+            req_win = ws.receive_json()
+            assert req_win["type"] == "os.tool_request"
+            assert req_win["tool_name"] == "manage_window"
+            assert req_win["operation"] == "snap_left"
+            assert req_win["language"] == "ar"
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": req_win["request_id"],
+                    "status": "executed",
+                    "summary": "تم تعديل موضع النافذة: Safari -> left half.",
+                }
+            )
+            msgs_ar = _drain_audio_command(ws)
+            audio_reply = next(m for m in msgs_ar if m["type"] == "audio.reply")
+            assert audio_reply["language"] == "ar"
+            assert piper_calls[0]["voice_name"] == "ar_JO-kareem-medium"
+            res_ar = next(m for m in msgs_ar if m["type"] == "command.result")
+            assert res_ar["language"] == "ar"
+            assert "تم تعديل موضع النافذة" in res_ar["reply"]
+
+            # 2) Force quit with strict_voice confirmation
+            ws.send_json(
+                {
+                    "type": "command.execute",
+                    "id": "cmd-t1-fq",
+                    "text": "Force quit Chrome",
+                    "voiceprint_status": "verified_standard",
+                    "voiceprint_score": 0.78,
+                }
+            )
+            assert ws.receive_json()["state"] == "listening"
+            assert ws.receive_json()["state"] == "thinking"
+            req_fq = ws.receive_json()
+            assert req_fq["tool_name"] == "quit_application"
+            assert req_fq["arguments"]["force"] is True
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": req_fq["request_id"],
+                    "status": "executed",
+                    "summary": "Force quit Chrome.",
+                    "confirmed_by": "strict_voice",
+                }
+            )
+            msgs_fq = [ws.receive_json() for _ in range(3)]
+            res_fq = next(m for m in msgs_fq if m["type"] == "command.result")
+            assert res_fq["reply"] == "Force quit Chrome."
+
+            # 3) Clipboard write label redaction
+            ws.send_json({"type": "command.execute", "id": "cmd-t1-cb", "text": "Copy secret"})
+            assert ws.receive_json()["state"] == "listening"
+            assert ws.receive_json()["state"] == "thinking"
+            req_cb = ws.receive_json()
+            assert req_cb["tool_name"] == "clipboard_action"
+            assert "super-private-clipboard-text" not in req_cb["action_label"]
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": req_cb["request_id"],
+                    "status": "executed",
+                    "summary": "Copied text to clipboard.",
+                }
+            )
+            _ = [ws.receive_json() for _ in range(3)]
+
+            # 4) Tool error audit logging
+            ws.send_json({"type": "command.execute", "id": "cmd-t1-err", "text": "Inspect missing file"})
+            assert ws.receive_json()["state"] == "listening"
+            assert ws.receive_json()["state"] == "thinking"
+            req_err = ws.receive_json()
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": req_err["request_id"],
+                    "status": "error",
+                    "summary": "path does not exist: /nonexistent",
+                }
+            )
+            msgs_err = [ws.receive_json() for _ in range(3)]
+            res_err = next(m for m in msgs_err if m["type"] == "command.result")
+            assert res_err["error_code"] == "tool_error"
+
+            ws.send_json({"type": "audit.query", "id": "q-fq", "tool_name": "quit_application"})
+            q_fq = ws.receive_json()
+            assert q_fq["entries"][0]["voiceprint_status"] == "verified_strict"
+
+            ws.send_json({"type": "audit.query", "id": "q-err", "outcome": "error"})
+            q_err = ws.receive_json()
+            assert q_err["total_count"] == 1
+            assert q_err["entries"][0]["tool_name"] == "manage_files"
+    finally:
+        stt_stub.close()
+        llm_stub.close()
+
+
+
 
 
 

@@ -15,6 +15,7 @@ use crate::host::{AbortReason, ConfirmationAnnouncer, UltronHost};
 use crate::hud::TauriHudHost;
 use crate::ipc::{TungsteniteIpcTransport, UiStateUpdate};
 use crate::keychain::{KeychainStore, MacOsKeychainAdapter};
+use crate::os_tools::dispatcher::Tier1ToolExecutor;
 use crate::os_tools::{EnigoSimulatorFactory, OsExecutor};
 #[cfg(target_os = "macos")]
 use crate::safety::cgevent_tap::MacOsCgEventTapHandle;
@@ -322,6 +323,7 @@ pub fn run() {
                 override_monitor.clone(),
                 Arc::new(EnigoSimulatorFactory),
             ));
+            let tier1_executor = Arc::new(Tier1ToolExecutor::macos(Some(os_executor.clone())));
 
             let hud = Arc::new(TauriHudHost::new(app.handle().clone()));
             let host = Arc::new(
@@ -335,7 +337,8 @@ pub fn run() {
                 .with_audit_store(Arc::new(SidecarCliAuditStore::new(memory_db_path)))
                 .with_audio_output(Arc::new(MacOsAudioOutputAdapter::new()))
                 .with_confirmation_announcer(Arc::new(SystemVoiceConfirmationAnnouncer))
-                .with_os_executor(os_executor),
+                .with_os_executor(os_executor)
+                .with_tool_executor(tier1_executor),
             );
 
             // Register Cmd+Shift+Esc Kill Switch on the main thread (Carbon RegisterEventHotKey,

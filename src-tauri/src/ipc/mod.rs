@@ -174,7 +174,7 @@ pub struct AudioReplyPayload {
     pub text: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OsToolRequest {
     pub request_id: String,
     pub tool_name: String,
@@ -196,29 +196,136 @@ pub struct OsToolRequest {
     pub text: Option<String>,
     #[serde(default)]
     pub arguments: Option<serde_json::Value>,
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 impl OsToolRequest {
+    fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
+        raw.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    fn effective_operation(&self) -> Option<String> {
+        if let Some(op) = Self::non_empty_trimmed(self.operation.as_deref()) {
+            return Some(op);
+        }
+        let args = self.arguments.as_ref()?;
+        Self::non_empty_trimmed(args.get("operation").and_then(|v| v.as_str())).or_else(|| {
+            Self::non_empty_trimmed(args.get("action").and_then(|v| v.as_str()))
+        })
+    }
+
     pub fn to_action_target(&self) -> SensitiveActionTarget {
-        if let Some(element_label) = &self.element_label {
-            return SensitiveActionTarget::ComputerUseClick {
-                element_label: element_label.clone(),
-                element_role: self
-                    .element_role
-                    .clone()
-                    .unwrap_or_else(|| "AXButton".to_string()),
-            };
+        let tool_lower = self.tool_name.trim().to_lowercase();
+        let is_computer_use = tool_lower.is_empty() || tool_lower == "computer_use";
+        if is_computer_use {
+            if let Some(element_label) = &self.element_label {
+                return SensitiveActionTarget::ComputerUseClick {
+                    element_label: element_label.clone(),
+                    element_role: self
+                        .element_role
+                        .clone()
+                        .unwrap_or_else(|| "AXButton".to_string()),
+                };
+            }
+            if let Some(key) = &self.key {
+                return SensitiveActionTarget::ComputerUseKeystroke {
+                    key: key.clone(),
+                    modifiers: self.modifiers.clone(),
+                    text_input_focused: self.text_input_focused,
+                };
+            }
+            if let Some(text) = &self.text {
+                return SensitiveActionTarget::ComputerUseTypeText { text: text.clone() };
+            }
         }
-        if let Some(key) = &self.key {
-            return SensitiveActionTarget::ComputerUseKeystroke {
-                key: key.clone(),
-                modifiers: self.modifiers.clone(),
-                text_input_focused: self.text_input_focused,
-            };
+
+        let mut effective_op = self.effective_operation();
+        let args = self.arguments.as_ref();
+
+        match tool_lower.as_str() {
+            "quit_application" => {
+                if args
+                    .and_then(|v| v.get("force"))
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                {
+                    effective_op = Some("force_quit".to_string());
+                }
+            }
+            "manage_window" => {
+                let op_lower = effective_op
+                    .as_deref()
+                    .map(str::to_lowercase)
+                    .unwrap_or_default();
+                let has_keystroke_payload = self.key.is_some()
+                    || self.text.is_some()
+                    || args.is_some_and(|v| {
+                        v.get("key").is_some_and(|k| k.is_string())
+                            || v.get("text").is_some_and(|t| t.is_string())
+                    });
+                if has_keystroke_payload
+                    || matches!(
+                        op_lower.as_str(),
+                        "send_keystroke" | "type_text" | "keystroke" | "shortcut"
+                    )
+                {
+                    if op_lower != "type_text" {
+                        effective_op = Some("send_keystroke".to_string());
+                    }
+                }
+            }
+            "manage_files" => {
+                let op_lower = effective_op
+                    .as_deref()
+                    .map(str::to_lowercase)
+                    .unwrap_or_default();
+                let overwrite = args
+                    .and_then(|v| v.get("overwrite"))
+                    .and_then(|v| v.as_bool())
+                    == Some(true);
+                if overwrite && matches!(op_lower.as_str(), "copy" | "convert_image" | "convert_document") {
+                    effective_op = Some("overwrite".to_string());
+                } else if op_lower == "convert_image" || op_lower == "convert_document" {
+                    let in_path = args
+                        .and_then(|v| {
+                            v.get("input_path")
+                                .or_else(|| v.get("source_path"))
+                                .or_else(|| v.get("path"))
+                        })
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let out_path = args
+                        .and_then(|v| v.get("output_path").or_else(|| v.get("dest_path")))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let inplace_or_missing_image = op_lower == "convert_image"
+                        && (out_path.is_empty() || (!in_path.is_empty() && out_path == in_path));
+                    let inplace_doc = op_lower == "convert_document"
+                        && !in_path.is_empty()
+                        && out_path == in_path;
+                    if inplace_or_missing_image || inplace_doc {
+                        effective_op = Some("overwrite".to_string());
+                    }
+                }
+            }
+            "trash_file" => {
+                if effective_op.is_none()
+                    && args
+                        .and_then(|v| v.get("empty_trash"))
+                        .and_then(|v| v.as_bool())
+                        == Some(true)
+                {
+                    effective_op = Some("empty_trash".to_string());
+                }
+            }
+            _ => {}
         }
-        if let Some(text) = &self.text {
-            return SensitiveActionTarget::ComputerUseTypeText { text: text.clone() };
-        }
+
         let target_summary = if self.action_label.trim().is_empty() {
             self.arguments
                 .as_ref()
@@ -229,7 +336,7 @@ impl OsToolRequest {
         };
         SensitiveActionTarget::Tool {
             name: self.tool_name.clone(),
-            operation: self.operation.clone(),
+            operation: effective_op,
             target_summary,
         }
     }
@@ -596,5 +703,108 @@ mod tests {
         drop(receiver);
         proc.terminate().expect("clean terminate");
         assert!(!proc.is_running());
+    }
+
+    #[test]
+    fn os_tool_request_to_action_target_cannot_downgrade_sensitive_tier1_flags() {
+        let force_quit = OsToolRequest {
+            request_id: "r1".to_string(),
+            tool_name: "quit_application".to_string(),
+            operation: None,
+            action_label: "Quit Finder".to_string(),
+            arguments: Some(serde_json::json!({"app_name": "Finder", "force": true})),
+            ..Default::default()
+        };
+        assert!(matches!(
+            force_quit.to_action_target(),
+            SensitiveActionTarget::Tool {
+                name,
+                operation: Some(op),
+                ..
+            } if name == "quit_application" && op == "force_quit"
+        ));
+
+        let overwrite_copy = OsToolRequest {
+            request_id: "r2".to_string(),
+            tool_name: "manage_files".to_string(),
+            operation: Some("copy".to_string()),
+            action_label: "Copy file".to_string(),
+            arguments: Some(serde_json::json!({
+                "operation": "copy",
+                "source_path": "/tmp/a",
+                "dest_path": "/tmp/b",
+                "overwrite": true
+            })),
+            ..Default::default()
+        };
+        assert!(matches!(
+            overwrite_copy.to_action_target(),
+            SensitiveActionTarget::Tool {
+                name,
+                operation: Some(op),
+                ..
+            } if name == "manage_files" && op == "overwrite"
+        ));
+
+        let inplace_sips = OsToolRequest {
+            request_id: "r3".to_string(),
+            tool_name: "manage_files".to_string(),
+            operation: Some("convert_image".to_string()),
+            action_label: "Convert image".to_string(),
+            arguments: Some(serde_json::json!({
+                "operation": "convert_image",
+                "input_path": "/tmp/a.png"
+            })),
+            ..Default::default()
+        };
+        assert!(matches!(
+            inplace_sips.to_action_target(),
+            SensitiveActionTarget::Tool {
+                name,
+                operation: Some(op),
+                ..
+            } if name == "manage_files" && op == "overwrite"
+        ));
+
+        let window_keystroke = OsToolRequest {
+            request_id: "r4".to_string(),
+            tool_name: "manage_window".to_string(),
+            operation: Some("snap_left".to_string()),
+            action_label: "Send keystroke".to_string(),
+            key: Some("s".to_string()),
+            modifiers: vec!["Cmd".to_string()],
+            text_input_focused: false,
+            ..Default::default()
+        };
+        assert!(matches!(
+            window_keystroke.to_action_target(),
+            SensitiveActionTarget::Tool {
+                name,
+                operation: Some(op),
+                ..
+            } if name == "manage_window" && op == "send_keystroke"
+        ));
+
+        let overwrite_doc = OsToolRequest {
+            request_id: "r5".to_string(),
+            tool_name: "manage_files".to_string(),
+            operation: Some("convert_document".to_string()),
+            action_label: "Convert doc".to_string(),
+            arguments: Some(serde_json::json!({
+                "operation": "convert_document",
+                "input_path": "/tmp/a.rtf",
+                "format": "txt",
+                "overwrite": true
+            })),
+            ..Default::default()
+        };
+        assert!(matches!(
+            overwrite_doc.to_action_target(),
+            SensitiveActionTarget::Tool {
+                name,
+                operation: Some(op),
+                ..
+            } if name == "manage_files" && op == "overwrite"
+        ));
     }
 }

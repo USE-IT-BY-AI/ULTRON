@@ -314,14 +314,139 @@ pub fn classify_action_risk(target: &SensitiveActionTarget) -> ActionRisk {
                 .unwrap_or_default();
 
             match tool.as_str() {
+                "open_application" | "search_files" => ActionRisk::Safe,
                 "trash_file" => ActionRisk::Sensitive {
                     category: CategoryLock::FileDeletion,
                     reason: format!("deleting/trashing '{target_summary}'"),
                 },
-                "quit_application" => ActionRisk::Sensitive {
-                    category: CategoryLock::SystemAndSecurity,
-                    reason: format!("quitting application '{target_summary}'"),
-                },
+                "quit_application" => {
+                    if op.contains("force") {
+                        ActionRisk::Sensitive {
+                            category: CategoryLock::SystemAndSecurity,
+                            reason: format!("force-quitting application '{target_summary}'"),
+                        }
+                    } else {
+                        ActionRisk::Safe
+                    }
+                }
+                "manage_applications" => {
+                    if matches!(
+                        op.as_str(),
+                        "list_running"
+                            | "frontmost"
+                            | "list_installed"
+                            | "hide"
+                            | "unhide"
+                            | "hide_others"
+                            | "list_login_items"
+                    ) {
+                        ActionRisk::Safe
+                    } else {
+                        ActionRisk::Sensitive {
+                            category: CategoryLock::SystemAndSecurity,
+                            reason: format!(
+                                "modifying application or login item state ({op}: {target_summary})"
+                            ),
+                        }
+                    }
+                }
+                "manage_window" => {
+                    if matches!(
+                        op.as_str(),
+                        "send_keystroke" | "type_text" | "keystroke" | "shortcut"
+                    ) {
+                        ActionRisk::Sensitive {
+                            category: CategoryLock::SystemAndSecurity,
+                            reason: format!("sending synthetic keystroke/text ({target_summary})"),
+                        }
+                    } else if matches!(
+                        op.as_str(),
+                        "list"
+                            | "focus"
+                            | "raise"
+                            | "snap_left"
+                            | "snap_right"
+                            | "left_half"
+                            | "right_half"
+                            | "top_half"
+                            | "bottom_half"
+                            | "top_left"
+                            | "top_right"
+                            | "bottom_left"
+                            | "bottom_right"
+                            | "maximize"
+                            | "center"
+                            | "move_resize"
+                            | "tile_two_up"
+                            | "minimize"
+                            | "unminimize"
+                            | "close"
+                            | "toggle_fullscreen"
+                            | "show_desktop"
+                            | "mission_control"
+                            | "app_expose"
+                            | "stage_manager"
+                    ) {
+                        ActionRisk::Safe
+                    } else {
+                        let combined = format!("{op} {}", target_summary.to_lowercase());
+                        if let Some((category, reason)) = classify_keywords(&combined) {
+                            ActionRisk::Sensitive {
+                                category,
+                                reason: format!("{reason} in manage_window ({target_summary})"),
+                            }
+                        } else {
+                            ActionRisk::Sensitive {
+                                category: CategoryLock::SystemAndSecurity,
+                                reason: format!(
+                                    "unclassified window operation '{op}' ({target_summary})"
+                                ),
+                            }
+                        }
+                    }
+                }
+                "manage_files" => {
+                    if matches!(
+                        op.as_str(),
+                        "metadata"
+                            | "open"
+                            | "reveal"
+                            | "create_folder"
+                            | "copy"
+                            | "compress"
+                            | "convert_image"
+                            | "convert_document"
+                    ) {
+                        ActionRisk::Safe
+                    } else {
+                        ActionRisk::Sensitive {
+                            category: CategoryLock::FileDeletion,
+                            reason: format!("modifying/deleting files via '{op}' ({target_summary})"),
+                        }
+                    }
+                }
+                "clipboard_action" => {
+                    if matches!(
+                        op.as_str(),
+                        "read"
+                            | "get"
+                            | "write"
+                            | "set"
+                            | "copy"
+                            | "notify"
+                            | "notification"
+                            | "show_notification"
+                    ) {
+                        ActionRisk::Safe
+                    } else {
+                        ActionRisk::Sensitive {
+                            category: CategoryLock::SystemAndSecurity,
+                            reason: format!(
+                                "executing utility/shortcut '{op}' ({target_summary})"
+                            ),
+                        }
+                    }
+                }
                 "send_message" => {
                     if !op.is_empty() && is_read_only_message_op(&op) {
                         ActionRisk::Safe
@@ -1044,10 +1169,10 @@ mod tests {
             eng2.evaluate_and_wait(
                 &SensitiveActionTarget::Tool {
                     name: "quit_application".to_string(),
-                    operation: None,
+                    operation: Some("force_quit".to_string()),
                     target_summary: "Finder".to_string(),
                 },
-                "Quit Finder",
+                "Force Quit Finder",
                 &l2,
                 true,
                 move |info| {
@@ -1079,5 +1204,77 @@ mod tests {
             classify_spoken_confirmation_intent("نعم تأكيد"),
             SpokenConfirmationIntent::Confirm
         );
+    }
+
+    #[test]
+    fn tier1_domains_1_2_3_10a_safe_vs_sensitive_classification_is_deterministic() {
+        let safe_cases = [
+            ("open_application", None, "Safari"),
+            ("quit_application", Some("quit"), "Music"),
+            ("quit_application", None, "Music"),
+            ("manage_applications", Some("list_running"), ""),
+            ("manage_applications", Some("frontmost"), ""),
+            ("manage_applications", Some("list_installed"), "Obsidian"),
+            ("manage_applications", Some("hide"), "Mail"),
+            ("manage_applications", Some("unhide"), "Mail"),
+            ("manage_applications", Some("hide_others"), "Xcode"),
+            ("manage_applications", Some("list_login_items"), ""),
+            ("manage_window", Some("list"), "Safari"),
+            ("manage_window", Some("focus"), "Safari"),
+            ("manage_window", Some("left_half"), "Safari"),
+            ("manage_window", Some("tile_two_up"), "Safari, Terminal"),
+            ("manage_window", Some("minimize"), "Safari"),
+            ("manage_window", Some("close"), "Safari"),
+            ("manage_window", Some("toggle_fullscreen"), "Safari"),
+            ("manage_window", Some("mission_control"), ""),
+            ("manage_window", Some("stage_manager"), "true"),
+            ("search_files", None, "ULTRON.md"),
+            ("manage_files", Some("metadata"), "~/Desktop/a.txt"),
+            ("manage_files", Some("open"), "~/Downloads"),
+            ("manage_files", Some("reveal"), "~/Downloads/a.pdf"),
+            ("manage_files", Some("create_folder"), "~/Desktop/Assets"),
+            ("manage_files", Some("copy"), "~/Desktop/a.txt"),
+            ("manage_files", Some("compress"), "~/Desktop/folder"),
+            ("manage_files", Some("convert_image"), "~/Desktop/a.png -> ~/Desktop/a.jpg"),
+            ("manage_files", Some("convert_document"), "~/Desktop/a.rtf -> txt"),
+            ("clipboard_action", Some("read"), ""),
+            ("clipboard_action", Some("write"), "hello"),
+            ("clipboard_action", Some("notify"), "Build finished"),
+        ];
+        for (name, op, summary) in safe_cases {
+            let risk = classify_action_risk(&SensitiveActionTarget::Tool {
+                name: name.to_string(),
+                operation: op.map(str::to_string),
+                target_summary: summary.to_string(),
+            });
+            assert_eq!(risk, ActionRisk::Safe, "expected Safe for {name} ({op:?})");
+        }
+
+        let sensitive_cases = [
+            ("quit_application", Some("force_quit"), "Chrome", CategoryLock::SystemAndSecurity),
+            ("manage_applications", Some("add_login_item"), "/Applications/Spotify.app", CategoryLock::SystemAndSecurity),
+            ("manage_applications", Some("remove_login_item"), "Spotify", CategoryLock::SystemAndSecurity),
+            ("manage_applications", Some("unknown_op"), "Spotify", CategoryLock::SystemAndSecurity),
+            ("manage_window", Some("send_keystroke"), "Cmd+S", CategoryLock::SystemAndSecurity),
+            ("manage_window", Some("type_text"), "secret", CategoryLock::SystemAndSecurity),
+            ("trash_file", None, "~/Desktop/old.txt", CategoryLock::FileDeletion),
+            ("manage_files", Some("move"), "~/a -> ~/b", CategoryLock::FileDeletion),
+            ("manage_files", Some("rename"), "~/a -> ~/b", CategoryLock::FileDeletion),
+            ("manage_files", Some("trash"), "~/a", CategoryLock::FileDeletion),
+            ("manage_files", Some("empty_trash"), "", CategoryLock::FileDeletion),
+            ("manage_files", Some("overwrite"), "~/a -> ~/b", CategoryLock::FileDeletion),
+            ("clipboard_action", Some("run_shortcut"), "Work space", CategoryLock::SystemAndSecurity),
+        ];
+        for (name, op, summary, expected_cat) in sensitive_cases {
+            let risk = classify_action_risk(&SensitiveActionTarget::Tool {
+                name: name.to_string(),
+                operation: op.map(str::to_string),
+                target_summary: summary.to_string(),
+            });
+            assert!(
+                matches!(risk, ActionRisk::Sensitive { category, .. } if category == expected_cat),
+                "expected Sensitive({expected_cat:?}) for {name} ({op:?}), got {risk:?}"
+            );
+        }
     }
 }

@@ -253,7 +253,21 @@ fn classify_keywords(lowered_label: &str) -> Option<(CategoryLock, &'static str)
 fn is_read_only_message_op(op_lower: &str) -> bool {
     matches!(
         op_lower,
-        "search" | "search_contacts" | "list" | "read" | "draft" | "lookup" | "check"
+        "search"
+            | "search_contacts"
+            | "get_contact"
+            | "list"
+            | "read"
+            | "draft"
+            | "draft_email"
+            | "lookup"
+            | "check"
+            | "list_unread_emails"
+            | "search_emails"
+            | "open_chat"
+            | "open_mailto"
+            | "flag_email"
+            | "mark_read"
     )
 }
 
@@ -264,9 +278,40 @@ fn is_return_key(key: &str) -> bool {
     )
 }
 
-/// Single Rust source of truth for normalizing Tier 1 operation names and
+fn has_non_empty_list_or_str(args: &serde_json::Value, keys: &[&str]) -> bool {
+    keys.iter().any(|key| match args.get(*key) {
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())),
+        Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+        _ => false,
+    })
+}
+
+fn is_status_query_value(args: &serde_json::Value) -> bool {
+    let is_status = |val: Option<&str>| {
+        matches!(
+            val.map(str::trim).map(str::to_lowercase).as_deref(),
+            Some("status" | "list" | "get" | "check" | "read")
+        )
+    };
+    is_status(args.get("operation").and_then(|v| v.as_str()))
+        || is_status(args.get("action").and_then(|v| v.as_str()))
+        || is_status(args.get("value").and_then(|v| v.as_str()))
+}
+
+fn has_mutation_value_or_enabled(args: &serde_json::Value) -> bool {
+    args.get("enabled").and_then(|v| v.as_bool()).is_some()
+        || args
+            .get("value")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+/// Single Rust source of truth for normalizing Tier 1-2 operation names and
 /// escalating flag-driven Sensitive behavior (force quit, overwrite, in-place
-/// conversions, synthetic keystrokes, Empty Trash) so Python/LLM hints can never downgrade risk.
+/// conversions, synthetic keystrokes, Empty Trash, external calendar invites,
+/// mutating system/network toggles) so Python/LLM hints can never downgrade risk.
 pub fn normalize_tier1_operation(
     tool_name: &str,
     explicit_op: Option<&str>,
@@ -365,6 +410,103 @@ pub fn normalize_tier1_operation(
                     == Some(true) =>
         {
             effective_op = Some("empty_trash".to_string());
+        }
+        "set_system_setting" => {
+            let setting = arguments
+                .and_then(|v| v.get("setting"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_lowercase);
+            if effective_op.is_none() {
+                effective_op = setting.clone();
+            }
+            let op_lower = effective_op
+                .as_deref()
+                .map(str::to_lowercase)
+                .unwrap_or_default();
+            let key = setting.as_deref().unwrap_or(op_lower.as_str());
+            if let Some(args) = arguments {
+                match key {
+                    "low_power_mode" | "get_low_power_mode" | "set_low_power_mode" => {
+                        if has_mutation_value_or_enabled(args) && !is_status_query_value(args) {
+                            effective_op = Some("set_low_power_mode".to_string());
+                        } else {
+                            effective_op = Some("get_low_power_mode".to_string());
+                        }
+                    }
+                    "wifi" | "wi-fi" => {
+                        if is_status_query_value(args) {
+                            effective_op = Some("wifi_status".to_string());
+                        } else if has_non_empty_list_or_str(args, &["ssid"]) {
+                            effective_op = Some("connect_wifi".to_string());
+                        } else {
+                            effective_op = Some("toggle_wifi".to_string());
+                        }
+                    }
+                    "bluetooth" => {
+                        if is_status_query_value(args) {
+                            effective_op = Some("bluetooth_status".to_string());
+                        } else {
+                            effective_op = Some("toggle_bluetooth".to_string());
+                        }
+                    }
+                    "vpn" => {
+                        if is_status_query_value(args) {
+                            effective_op = Some("list_vpn".to_string());
+                        } else if args
+                            .get("value")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| s.eq_ignore_ascii_case("disconnect"))
+                        {
+                            effective_op = Some("vpn_disconnect".to_string());
+                        } else {
+                            effective_op = Some("vpn_connect".to_string());
+                        }
+                    }
+                    "airdrop" => {
+                        effective_op = Some("set_airdrop".to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "calendar_and_reminders" => {
+            let op_lower = effective_op
+                .as_deref()
+                .map(str::to_lowercase)
+                .unwrap_or_default();
+            if matches!(op_lower.as_str(), "create" | "create_event" | "add_event")
+                && arguments.is_some_and(|args| {
+                    has_non_empty_list_or_str(args, &["attendees", "invitees"])
+                })
+            {
+                effective_op = Some("create_event_with_invites".to_string());
+            }
+        }
+        "send_message" => {
+            let op_lower = effective_op
+                .as_deref()
+                .map(str::to_lowercase)
+                .unwrap_or_default();
+            if op_lower.is_empty() || op_lower == "send" {
+                if let Some(channel) = arguments
+                    .and_then(|v| v.get("channel"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .map(str::to_lowercase)
+                {
+                    let mapped = match channel.as_str() {
+                        "facetime" | "facetime_audio" | "facetime_video" | "facetime-audio" => {
+                            "facetime_call"
+                        }
+                        "phone" | "tel" | "call" => "phone_call",
+                        "email" | "mail" | "mailto" => "send_email",
+                        _ => "send",
+                    };
+                    effective_op = Some(mapped.to_string());
+                }
+            }
         }
         _ => {}
     }
@@ -548,22 +690,184 @@ pub fn classify_action_risk(target: &SensitiveActionTarget) -> ActionRisk {
                 "send_message" => {
                     if !op.is_empty() && is_read_only_message_op(&op) {
                         ActionRisk::Safe
+                    } else if matches!(
+                        op.as_str(),
+                        "delete_email" | "delete_contact" | "delete" | "remove"
+                    ) {
+                        ActionRisk::Sensitive {
+                            category: CategoryLock::FileDeletion,
+                            reason: format!("deleting communication item ({op}: {target_summary})"),
+                        }
                     } else {
                         ActionRisk::Sensitive {
                             category: CategoryLock::MessagingAndEmail,
-                            reason: format!("sending communication ({target_summary})"),
+                            reason: format!("sending communication or placing call ({target_summary})"),
+                        }
+                    }
+                }
+                "manage_contacts" => {
+                    if matches!(
+                        op.as_str(),
+                        "search" | "search_contacts" | "get" | "get_contact" | "list" | "create_contact"
+                    ) {
+                        ActionRisk::Safe
+                    } else {
+                        ActionRisk::Sensitive {
+                            category: CategoryLock::FileDeletion,
+                            reason: format!("modifying/deleting contacts via '{op}' ({target_summary})"),
                         }
                     }
                 }
                 "set_system_setting" => {
-                    let combined = format!("{op} {}", target_summary.to_lowercase());
-                    if contains_keyword(&combined, SYSTEM_SECURITY_KEYWORDS) {
+                    if matches!(
+                        op.as_str(),
+                        "lock_screen"
+                            | "lock"
+                            | "display_sleep"
+                            | "sleep_display"
+                            | "caffeinate"
+                            | "caffeinate_start"
+                            | "caffeinate_stop"
+                            | "battery"
+                            | "battery_status"
+                            | "get_low_power_mode"
+                            | "dark_mode"
+                            | "brightness"
+                            | "night_shift"
+                            | "true_tone"
+                            | "wallpaper"
+                            | "dock"
+                            | "screen_saver"
+                            | "focus"
+                            | "dnd"
+                            | "do_not_disturb"
+                            | "open_settings_pane"
+                            | "system_info"
+                            | "check_updates"
+                            | "check_software_updates"
+                            | "time_machine_status"
+                            | "stop_backup"
+                            | "wifi_status"
+                            | "bluetooth_status"
+                            | "list_vpn"
+                            | "ip_info"
+                    ) {
+                        ActionRisk::Safe
+                    } else {
                         ActionRisk::Sensitive {
                             category: CategoryLock::SystemAndSecurity,
-                            reason: format!("changing security/power setting ({target_summary})"),
+                            reason: format!(
+                                "changing power, network, or security setting ({op}: {target_summary})"
+                            ),
+                        }
+                    }
+                }
+                "manage_network" => {
+                    if matches!(
+                        op.as_str(),
+                        "wifi_status"
+                            | "list_wifi"
+                            | "bluetooth_status"
+                            | "list_vpn"
+                            | "ip_info"
+                            | "list_network_services"
+                            | "speed_test"
+                            | "get_dns"
+                            | "get_proxy"
+                            | "get_location"
+                    ) {
+                        ActionRisk::Safe
+                    } else {
+                        ActionRisk::Sensitive {
+                            category: CategoryLock::SystemAndSecurity,
+                            reason: format!("modifying network/radio state via '{op}' ({target_summary})"),
+                        }
+                    }
+                }
+                "media_control" => {
+                    if matches!(
+                        op.as_str(),
+                        "volume_set"
+                            | "volume_up"
+                            | "volume_down"
+                            | "set_volume"
+                            | "get_volume"
+                            | "mute"
+                            | "unmute"
+                            | "toggle_mute"
+                            | "mic_volume"
+                            | "set_mic_volume"
+                            | "list_audio_devices"
+                            | "switch_audio_device"
+                            | "play_pause"
+                            | "play"
+                            | "pause"
+                            | "next"
+                            | "next_track"
+                            | "previous"
+                            | "previous_track"
+                            | "now_playing"
+                            | "music"
+                            | "spotify"
+                            | "apple_tv"
+                            | "tv"
+                            | "say"
+                            | "speak"
+                            | "play_sound"
+                            | "screenshot"
+                            | "stop_recording"
+                    ) {
+                        ActionRisk::Safe
+                    } else {
+                        ActionRisk::Sensitive {
+                            category: CategoryLock::SystemAndSecurity,
+                            reason: format!(
+                                "starting capture/recording or unclassified media action '{op}' ({target_summary})"
+                            ),
+                        }
+                    }
+                }
+                "calendar_and_reminders" => {
+                    if matches!(
+                        op.as_str(),
+                        "list"
+                            | "query"
+                            | "search"
+                            | "get"
+                            | "read"
+                            | "show"
+                            | "check"
+                            | "list_calendars"
+                            | "list_events"
+                            | "create"
+                            | "create_event"
+                            | "add_event"
+                            | "list_reminders"
+                            | "create_reminder"
+                            | "complete_reminder"
+                            | "open_calendar_view"
+                            | "list_notes"
+                            | "search_notes"
+                            | "get_note"
+                            | "read_note"
+                            | "create_note"
+                            | "append_note"
+                            | "set_timer"
+                            | "create_alarm"
+                    ) {
+                        ActionRisk::Safe
+                    } else if matches!(op.as_str(), "create_event_with_invites" | "send_invite") {
+                        ActionRisk::Sensitive {
+                            category: CategoryLock::MessagingAndEmail,
+                            reason: format!("sending external calendar invites ({target_summary})"),
                         }
                     } else {
-                        ActionRisk::Safe
+                        ActionRisk::Sensitive {
+                            category: CategoryLock::FileDeletion,
+                            reason: format!(
+                                "deleting or mutating calendar/reminder/note item via '{op}' ({target_summary})"
+                            ),
+                        }
                     }
                 }
                 "computer_use" => {
@@ -1403,6 +1707,148 @@ mod tests {
             }),
             ActionRisk::Sensitive {
                 category: CategoryLock::FileDeletion,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn domains_4_to_8_safe_vs_sensitive_classification_and_normalization() {
+        let safe_cases = [
+            ("set_system_setting", Some("dark_mode"), "true"),
+            ("set_system_setting", Some("brightness"), "0.8"),
+            ("set_system_setting", Some("night_shift"), "true"),
+            ("set_system_setting", Some("true_tone"), "true"),
+            ("set_system_setting", Some("lock_screen"), ""),
+            ("set_system_setting", Some("display_sleep"), ""),
+            ("set_system_setting", Some("caffeinate_start"), "1800"),
+            ("set_system_setting", Some("battery"), ""),
+            ("set_system_setting", Some("get_low_power_mode"), ""),
+            ("set_system_setting", Some("open_settings_pane"), "privacy"),
+            ("set_system_setting", Some("system_info"), ""),
+            ("set_system_setting", Some("check_updates"), ""),
+            ("set_system_setting", Some("time_machine_status"), ""),
+            ("set_system_setting", Some("wifi_status"), ""),
+            ("manage_network", Some("wifi_status"), ""),
+            ("manage_network", Some("bluetooth_status"), ""),
+            ("manage_network", Some("list_vpn"), ""),
+            ("manage_network", Some("ip_info"), ""),
+            ("manage_network", Some("list_network_services"), ""),
+            ("manage_network", Some("speed_test"), ""),
+            ("media_control", Some("set_volume"), "60"),
+            ("media_control", Some("mute"), "true"),
+            ("media_control", Some("switch_audio_device"), "AirPods"),
+            ("media_control", Some("play_pause"), ""),
+            ("media_control", Some("say"), "Hello"),
+            ("media_control", Some("screenshot"), "~/Desktop/s.png"),
+            ("media_control", Some("stop_recording"), ""),
+            ("calendar_and_reminders", Some("list_calendars"), ""),
+            ("calendar_and_reminders", Some("list_events"), "today"),
+            ("calendar_and_reminders", Some("create_event"), "Standup"),
+            ("calendar_and_reminders", Some("create_reminder"), "Pay bill"),
+            ("calendar_and_reminders", Some("complete_reminder"), "Pay bill"),
+            ("calendar_and_reminders", Some("list_notes"), ""),
+            ("calendar_and_reminders", Some("create_note"), "Idea"),
+            ("calendar_and_reminders", Some("append_note"), "Idea"),
+            ("calendar_and_reminders", Some("set_timer"), "300"),
+            ("send_message", Some("search_contacts"), "Alice"),
+            ("send_message", Some("draft_email"), "Draft to Alice"),
+            ("send_message", Some("list_unread_emails"), ""),
+            ("send_message", Some("open_chat"), "Alice"),
+            ("send_message", Some("flag_email"), "Invoice"),
+            ("manage_contacts", Some("search_contacts"), "Alice"),
+            ("manage_contacts", Some("create_contact"), "Alice"),
+        ];
+        for (name, op, summary) in safe_cases {
+            let risk = classify_action_risk(&SensitiveActionTarget::Tool {
+                name: name.to_string(),
+                operation: op.map(str::to_string),
+                target_summary: summary.to_string(),
+            });
+            assert_eq!(risk, ActionRisk::Safe, "expected Safe for {name} ({op:?})");
+        }
+
+        let sensitive_cases = [
+            ("set_system_setting", Some("sleep_computer"), "", CategoryLock::SystemAndSecurity),
+            ("set_system_setting", Some("restart"), "", CategoryLock::SystemAndSecurity),
+            ("set_system_setting", Some("shutdown"), "", CategoryLock::SystemAndSecurity),
+            ("set_system_setting", Some("logout"), "", CategoryLock::SystemAndSecurity),
+            ("set_system_setting", Some("set_low_power_mode"), "true", CategoryLock::SystemAndSecurity),
+            ("set_system_setting", Some("start_backup"), "", CategoryLock::SystemAndSecurity),
+            ("set_system_setting", Some("unknown_setting"), "", CategoryLock::SystemAndSecurity),
+            ("manage_network", Some("toggle_wifi"), "false", CategoryLock::SystemAndSecurity),
+            ("manage_network", Some("connect_wifi"), "Office", CategoryLock::SystemAndSecurity),
+            ("manage_network", Some("toggle_bluetooth"), "false", CategoryLock::SystemAndSecurity),
+            ("manage_network", Some("vpn_connect"), "WorkVPN", CategoryLock::SystemAndSecurity),
+            ("manage_network", Some("set_dns"), "1.1.1.1", CategoryLock::SystemAndSecurity),
+            ("manage_network", Some("set_proxy"), "127.0.0.1:8080", CategoryLock::SystemAndSecurity),
+            ("manage_network", Some("set_airdrop"), "Everyone", CategoryLock::SystemAndSecurity),
+            ("media_control", Some("record_screen"), "", CategoryLock::SystemAndSecurity),
+            ("media_control", Some("record_audio"), "", CategoryLock::SystemAndSecurity),
+            ("media_control", Some("unknown_media"), "", CategoryLock::SystemAndSecurity),
+            ("calendar_and_reminders", Some("create_event_with_invites"), "Sync", CategoryLock::MessagingAndEmail),
+            ("calendar_and_reminders", Some("delete_event"), "Sync", CategoryLock::FileDeletion),
+            ("calendar_and_reminders", Some("delete_reminder"), "Pay bill", CategoryLock::FileDeletion),
+            ("calendar_and_reminders", Some("delete_note"), "Old note", CategoryLock::FileDeletion),
+            ("send_message", Some("send"), "Alice", CategoryLock::MessagingAndEmail),
+            ("send_message", Some("send_email"), "alice@example.com", CategoryLock::MessagingAndEmail),
+            ("send_message", Some("facetime_call"), "Alice", CategoryLock::MessagingAndEmail),
+            ("send_message", Some("phone_call"), "+15550100", CategoryLock::MessagingAndEmail),
+            ("send_message", Some("delete_email"), "Spam", CategoryLock::FileDeletion),
+            ("manage_contacts", Some("delete_contact"), "Bob", CategoryLock::FileDeletion),
+        ];
+        for (name, op, summary, expected_cat) in sensitive_cases {
+            let risk = classify_action_risk(&SensitiveActionTarget::Tool {
+                name: name.to_string(),
+                operation: op.map(str::to_string),
+                target_summary: summary.to_string(),
+            });
+            assert!(
+                matches!(risk, ActionRisk::Sensitive { category, .. } if category == expected_cat),
+                "expected Sensitive({expected_cat:?}) for {name} ({op:?}), got {risk:?}"
+            );
+        }
+
+        // External attendees on create_event must escalate to create_event_with_invites
+        let invite_op = normalize_tier1_operation(
+            "calendar_and_reminders",
+            Some("create_event"),
+            Some(&serde_json::json!({
+                "operation": "create_event",
+                "title": "Design Review",
+                "attendees": ["bob@example.com"]
+            })),
+            false,
+        );
+        assert_eq!(invite_op.as_deref(), Some("create_event_with_invites"));
+        assert!(matches!(
+            classify_action_risk(&SensitiveActionTarget::Tool {
+                name: "calendar_and_reminders".to_string(),
+                operation: invite_op,
+                target_summary: "Design Review".to_string(),
+            }),
+            ActionRisk::Sensitive {
+                category: CategoryLock::MessagingAndEmail,
+                ..
+            }
+        ));
+
+        // Legacy send_message without explicit operation infers Sensitive channel operation
+        let call_op = normalize_tier1_operation(
+            "send_message",
+            None,
+            Some(&serde_json::json!({"channel": "facetime", "recipient": "Alice"})),
+            false,
+        );
+        assert_eq!(call_op.as_deref(), Some("facetime_call"));
+        assert!(matches!(
+            classify_action_risk(&SensitiveActionTarget::Tool {
+                name: "send_message".to_string(),
+                operation: call_op,
+                target_summary: "Alice".to_string(),
+            }),
+            ActionRisk::Sensitive {
+                category: CategoryLock::MessagingAndEmail,
                 ..
             }
         ));

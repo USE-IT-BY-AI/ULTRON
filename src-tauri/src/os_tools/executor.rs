@@ -1,7 +1,23 @@
 use super::apps::{AppManagerAdapter, LaunchAppOptions, MacOsAppManager};
+use super::calendar::{
+    CalendarNotesAdapter, ClockOp, CreateEventInput, CreateReminderInput, EventQuery,
+    MacOsCalendarNotesAdapter,
+};
+use super::communication::{
+    CallKind, CommunicationAdapter, CreateContactInput, EmailDraftInput,
+    MacOsCommunicationAdapter, MessageService,
+};
 use super::files::{FileManagerAdapter, ImageConvertOptions, MacOsFileManager};
+use super::media::{
+    normalize_media_playback_verb, MacOsMediaAdapter, MediaAdapter, MediaApp,
+    MediaPlaybackCommand, RecordingKind, ScreenshotOptions,
+};
+use super::network::{MacOsNetworkAdapter, NetworkAdapter};
 use super::replies;
 use super::secure_input::{MacOsSecureInputGuard, SecureInputGuard, SecureInputState};
+use super::system::{
+    MacOsSystemSettingsAdapter, PowerAction, SystemSettingsAdapter, TimeMachineOp,
+};
 use super::utilities::{MacOsUtilityAdapter, NotificationRequest, UtilityAdapter};
 use super::windows::{MacOsWindowManager, ScreenRect, SnapPreset, SpacesView, WindowManagerAdapter, WindowTarget};
 use super::{MainThreadRunner, ModifierKey, OsAction, OsExecutor, OsToolError, SimulatedKey};
@@ -17,6 +33,11 @@ pub struct Tier1ToolExecutor {
     utilities: Arc<dyn UtilityAdapter>,
     os_executor: Option<Arc<OsExecutor>>,
     secure_input: Arc<dyn SecureInputGuard>,
+    system: Arc<dyn SystemSettingsAdapter>,
+    network: Arc<dyn NetworkAdapter>,
+    media: Arc<dyn MediaAdapter>,
+    calendar: Arc<dyn CalendarNotesAdapter>,
+    communication: Arc<dyn CommunicationAdapter>,
 }
 
 impl Tier1ToolExecutor {
@@ -35,7 +56,37 @@ impl Tier1ToolExecutor {
             utilities,
             os_executor,
             secure_input,
+            system: Arc::new(MacOsSystemSettingsAdapter::default()),
+            network: Arc::new(MacOsNetworkAdapter::default()),
+            media: Arc::new(MacOsMediaAdapter::default()),
+            calendar: Arc::new(MacOsCalendarNotesAdapter),
+            communication: Arc::new(MacOsCommunicationAdapter),
         }
+    }
+
+    pub fn with_system(mut self, system: Arc<dyn SystemSettingsAdapter>) -> Self {
+        self.system = system;
+        self
+    }
+
+    pub fn with_network(mut self, network: Arc<dyn NetworkAdapter>) -> Self {
+        self.network = network;
+        self
+    }
+
+    pub fn with_media(mut self, media: Arc<dyn MediaAdapter>) -> Self {
+        self.media = media;
+        self
+    }
+
+    pub fn with_calendar(mut self, calendar: Arc<dyn CalendarNotesAdapter>) -> Self {
+        self.calendar = calendar;
+        self
+    }
+
+    pub fn with_communication(mut self, communication: Arc<dyn CommunicationAdapter>) -> Self {
+        self.communication = communication;
+        self
     }
 
     pub fn macos(os_executor: Option<Arc<OsExecutor>>) -> Self {
@@ -52,8 +103,9 @@ impl Tier1ToolExecutor {
             Arc::new(MacOsFileManager),
             Arc::new(MacOsUtilityAdapter),
             os_executor,
-            Arc::new(MacOsSecureInputGuard::new(main_thread)),
+            Arc::new(MacOsSecureInputGuard::new(main_thread.clone())),
         )
+        .with_system(Arc::new(MacOsSystemSettingsAdapter::new(main_thread)))
     }
 
     fn arg_str<'a>(args: Option<&'a Value>, key: &str) -> Option<&'a str> {
@@ -592,6 +644,1037 @@ impl Tier1ToolExecutor {
             ))),
         }
     }
+
+    fn parse_opt_bool(args: Option<&Value>, keys: &[&str]) -> Option<bool> {
+        for key in keys {
+            if let Some(b) = Self::arg_bool(args, key) {
+                return Some(b);
+            }
+            if let Some(s) = Self::arg_str(args, key) {
+                match s.to_lowercase().as_str() {
+                    "on" | "true" | "enable" | "enabled" | "yes" | "1" | "mute" | "connect" => {
+                        return Some(true)
+                    }
+                    "off" | "false" | "disable" | "disabled" | "no" | "0" | "unmute"
+                    | "disconnect" => return Some(false),
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_u8_arg(args: Option<&Value>, keys: &[&str]) -> Option<u8> {
+        for key in keys {
+            if let Some(n) = args.and_then(|a| a.get(*key)).and_then(|v| v.as_f64()) {
+                return Some(n.round().clamp(0.0, 100.0) as u8);
+            }
+            if let Some(s) = Self::arg_str(args, key) {
+                if let Ok(n) = s.trim_end_matches('%').trim().parse::<f64>() {
+                    return Some(n.round().clamp(0.0, 100.0) as u8);
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_brightness_scalar(args: Option<&Value>, keys: &[&str]) -> Option<f32> {
+        for key in keys {
+            let num = args
+                .and_then(|a| a.get(*key))
+                .and_then(|v| v.as_f64())
+                .or_else(|| {
+                    Self::arg_str(args, key)
+                        .and_then(|s| s.trim_end_matches('%').trim().parse::<f64>().ok())
+                });
+            if let Some(v) = num {
+                let normalized = if v.abs() > 1.0 { v / 100.0 } else { v };
+                return Some(normalized as f32);
+            }
+        }
+        None
+    }
+
+    fn handle_set_system_setting(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
+        let args = req.arguments.as_ref();
+        let op = req
+            .effective_operation()
+            .or_else(|| Self::arg_str(args, "setting").map(str::to_lowercase))
+            .unwrap_or_default()
+            .to_lowercase();
+        match op.as_str() {
+            "lock_screen" | "lock" => {
+                let _ = self.system.lock_screen()?;
+                Ok(replies::locked_screen(ar))
+            }
+            "display_sleep" | "sleep_display" => {
+                self.system.display_sleep()?;
+                Ok(replies::display_asleep(ar))
+            }
+            "sleep" | "sleep_computer" => {
+                self.system.power_action(PowerAction::Sleep)?;
+                Ok(replies::power_action(ar, "sleep", "وضع السكون"))
+            }
+            "restart" | "reboot" => {
+                self.system.power_action(PowerAction::Restart)?;
+                Ok(replies::power_action(ar, "restart", "إعادة التشغيل"))
+            }
+            "shutdown" | "shut_down" => {
+                self.system.power_action(PowerAction::Shutdown)?;
+                Ok(replies::power_action(ar, "shutdown", "إيقاف التشغيل"))
+            }
+            "logout" | "log_out" => {
+                self.system.power_action(PowerAction::Logout)?;
+                Ok(replies::power_action(ar, "log out", "تسجيل الخروج"))
+            }
+            "caffeinate" | "caffeinate_start" => {
+                let dur = Self::arg_u32(args, "duration_seconds").map(u64::from);
+                let secs = self.system.caffeinate_start(dur)?;
+                Ok(replies::caffeinate_started(ar, secs))
+            }
+            "caffeinate_stop" => {
+                let stopped = self.system.caffeinate_stop()?;
+                Ok(replies::caffeinate_stopped(ar, stopped))
+            }
+            "battery" | "battery_status" => {
+                let status = self.system.battery_status()?;
+                Ok(replies::text_status(ar, "حالة البطارية", &status))
+            }
+            "get_low_power_mode" => {
+                let state = self.system.low_power_mode(None)?;
+                Ok(replies::low_power_mode(ar, state))
+            }
+            "set_low_power_mode" | "low_power_mode" => {
+                let enabled = Self::parse_opt_bool(args, &["enabled", "value"]);
+                let state = self.system.low_power_mode(enabled)?;
+                Ok(replies::low_power_mode(ar, state))
+            }
+            "dark_mode" => {
+                let desired = Self::parse_opt_bool(args, &["enabled", "value"]);
+                let state = self.system.set_dark_mode(desired)?;
+                Ok(replies::dark_mode(ar, state))
+            }
+            "brightness" => {
+                let level = Self::parse_brightness_scalar(args, &["level", "value"]);
+                let delta = Self::parse_brightness_scalar(args, &["delta"]);
+                let outcome = self.system.set_brightness(level, delta)?;
+                Ok(replies::brightness(ar, outcome.value))
+            }
+            "night_shift" => {
+                let enabled = Self::parse_opt_bool(args, &["enabled", "value"]).unwrap_or(true);
+                let outcome = self.system.set_night_shift(enabled)?;
+                Ok(replies::feature_toggled_or_opened(
+                    ar,
+                    "Night Shift",
+                    "الوضع الليلي للشاشة",
+                    outcome.value.enabled,
+                    outcome.value.opened_settings_only,
+                ))
+            }
+            "true_tone" => {
+                let enabled = Self::parse_opt_bool(args, &["enabled", "value"]).unwrap_or(true);
+                let outcome = self.system.set_true_tone(enabled)?;
+                Ok(replies::feature_toggled_or_opened(
+                    ar,
+                    "True Tone",
+                    "انسجام الألوان التلقائي",
+                    outcome.value.enabled,
+                    outcome.value.opened_settings_only,
+                ))
+            }
+            "wallpaper" => {
+                let path = Self::arg_str(args, "path")
+                    .or_else(|| Self::arg_str(args, "value"))
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("path is required for wallpaper".to_string())
+                    })?;
+                let saved = self.system.set_wallpaper(path)?;
+                Ok(replies::wallpaper_set(ar, &saved))
+            }
+            "dock" => {
+                let autohide = Self::parse_opt_bool(args, &["autohide", "enabled"]);
+                let pos = Self::arg_str(args, "position");
+                let size = Self::arg_u32(args, "tile_size");
+                let summary = self.system.configure_dock(autohide, pos, size)?;
+                Ok(replies::dock_updated(ar, &summary))
+            }
+            "screen_saver" => {
+                self.system.start_screen_saver()?;
+                Ok(replies::screen_saver_started(ar))
+            }
+            "focus" | "dnd" | "do_not_disturb" => {
+                let enabled = Self::parse_opt_bool(args, &["enabled", "value"]).unwrap_or(true);
+                let mode = Self::arg_str(args, "mode").or_else(|| {
+                    Self::arg_str(args, "value").filter(|v| {
+                        !matches!(
+                            v.to_lowercase().as_str(),
+                            "on" | "off" | "true" | "false" | "enable" | "disable"
+                        )
+                    })
+                });
+                let out = self.system.set_focus_mode(mode, enabled)?;
+                Ok(replies::feature_toggled_or_opened(
+                    ar,
+                    &format!("Focus ({})", out.label),
+                    &format!("وضع التركيز ({})", out.label),
+                    out.enabled,
+                    out.opened_settings_only,
+                ))
+            }
+            "open_settings_pane" => {
+                let pane = Self::arg_str(args, "pane")
+                    .or_else(|| Self::arg_str(args, "value"))
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("pane is required for open_settings_pane".to_string())
+                    })?;
+                let opened = self.system.open_settings_pane(pane)?;
+                Ok(replies::opened_settings_pane(ar, &opened))
+            }
+            "system_info" => {
+                let info = self.system.system_info()?;
+                Ok(replies::text_status(ar, "معلومات النظام", &info))
+            }
+            "check_updates" | "check_software_updates" => {
+                let out = self.system.check_software_updates()?;
+                Ok(replies::text_status(ar, "تحديثات النظام", &out))
+            }
+            "time_machine_status" | "start_backup" | "stop_backup" => {
+                let tm_op = match op.as_str() {
+                    "start_backup" => TimeMachineOp::StartBackup,
+                    "stop_backup" => TimeMachineOp::StopBackup,
+                    _ => TimeMachineOp::Status,
+                };
+                let out = self.system.time_machine(tm_op)?;
+                Ok(replies::text_status(ar, "النسخ الاحتياطي", &out))
+            }
+            "wifi_status" | "toggle_wifi" | "connect_wifi" | "bluetooth_status"
+            | "toggle_bluetooth" | "list_vpn" | "vpn_connect" | "vpn_disconnect" | "ip_info"
+            | "set_airdrop" => self.handle_network_op(&op, args, ar),
+            other => Err(OsToolError::InvalidInput(format!(
+                "unsupported set_system_setting operation '{other}'"
+            ))),
+        }
+    }
+
+    fn handle_manage_network(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
+        let args = req.arguments.as_ref();
+        let op = req.effective_operation().unwrap_or_default().to_lowercase();
+        self.handle_network_op(&op, args, ar)
+    }
+
+    fn handle_network_op(
+        &self,
+        op: &str,
+        args: Option<&Value>,
+        ar: bool,
+    ) -> Result<String, OsToolError> {
+        match op {
+            "wifi_status" => {
+                let status = self.network.wifi_status()?;
+                Ok(replies::text_status(ar, "حالة الواي فاي", &status))
+            }
+            "list_wifi" => {
+                let nets = self.network.list_wifi()?;
+                Ok(replies::string_list(
+                    ar,
+                    "No Wi-Fi networks found.",
+                    "لم يتم العثور على شبكات واي فاي.",
+                    "Wi-Fi networks",
+                    "شبكات الواي فاي",
+                    &nets,
+                ))
+            }
+            "toggle_wifi" => {
+                let enabled = Self::parse_opt_bool(args, &["enabled", "value"]).unwrap_or(true);
+                let state = self.network.toggle_wifi(enabled)?;
+                Ok(replies::feature_toggled(ar, "Wi-Fi", "الواي فاي", state))
+            }
+            "connect_wifi" => {
+                let ssid = Self::arg_str(args, "ssid")
+                    .or_else(|| Self::arg_str(args, "value"))
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("ssid is required for connect_wifi".to_string())
+                    })?;
+                let pw = Self::arg_str(args, "password").or_else(|| Self::arg_str(args, "wifi_password"));
+                let connected = self.network.connect_wifi(ssid, pw)?;
+                Ok(replies::wifi_connected(ar, &connected))
+            }
+            "bluetooth_status" => {
+                let on = self.network.bluetooth_status()?;
+                Ok(replies::bluetooth_status(ar, on))
+            }
+            "toggle_bluetooth" => {
+                let enabled = Self::parse_opt_bool(args, &["enabled", "value"]).unwrap_or(true);
+                let outcome = self.network.toggle_bluetooth(enabled)?;
+                Ok(replies::feature_toggled(
+                    ar,
+                    "Bluetooth",
+                    "البلوتوث",
+                    outcome.value,
+                ))
+            }
+            "list_vpn" => {
+                let vpns = self.network.list_vpn()?;
+                Ok(replies::string_list(
+                    ar,
+                    "No VPN services configured.",
+                    "لا توجد خدمات شبكة خاصة مُعدّة.",
+                    "VPN services",
+                    "خدمات الشبكة الخاصة",
+                    &vpns,
+                ))
+            }
+            "vpn_connect" | "vpn_disconnect" => {
+                let name = Self::arg_str(args, "vpn_name")
+                    .or_else(|| Self::arg_str(args, "service"))
+                    .or_else(|| Self::arg_str(args, "value"))
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("vpn_name is required for VPN operation".to_string())
+                    })?;
+                if op == "vpn_connect" {
+                    let res = self.network.vpn_connect(name)?;
+                    Ok(replies::vpn_changed(ar, &res, true))
+                } else {
+                    let res = self.network.vpn_disconnect(name)?;
+                    Ok(replies::vpn_changed(ar, &res, false))
+                }
+            }
+            "ip_info" => {
+                let info = self.network.ip_info()?;
+                Ok(replies::text_status(ar, "بيانات الشبكة", &info))
+            }
+            "list_network_services" => {
+                let svcs = self.network.list_network_services()?;
+                Ok(replies::string_list(
+                    ar,
+                    "No active network services found.",
+                    "لم يتم العثور على خدمات شبكة نشطة.",
+                    "Network services",
+                    "خدمات الشبكة",
+                    &svcs,
+                ))
+            }
+            "get_dns" => {
+                let svc = Self::arg_str(args, "service").unwrap_or("Wi-Fi");
+                let servers = self.network.get_dns(svc)?;
+                Ok(replies::dns_listed(ar, svc, &servers))
+            }
+            "set_dns" => {
+                let svc = Self::arg_str(args, "service").unwrap_or("Wi-Fi");
+                let mut servers = Self::arg_str_list(args, "servers");
+                if servers.is_empty() {
+                    if let Some(s) = Self::arg_str(args, "value") {
+                        servers.push(s.to_string());
+                    }
+                }
+                let updated = self.network.set_dns(svc, &servers)?;
+                Ok(replies::dns_updated(ar, &updated))
+            }
+            "get_proxy" => {
+                let svc = Self::arg_str(args, "service").unwrap_or("Wi-Fi");
+                let info = self.network.get_proxy(svc)?;
+                Ok(replies::proxy_info(ar, &info))
+            }
+            "set_proxy" => {
+                let svc = Self::arg_str(args, "service").unwrap_or("Wi-Fi");
+                let host = Self::arg_str(args, "host");
+                let enabled = Self::parse_opt_bool(args, &["enabled", "value"])
+                    .unwrap_or_else(|| host.is_some());
+                let raw_port = args.and_then(|a| a.get("port")).and_then(|v| v.as_i64());
+                let port = match raw_port {
+                    Some(p) if (1..=65535).contains(&p) => Some(p as u16),
+                    Some(_) => {
+                        return Err(OsToolError::InvalidInput(
+                            "proxy port must be between 1 and 65535".to_string(),
+                        ))
+                    }
+                    None => None,
+                };
+                let updated = self.network.set_proxy(svc, enabled, host, port)?;
+                Ok(replies::feature_toggled(
+                    ar,
+                    &format!("Web proxy on {updated}"),
+                    &format!("الوسيط الشبكي لخدمة {updated}"),
+                    enabled,
+                ))
+            }
+            "get_location" => {
+                let loc = self.network.get_location()?;
+                Ok(replies::location_current(ar, &loc))
+            }
+            "switch_location" => {
+                let loc = Self::arg_str(args, "location")
+                    .or_else(|| Self::arg_str(args, "value"))
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("location is required".to_string())
+                    })?;
+                let out = self.network.switch_location(loc)?;
+                Ok(replies::msg(
+                    ar,
+                    format!("Switched network location to {out}."),
+                    format!("تم تبديل موقع الشبكة إلى {out}."),
+                ))
+            }
+            "set_airdrop" => {
+                let mode = Self::arg_str(args, "mode")
+                    .or_else(|| Self::arg_str(args, "value"))
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("mode is required for AirDrop".to_string())
+                    })?;
+                let applied = self.network.set_airdrop(mode)?;
+                Ok(replies::airdrop_set(ar, &applied))
+            }
+            "speed_test" => {
+                let res = self.network.speed_test()?;
+                Ok(replies::speed_test_result(ar, &res))
+            }
+            other => Err(OsToolError::InvalidInput(format!(
+                "unsupported manage_network operation '{other}'"
+            ))),
+        }
+    }
+
+    fn handle_media_control(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
+        let args = req.arguments.as_ref();
+        let op = req.effective_operation().unwrap_or_default().to_lowercase();
+        match op.as_str() {
+            "get_volume" => {
+                let state = self.media.get_volume()?;
+                Ok(replies::volume_state(ar, &state))
+            }
+            "volume_set" | "set_volume" => {
+                let level = Self::parse_u8_arg(args, &["level", "value"]).ok_or_else(|| {
+                    OsToolError::InvalidInput("volume level (0-100) is required".to_string())
+                })?;
+                let applied = self.media.set_volume(level)?;
+                Ok(replies::volume_set(ar, applied))
+            }
+            "volume_up" => {
+                let d = Self::arg_i32(args, "delta")
+                    .unwrap_or(10)
+                    .clamp(-100, 100)
+                    .unsigned_abs() as i16;
+                let applied = self.media.adjust_volume(d)?;
+                Ok(replies::volume_set(ar, applied))
+            }
+            "volume_down" => {
+                let d = Self::arg_i32(args, "delta")
+                    .unwrap_or(10)
+                    .clamp(-100, 100)
+                    .unsigned_abs() as i16;
+                let applied = self.media.adjust_volume(-d)?;
+                Ok(replies::volume_set(ar, applied))
+            }
+            "mute" => {
+                let muted = self.media.set_mute(Some(true))?;
+                Ok(replies::feature_toggled(ar, "Audio mute", "كتم الصوت", muted))
+            }
+            "unmute" => {
+                let muted = self.media.set_mute(Some(false))?;
+                Ok(replies::feature_toggled(ar, "Audio mute", "كتم الصوت", muted))
+            }
+            "toggle_mute" => {
+                let desired = Self::parse_opt_bool(args, &["muted", "enabled", "value"]);
+                let muted = self.media.set_mute(desired)?;
+                Ok(replies::feature_toggled(ar, "Audio mute", "كتم الصوت", muted))
+            }
+            "mic_volume" | "set_mic_volume" => {
+                let level = Self::parse_u8_arg(args, &["level", "value"]).ok_or_else(|| {
+                    OsToolError::InvalidInput("microphone volume (0-100) is required".to_string())
+                })?;
+                let applied = self.media.set_mic_volume(level)?;
+                Ok(replies::mic_volume_set(ar, applied))
+            }
+            "list_audio_devices" => {
+                let devices = self.media.list_audio_devices()?;
+                Ok(replies::audio_devices(ar, &devices))
+            }
+            "switch_audio_device" => {
+                let name = Self::arg_str(args, "device_name")
+                    .or_else(|| Self::arg_str(args, "value"))
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("device_name is required".to_string())
+                    })?;
+                let is_input = Self::arg_bool(args, "is_input").unwrap_or(false);
+                let switched = self.media.switch_audio_device(name, is_input)?;
+                Ok(replies::audio_device_switched(ar, &switched))
+            }
+            "play_pause" | "play" | "pause" | "next" | "next_track" | "previous"
+            | "previous_track" | "now_playing" => {
+                let cmd = match op.as_str() {
+                    "play" => MediaPlaybackCommand::Play,
+                    "pause" => MediaPlaybackCommand::Pause,
+                    "next" | "next_track" => MediaPlaybackCommand::NextTrack,
+                    "previous" | "previous_track" => MediaPlaybackCommand::PreviousTrack,
+                    "now_playing" => MediaPlaybackCommand::NowPlaying,
+                    _ => MediaPlaybackCommand::PlayPause,
+                };
+                let outcome = self.media.media_playback(cmd)?;
+                let ar_msg = match cmd {
+                    MediaPlaybackCommand::Play => "تم تشغيل الوسائط.".to_string(),
+                    MediaPlaybackCommand::Pause => "تم إيقاف التشغيل مؤقتًا.".to_string(),
+                    MediaPlaybackCommand::NextTrack => "تم الانتقال إلى المقطع التالي.".to_string(),
+                    MediaPlaybackCommand::PreviousTrack => "تمت العودة إلى المقطع السابق.".to_string(),
+                    MediaPlaybackCommand::NowPlaying => format!("المقطع الحالي: {}", outcome.value),
+                    MediaPlaybackCommand::PlayPause => "تم تبديل حالة التشغيل.".to_string(),
+                };
+                Ok(replies::media_done(ar, &outcome.value, &ar_msg))
+            }
+            "music" | "spotify" | "apple_tv" | "tv" => {
+                let app = match op.as_str() {
+                    "spotify" => MediaApp::Spotify,
+                    "apple_tv" | "tv" => MediaApp::Tv,
+                    _ => MediaApp::Music,
+                };
+                let sub = Self::arg_str(args, "value")
+                    .or_else(|| Self::arg_str(args, "operation"))
+                    .unwrap_or("playpause");
+                let query = Self::arg_str(args, "query");
+                let res = self.media.control_media_app(app, sub, query)?;
+                let cmd_norm = normalize_media_playback_verb(sub);
+                let ar_msg = match cmd_norm {
+                    MediaPlaybackCommand::Play => "تم تشغيل الوسائط.",
+                    MediaPlaybackCommand::Pause => "تم إيقاف التشغيل مؤقتًا.",
+                    MediaPlaybackCommand::NextTrack => "تم الانتقال إلى المقطع التالي.",
+                    MediaPlaybackCommand::PreviousTrack => "تمت العودة إلى المقطع السابق.",
+                    MediaPlaybackCommand::NowPlaying => "تم التحقق من المقطع الحالي.",
+                    MediaPlaybackCommand::PlayPause => "تم تبديل حالة التشغيل.",
+                };
+                Ok(replies::media_done(ar, &res, ar_msg))
+            }
+            "say" | "speak" => {
+                let text = Self::arg_str(args, "text")
+                    .or_else(|| Self::arg_str(args, "value"))
+                    .ok_or_else(|| OsToolError::InvalidInput("text is required for say".to_string()))?;
+                let voice = Self::arg_str(args, "voice");
+                let rate = Self::arg_u32(args, "rate");
+                self.media.speak_text(text, voice, rate)?;
+                Ok(replies::spoke_text(ar))
+            }
+            "play_sound" => {
+                let path = Self::arg_str(args, "path")
+                    .or_else(|| Self::arg_str(args, "value"))
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("path is required for play_sound".to_string())
+                    })?;
+                let played = self.media.play_sound(path)?;
+                Ok(replies::played_sound(ar, &played))
+            }
+            "screenshot" => {
+                let opts = ScreenshotOptions {
+                    output_path: Self::arg_str(args, "output_path")
+                        .or_else(|| Self::arg_str(args, "path"))
+                        .map(str::to_string),
+                    to_clipboard: Self::arg_bool(args, "to_clipboard").unwrap_or(false),
+                    selection: Self::arg_bool(args, "selection").unwrap_or(false),
+                    window_id: Self::arg_u32(args, "window_id"),
+                };
+                let outcome = self.media.take_screenshot(&opts)?;
+                Ok(replies::screenshot_saved(ar, &outcome.value))
+            }
+            "record_screen" | "record_audio" | "record_movie" | "start_recording" => {
+                let kind = match op.as_str() {
+                    "record_audio" => RecordingKind::Audio,
+                    "record_movie" => RecordingKind::Movie,
+                    _ => match Self::arg_str(args, "kind")
+                        .map(str::to_lowercase)
+                        .as_deref()
+                    {
+                        Some("audio") => RecordingKind::Audio,
+                        Some("movie") | Some("video") => RecordingKind::Movie,
+                        _ => RecordingKind::Screen,
+                    },
+                };
+                let out = Self::arg_str(args, "output_path");
+                let started = self.media.start_recording(kind, out)?;
+                Ok(replies::msg(
+                    ar,
+                    format!("Started {started} recording."),
+                    "تم بدء التسجيل المطلوب.".to_string(),
+                ))
+            }
+            "stop_recording" => {
+                let _ = self.media.stop_recording()?;
+                Ok(replies::msg(
+                    ar,
+                    "Stopped active recording.".to_string(),
+                    "تم إيقاف التسجيل النشط.".to_string(),
+                ))
+            }
+            other => Err(OsToolError::InvalidInput(format!(
+                "unsupported media_control operation '{other}'"
+            ))),
+        }
+    }
+
+    fn handle_calendar_and_reminders(
+        &self,
+        req: &OsToolRequest,
+        ar: bool,
+    ) -> Result<String, OsToolError> {
+        let args = req.arguments.as_ref();
+        let op = req.effective_operation().unwrap_or_default().to_lowercase();
+        match op.as_str() {
+            "list_calendars" => {
+                let cals = self.calendar.list_calendars()?;
+                Ok(replies::string_list(
+                    ar,
+                    "No calendars available.",
+                    "لا توجد تقويمات متاحة.",
+                    "Calendars",
+                    "التقويمات",
+                    &cals,
+                ))
+            }
+            "list" | "query" | "search" | "get" | "read" | "show" | "check" | "list_events" => {
+                let query = EventQuery {
+                    when: Self::arg_str(args, "when").map(str::to_string),
+                    start: Self::arg_str(args, "start").map(str::to_string),
+                    end: Self::arg_str(args, "end").map(str::to_string),
+                    calendar_name: Self::arg_str(args, "calendar_name").map(str::to_string),
+                    query: Self::arg_str(args, "query")
+                        .or_else(|| Self::arg_str(args, "title"))
+                        .map(str::to_string),
+                    limit: Self::arg_u32(args, "limit").unwrap_or(20) as usize,
+                };
+                let events = self.calendar.list_events(&query)?;
+                Ok(replies::events_listed(ar, &events))
+            }
+            "create" | "create_event" | "add_event" | "create_event_with_invites" => {
+                let title = Self::arg_str(args, "title")
+                    .ok_or_else(|| OsToolError::InvalidInput("title is required".to_string()))?
+                    .to_string();
+                let mut attendees = Self::arg_str_list(args, "attendees");
+                if attendees.is_empty() {
+                    if let Some(s) = Self::arg_str(args, "attendees") {
+                        attendees.extend(
+                            s.split(',')
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty())
+                                .map(str::to_string),
+                        );
+                    }
+                }
+                let mut invitees = Self::arg_str_list(args, "invitees");
+                if invitees.is_empty() {
+                    if let Some(s) = Self::arg_str(args, "invitees") {
+                        invitees.extend(
+                            s.split(',')
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty())
+                                .map(str::to_string),
+                        );
+                    }
+                }
+                for inv in invitees {
+                    if !attendees.contains(&inv) {
+                        attendees.push(inv);
+                    }
+                }
+                if op == "create"
+                    && attendees.is_empty()
+                    && Self::arg_str(args, "list_name").is_some()
+                    && Self::arg_str(args, "start").is_none()
+                    && Self::arg_str(args, "calendar_name").is_none()
+                {
+                    let rem = self.calendar.create_reminder(&CreateReminderInput {
+                        title,
+                        when: Self::arg_str(args, "when").map(str::to_string),
+                        list_name: Self::arg_str(args, "list_name").map(str::to_string),
+                        notes: Self::arg_str(args, "notes").map(str::to_string),
+                    })?;
+                    return Ok(replies::reminder_created(ar, &rem));
+                }
+                let ev = self.calendar.create_event(&CreateEventInput {
+                    title,
+                    start: Self::arg_str(args, "start").map(str::to_string),
+                    end: Self::arg_str(args, "end").map(str::to_string),
+                    when: Self::arg_str(args, "when").map(str::to_string),
+                    calendar_name: Self::arg_str(args, "calendar_name").map(str::to_string),
+                    location: Self::arg_str(args, "location").map(str::to_string),
+                    notes: Self::arg_str(args, "notes").map(str::to_string),
+                    attendees,
+                })?;
+                Ok(replies::event_created(ar, &ev))
+            }
+            "delete_event" => {
+                let target = Self::arg_str(args, "title")
+                    .or_else(|| Self::arg_str(args, "query"))
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("title is required for delete_event".to_string())
+                    })?;
+                let removed = self.calendar.delete_event(target, Self::arg_str(args, "when"))?;
+                Ok(replies::item_deleted_or_completed(
+                    ar,
+                    format!("Deleted event '{removed}'."),
+                    format!("تم حذف الموعد '{removed}'."),
+                ))
+            }
+            "list_reminders" => {
+                let list_name = Self::arg_str(args, "list_name");
+                let include_completed = Self::arg_bool(args, "include_completed").unwrap_or(false);
+                let items = self.calendar.list_reminders(list_name, include_completed)?;
+                Ok(replies::reminders_listed(ar, &items))
+            }
+            "create_reminder" => {
+                let title = Self::arg_str(args, "title")
+                    .ok_or_else(|| OsToolError::InvalidInput("title is required".to_string()))?
+                    .to_string();
+                let rem = self.calendar.create_reminder(&CreateReminderInput {
+                    title,
+                    when: Self::arg_str(args, "when").map(str::to_string),
+                    list_name: Self::arg_str(args, "list_name").map(str::to_string),
+                    notes: Self::arg_str(args, "notes").map(str::to_string),
+                })?;
+                Ok(replies::reminder_created(ar, &rem))
+            }
+            "complete_reminder" => {
+                let target = Self::arg_str(args, "title")
+                    .or_else(|| Self::arg_str(args, "query"))
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("title is required for complete_reminder".to_string())
+                    })?;
+                let done = self
+                    .calendar
+                    .complete_reminder(target, Self::arg_str(args, "list_name"))?;
+                Ok(replies::item_deleted_or_completed(
+                    ar,
+                    format!("Completed reminder '{done}'."),
+                    format!("تم إكمال التذكير '{done}'."),
+                ))
+            }
+            "delete_reminder" => {
+                let target = Self::arg_str(args, "title")
+                    .or_else(|| Self::arg_str(args, "query"))
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("title is required for delete_reminder".to_string())
+                    })?;
+                let removed = self
+                    .calendar
+                    .delete_reminder(target, Self::arg_str(args, "list_name"))?;
+                Ok(replies::item_deleted_or_completed(
+                    ar,
+                    format!("Deleted reminder '{removed}'."),
+                    format!("تم حذف التذكير '{removed}'."),
+                ))
+            }
+            "open_calendar_view" => {
+                let view = Self::arg_str(args, "view").unwrap_or("week");
+                let switched = self
+                    .calendar
+                    .open_calendar_view(view, Self::arg_str(args, "when"))?;
+                Ok(replies::msg(
+                    ar,
+                    format!("Switched Calendar to {switched}."),
+                    "تم تغيير عرض تطبيق التقويم.".to_string(),
+                ))
+            }
+            "list_notes" => {
+                let folder = Self::arg_str(args, "folder");
+                let limit = Self::arg_u32(args, "limit").unwrap_or(20) as usize;
+                let notes = self.calendar.list_notes(folder, limit)?;
+                Ok(replies::notes_listed(ar, &notes))
+            }
+            "search_notes" => {
+                let q = Self::arg_str(args, "query")
+                    .or_else(|| Self::arg_str(args, "title"))
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("query is required for search_notes".to_string())
+                    })?;
+                let limit = Self::arg_u32(args, "limit").unwrap_or(20) as usize;
+                let notes = self.calendar.search_notes(q, limit)?;
+                Ok(replies::notes_listed(ar, &notes))
+            }
+            "get_note" | "read_note" => {
+                let title = Self::arg_str(args, "title").ok_or_else(|| {
+                    OsToolError::InvalidInput("title is required to read a note".to_string())
+                })?;
+                let note = self.calendar.get_note(title, Self::arg_str(args, "folder"))?;
+                Ok(replies::note_read(ar, &note))
+            }
+            "create_note" => {
+                let title = Self::arg_str(args, "title").ok_or_else(|| {
+                    OsToolError::InvalidInput("title is required to create a note".to_string())
+                })?;
+                let body = Self::arg_str(args, "body")
+                    .or_else(|| Self::arg_str(args, "notes"))
+                    .unwrap_or("");
+                let created = self
+                    .calendar
+                    .create_note(title, body, Self::arg_str(args, "folder"))?;
+                Ok(replies::msg(
+                    ar,
+                    format!("Created note '{created}'."),
+                    format!("تم إنشاء الملاحظة '{created}'."),
+                ))
+            }
+            "append_note" => {
+                let title = Self::arg_str(args, "title").ok_or_else(|| {
+                    OsToolError::InvalidInput("title is required to append to a note".to_string())
+                })?;
+                let text = Self::arg_str(args, "body")
+                    .or_else(|| Self::arg_str(args, "text"))
+                    .or_else(|| Self::arg_str(args, "notes"))
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("body/text is required for append_note".to_string())
+                    })?;
+                let updated = self
+                    .calendar
+                    .append_note(title, text, Self::arg_str(args, "folder"))?;
+                Ok(replies::msg(
+                    ar,
+                    format!("Appended text to note '{updated}'."),
+                    format!("تمت إضافة النص إلى الملاحظة '{updated}'."),
+                ))
+            }
+            "delete_note" => {
+                let title = Self::arg_str(args, "title").ok_or_else(|| {
+                    OsToolError::InvalidInput("title is required to delete a note".to_string())
+                })?;
+                let deleted = self.calendar.delete_note(title, Self::arg_str(args, "folder"))?;
+                Ok(replies::item_deleted_or_completed(
+                    ar,
+                    format!("Deleted note '{deleted}'."),
+                    format!("تم حذف الملاحظة '{deleted}'."),
+                ))
+            }
+            "set_timer" | "create_alarm" => {
+                let clock_op = if op == "set_timer" {
+                    ClockOp::SetTimer
+                } else {
+                    ClockOp::CreateAlarm
+                };
+                let when_or_secs = Self::arg_str(args, "when")
+                    .map(str::to_string)
+                    .or_else(|| Self::arg_u32(args, "duration_seconds").map(|s| s.to_string()))
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("when or duration_seconds is required".to_string())
+                    })?;
+                let outcome = self.calendar.set_timer_or_alarm(
+                    clock_op,
+                    Self::arg_str(args, "title"),
+                    &when_or_secs,
+                )?;
+                Ok(replies::clock_result(ar, op == "set_timer", &outcome))
+            }
+            other => Err(OsToolError::InvalidInput(format!(
+                "unsupported calendar_and_reminders operation '{other}'"
+            ))),
+        }
+    }
+
+    fn handle_send_message(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
+        let args = req.arguments.as_ref();
+        let op = req.effective_operation().unwrap_or_default().to_lowercase();
+        let recipient = Self::arg_str(args, "recipient");
+        let body = Self::arg_str(args, "body")
+            .or_else(|| Self::arg_str(args, "text"))
+            .unwrap_or("");
+        match op.as_str() {
+            "search" | "search_contacts" | "get_contact" | "list" | "lookup" => {
+                let q = Self::arg_str(args, "query")
+                    .or(recipient)
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("query or recipient is required".to_string())
+                    })?;
+                let limit = Self::arg_u32(args, "limit").unwrap_or(10) as usize;
+                let matches = self.communication.search_contacts(q, limit)?;
+                Ok(replies::contacts_listed(ar, &matches))
+            }
+            "send" | "send_message" | "send_imessage" | "send_sms" => {
+                let to = recipient.ok_or_else(|| {
+                    OsToolError::InvalidInput("recipient is required to send message".to_string())
+                })?;
+                let svc = match Self::arg_str(args, "channel")
+                    .map(str::to_lowercase)
+                    .as_deref()
+                {
+                    Some("sms") => MessageService::Sms,
+                    Some("imessage") => MessageService::IMessage,
+                    _ if op == "send_sms" => MessageService::Sms,
+                    _ if op == "send_imessage" => MessageService::IMessage,
+                    _ => MessageService::Auto,
+                };
+                let sent_to = self.communication.send_message(to, body, svc)?;
+                Ok(replies::msg(
+                    ar,
+                    format!("Sent message to {sent_to}."),
+                    format!("تم إرسال الرسالة إلى {sent_to}."),
+                ))
+            }
+            "open_chat" => {
+                let to = recipient.ok_or_else(|| {
+                    OsToolError::InvalidInput("recipient is required for open_chat".to_string())
+                })?;
+                let opened = self.communication.open_chat(
+                    to,
+                    Self::arg_str(args, "body").or_else(|| Self::arg_str(args, "text")),
+                )?;
+                Ok(replies::msg(
+                    ar,
+                    format!("Opened chat compose view for {opened}."),
+                    format!("تم فتح نافذة المحادثة مع {opened}."),
+                ))
+            }
+            "list_unread_emails" | "read" | "check" => {
+                let limit = Self::arg_u32(args, "limit").unwrap_or(10) as usize;
+                let emails = self.communication.list_unread_emails(limit)?;
+                Ok(replies::emails_listed(ar, &emails))
+            }
+            "search_emails" => {
+                let q = Self::arg_str(args, "query")
+                    .or(recipient)
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("query is required for search_emails".to_string())
+                    })?;
+                let limit = Self::arg_u32(args, "limit").unwrap_or(10) as usize;
+                let emails = self.communication.search_emails(q, limit)?;
+                Ok(replies::emails_listed(ar, &emails))
+            }
+            "draft" | "draft_email" | "open_mailto" => {
+                let to = recipient.ok_or_else(|| {
+                    OsToolError::InvalidInput("recipient is required to draft email".to_string())
+                })?;
+                let subject = Self::arg_str(args, "subject").unwrap_or("");
+                let cc = Self::arg_str(args, "cc").map(str::to_string);
+                let bcc = Self::arg_str(args, "bcc").map(str::to_string);
+                let saved = self.communication.draft_email(&EmailDraftInput {
+                    recipient: to.to_string(),
+                    subject: subject.to_string(),
+                    body: body.to_string(),
+                    cc,
+                    bcc,
+                })?;
+                Ok(replies::msg(
+                    ar,
+                    format!("Opened email draft to {saved}."),
+                    format!("تم فتح مسودة بريد إلكتروني إلى {saved}."),
+                ))
+            }
+            "send_email" => {
+                let to = recipient.ok_or_else(|| {
+                    OsToolError::InvalidInput("recipient is required to send email".to_string())
+                })?;
+                let subject = Self::arg_str(args, "subject").unwrap_or("");
+                let cc = Self::arg_str(args, "cc").map(str::to_string);
+                let bcc = Self::arg_str(args, "bcc").map(str::to_string);
+                let sent_to = self.communication.send_email(&EmailDraftInput {
+                    recipient: to.to_string(),
+                    subject: subject.to_string(),
+                    body: body.to_string(),
+                    cc,
+                    bcc,
+                })?;
+                Ok(replies::msg(
+                    ar,
+                    format!("Sent email to {sent_to}."),
+                    format!("تم إرسال البريد الإلكتروني إلى {sent_to}."),
+                ))
+            }
+            "flag_email" | "mark_read" => {
+                let needle = Self::arg_str(args, "query")
+                    .or_else(|| Self::arg_str(args, "subject"))
+                    .or(recipient)
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("query or subject is required".to_string())
+                    })?;
+                let flag = Self::arg_bool(args, "flag");
+                let read = Self::arg_bool(args, "read");
+                let subj = self.communication.flag_or_mark_email(needle, flag, read)?;
+                Ok(replies::msg(
+                    ar,
+                    format!("Updated email '{subj}'."),
+                    format!("تم تحديث حالة رسالة البريد '{subj}'."),
+                ))
+            }
+            "delete_email" => {
+                let needle = Self::arg_str(args, "query")
+                    .or_else(|| Self::arg_str(args, "subject"))
+                    .or(recipient)
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("query or subject is required to delete email".to_string())
+                    })?;
+                let deleted = self.communication.delete_email(needle)?;
+                Ok(replies::item_deleted_or_completed(
+                    ar,
+                    format!("Deleted email '{deleted}'."),
+                    format!("تم حذف رسالة البريد '{deleted}'."),
+                ))
+            }
+            "facetime_call" | "phone_call" | "call" => {
+                let to = recipient.ok_or_else(|| {
+                    OsToolError::InvalidInput("recipient is required to place a call".to_string())
+                })?;
+                let ch = Self::arg_str(args, "channel")
+                    .map(str::to_lowercase)
+                    .unwrap_or_default();
+                let kind = if ch == "facetime_audio" || ch == "facetime-audio" {
+                    CallKind::FaceTimeAudio
+                } else if op == "facetime_call" || ch.contains("facetime") {
+                    CallKind::FaceTimeVideo
+                } else {
+                    CallKind::Phone
+                };
+                let target = self.communication.place_call(to, kind)?;
+                Ok(replies::call_placed(ar, &target, kind))
+            }
+            other => Err(OsToolError::InvalidInput(format!(
+                "unsupported send_message operation '{other}'"
+            ))),
+        }
+    }
+
+    fn handle_manage_contacts(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
+        let args = req.arguments.as_ref();
+        let op = req.effective_operation().unwrap_or_default().to_lowercase();
+        match op.as_str() {
+            "search" | "search_contacts" | "get" | "get_contact" | "list" => {
+                let q = Self::arg_str(args, "query")
+                    .or_else(|| Self::arg_str(args, "given_name"))
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("query is required to search contacts".to_string())
+                    })?;
+                let limit = Self::arg_u32(args, "limit").unwrap_or(10) as usize;
+                let matches = self.communication.search_contacts(q, limit)?;
+                Ok(replies::contacts_listed(ar, &matches))
+            }
+            "create_contact" => {
+                let given_name = Self::arg_str(args, "given_name")
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("given_name is required for create_contact".to_string())
+                    })?
+                    .to_string();
+                let created = self.communication.create_contact(&CreateContactInput {
+                    given_name,
+                    family_name: Self::arg_str(args, "family_name").map(str::to_string),
+                    phone: Self::arg_str(args, "phone").map(str::to_string),
+                    email: Self::arg_str(args, "email").map(str::to_string),
+                    organization: Self::arg_str(args, "organization").map(str::to_string),
+                })?;
+                Ok(replies::msg(
+                    ar,
+                    format!("Created contact '{}'.", created.full_name),
+                    format!("تم إنشاء جهة الاتصال '{}'.", created.full_name),
+                ))
+            }
+            "delete_contact" => {
+                let q = Self::arg_str(args, "query")
+                    .or_else(|| Self::arg_str(args, "given_name"))
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("query is required for delete_contact".to_string())
+                    })?;
+                let removed = self.communication.delete_contact(q)?;
+                Ok(replies::item_deleted_or_completed(
+                    ar,
+                    format!("Deleted contact '{removed}'."),
+                    format!("تم حذف جهة الاتصال '{removed}'."),
+                ))
+            }
+            other => Err(OsToolError::InvalidInput(format!(
+                "unsupported manage_contacts operation '{other}'"
+            ))),
+        }
+    }
 }
 
 impl ToolExecutor for Tier1ToolExecutor {
@@ -616,8 +1699,14 @@ impl ToolExecutor for Tier1ToolExecutor {
                 }
             }
             "clipboard_action" => self.handle_clipboard_action(request, ar),
+            "set_system_setting" => self.handle_set_system_setting(request, ar),
+            "manage_network" => self.handle_manage_network(request, ar),
+            "media_control" => self.handle_media_control(request, ar),
+            "calendar_and_reminders" => self.handle_calendar_and_reminders(request, ar),
+            "send_message" => self.handle_send_message(request, ar),
+            "manage_contacts" => self.handle_manage_contacts(request, ar),
             other => Err(OsToolError::InvalidInput(format!(
-                "tool '{other}' is not handled by Tier 1 native OS executor"
+                "tool '{other}' is not handled by native OS executor"
             ))),
         };
         result.map_err(|e| replies::format_error(ar, e))
@@ -629,6 +1718,7 @@ mod tests {
     use super::*;
     use crate::os_tools::apps::RunningAppInfo;
     use crate::os_tools::files::FileMetadataInfo;
+    use crate::os_tools::network::{ProxyInfo, SpeedTestResult};
     use crate::os_tools::utilities::{NotificationBackend, NotificationDelivery};
     use crate::os_tools::windows::WindowInfo;
     use crate::os_tools::{InputSimulatorAdapter, InputSimulatorFactory};
@@ -1165,5 +2255,583 @@ mod tests {
             })
             .unwrap_err();
         assert!(err_ar.contains("يلزم منح الإذن المطلوب"));
+    }
+
+    #[derive(Default)]
+    struct MockSystem {
+        calls: Mutex<Vec<String>>,
+    }
+    impl SystemSettingsAdapter for MockSystem {
+        fn lock_screen(&self) -> Result<super::super::FallbackOutcome<()>, OsToolError> {
+            self.calls.lock().unwrap().push("lock_screen".to_string());
+            Ok(super::super::FallbackOutcome::public_fallback(()))
+        }
+        fn display_sleep(&self) -> Result<(), OsToolError> {
+            Ok(())
+        }
+        fn power_action(&self, action: PowerAction) -> Result<(), OsToolError> {
+            self.calls.lock().unwrap().push(format!("power:{action:?}"));
+            Ok(())
+        }
+        fn caffeinate_start(&self, duration_secs: Option<u64>) -> Result<u64, OsToolError> {
+            Ok(duration_secs.unwrap_or(3600))
+        }
+        fn caffeinate_stop(&self) -> Result<bool, OsToolError> {
+            Ok(true)
+        }
+        fn battery_status(&self) -> Result<String, OsToolError> {
+            Ok("92% charged".to_string())
+        }
+        fn low_power_mode(&self, enabled: Option<bool>) -> Result<Option<bool>, OsToolError> {
+            Ok(enabled.or(Some(false)))
+        }
+        fn set_dark_mode(&self, enabled: Option<bool>) -> Result<bool, OsToolError> {
+            Ok(enabled.unwrap_or(true))
+        }
+        fn set_brightness(
+            &self,
+            level: Option<f32>,
+            _delta: Option<f32>,
+        ) -> Result<super::super::FallbackOutcome<f32>, OsToolError> {
+            Ok(super::super::FallbackOutcome::private_api(level.unwrap_or(0.5)))
+        }
+        fn set_night_shift(&self, enabled: bool) -> Result<super::super::FallbackOutcome<super::super::system::ToggleOutcome>, OsToolError> {
+            Ok(super::super::FallbackOutcome::public_fallback(
+                super::super::system::ToggleOutcome {
+                    enabled,
+                    opened_settings_only: false,
+                },
+            ))
+        }
+        fn set_true_tone(&self, enabled: bool) -> Result<super::super::FallbackOutcome<super::super::system::ToggleOutcome>, OsToolError> {
+            Ok(super::super::FallbackOutcome::private_api(
+                super::super::system::ToggleOutcome {
+                    enabled,
+                    opened_settings_only: false,
+                },
+            ))
+        }
+        fn set_wallpaper(&self, path: &str) -> Result<String, OsToolError> {
+            Ok(path.to_string())
+        }
+        fn configure_dock(
+            &self,
+            _autohide: Option<bool>,
+            _position: Option<&str>,
+            _tile_size: Option<u32>,
+        ) -> Result<String, OsToolError> {
+            Ok("autohide=true".to_string())
+        }
+        fn start_screen_saver(&self) -> Result<(), OsToolError> {
+            Ok(())
+        }
+        fn set_focus_mode(&self, mode: Option<&str>, enabled: bool) -> Result<super::super::system::FocusOutcome, OsToolError> {
+            Ok(super::super::system::FocusOutcome {
+                label: mode.unwrap_or("Do Not Disturb").to_string(),
+                enabled,
+                opened_settings_only: false,
+            })
+        }
+        fn open_settings_pane(&self, pane: &str) -> Result<String, OsToolError> {
+            Ok(pane.to_string())
+        }
+        fn system_info(&self) -> Result<String, OsToolError> {
+            Ok("macOS 15.4, Apple Silicon".to_string())
+        }
+        fn check_software_updates(&self) -> Result<String, OsToolError> {
+            Ok("No updates".to_string())
+        }
+        fn time_machine(&self, _op: TimeMachineOp) -> Result<String, OsToolError> {
+            Ok("Idle".to_string())
+        }
+    }
+
+    #[derive(Default)]
+    struct MockNetwork {
+        calls: Mutex<Vec<String>>,
+    }
+    impl NetworkAdapter for MockNetwork {
+        fn wifi_status(&self) -> Result<String, OsToolError> {
+            Ok("Wi-Fi On: OfficeNet".to_string())
+        }
+        fn list_wifi(&self) -> Result<Vec<String>, OsToolError> {
+            Ok(vec!["OfficeNet".to_string(), "Guest5G".to_string()])
+        }
+        fn toggle_wifi(&self, enabled: bool) -> Result<bool, OsToolError> {
+            self.calls.lock().unwrap().push(format!("wifi:{enabled}"));
+            Ok(enabled)
+        }
+        fn connect_wifi(&self, ssid: &str, _password: Option<&str>) -> Result<String, OsToolError> {
+            Ok(ssid.to_string())
+        }
+        fn bluetooth_status(&self) -> Result<bool, OsToolError> {
+            Ok(true)
+        }
+        fn toggle_bluetooth(&self, enabled: bool) -> Result<super::super::FallbackOutcome<bool>, OsToolError> {
+            Ok(super::super::FallbackOutcome::public_fallback(enabled))
+        }
+        fn list_vpn(&self) -> Result<Vec<String>, OsToolError> {
+            Ok(vec!["WorkVPN".to_string()])
+        }
+        fn vpn_connect(&self, service_name: &str) -> Result<String, OsToolError> {
+            Ok(service_name.to_string())
+        }
+        fn vpn_disconnect(&self, service_name: &str) -> Result<String, OsToolError> {
+            Ok(service_name.to_string())
+        }
+        fn ip_info(&self) -> Result<String, OsToolError> {
+            Ok("en0: 192.168.1.10".to_string())
+        }
+        fn list_network_services(&self) -> Result<Vec<String>, OsToolError> {
+            Ok(vec!["Wi-Fi".to_string()])
+        }
+        fn get_dns(&self, _service: &str) -> Result<Vec<String>, OsToolError> {
+            Ok(vec!["1.1.1.1".to_string()])
+        }
+        fn set_dns(&self, service: &str, _servers: &[String]) -> Result<String, OsToolError> {
+            Ok(service.to_string())
+        }
+        fn get_proxy(&self, service: &str) -> Result<ProxyInfo, OsToolError> {
+            Ok(ProxyInfo {
+                service: service.to_string(),
+                enabled: true,
+                server: Some("127.0.0.1".to_string()),
+                port: Some("8080".to_string()),
+            })
+        }
+        fn set_proxy(
+            &self,
+            service: &str,
+            _enabled: bool,
+            _host: Option<&str>,
+            _port: Option<u16>,
+        ) -> Result<String, OsToolError> {
+            Ok(service.to_string())
+        }
+        fn get_location(&self) -> Result<String, OsToolError> {
+            Ok("Automatic".to_string())
+        }
+        fn switch_location(&self, location: &str) -> Result<String, OsToolError> {
+            Ok(location.to_string())
+        }
+        fn set_airdrop(&self, mode: &str) -> Result<String, OsToolError> {
+            Ok(mode.to_string())
+        }
+        fn speed_test(&self) -> Result<SpeedTestResult, OsToolError> {
+            Ok(SpeedTestResult {
+                download_mbps: Some(300.0),
+                upload_mbps: Some(100.0),
+                responsiveness_rpm: Some(450.0),
+                fallback_text: None,
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct MockMedia;
+    impl MediaAdapter for MockMedia {
+        fn get_volume(&self) -> Result<super::super::media::AudioVolumeState, OsToolError> {
+            Ok(super::super::media::AudioVolumeState {
+                output_volume: 65,
+                muted: false,
+                input_volume: Some(80),
+            })
+        }
+        fn set_volume(&self, percent: u8) -> Result<u8, OsToolError> {
+            Ok(percent.min(100))
+        }
+        fn adjust_volume(&self, delta: i16) -> Result<u8, OsToolError> {
+            Ok((65 + delta).clamp(0, 100) as u8)
+        }
+        fn set_mute(&self, muted: Option<bool>) -> Result<bool, OsToolError> {
+            Ok(muted.unwrap_or(true))
+        }
+        fn set_mic_volume(&self, percent: u8) -> Result<u8, OsToolError> {
+            Ok(percent.min(100))
+        }
+        fn list_audio_devices(&self) -> Result<Vec<super::super::media::AudioDeviceInfo>, OsToolError> {
+            Ok(vec![super::super::media::AudioDeviceInfo {
+                id: 1,
+                name: "AirPods Pro".to_string(),
+                is_output: true,
+                is_input: true,
+            }])
+        }
+        fn switch_audio_device(&self, name: &str, _is_input: bool) -> Result<String, OsToolError> {
+            Ok(name.to_string())
+        }
+        fn media_playback(
+            &self,
+            _cmd: MediaPlaybackCommand,
+        ) -> Result<super::super::FallbackOutcome<String>, OsToolError> {
+            Ok(super::super::FallbackOutcome::public_fallback(
+                "Playing track on Music".to_string(),
+            ))
+        }
+        fn control_media_app(
+            &self,
+            _app: MediaApp,
+            action: &str,
+            _query: Option<&str>,
+        ) -> Result<String, OsToolError> {
+            Ok(action.to_string())
+        }
+        fn speak_text(&self, _text: &str, _voice: Option<&str>, _rate: Option<u32>) -> Result<(), OsToolError> {
+            Ok(())
+        }
+        fn play_sound(&self, path: &str) -> Result<String, OsToolError> {
+            Ok(path.to_string())
+        }
+        fn take_screenshot(
+            &self,
+            opts: &ScreenshotOptions,
+        ) -> Result<super::super::FallbackOutcome<String>, OsToolError> {
+            Ok(super::super::FallbackOutcome::public_fallback(
+                opts.output_path
+                    .clone()
+                    .unwrap_or_else(|| "/tmp/shot.png".to_string()),
+            ))
+        }
+        fn start_recording(&self, _kind: RecordingKind, _output_path: Option<&str>) -> Result<String, OsToolError> {
+            Ok("screen".to_string())
+        }
+        fn stop_recording(&self) -> Result<String, OsToolError> {
+            Ok("stopped".to_string())
+        }
+    }
+
+    #[derive(Default)]
+    struct MockCalendar {
+        deny_tcc: bool,
+    }
+    impl CalendarNotesAdapter for MockCalendar {
+        fn list_calendars(&self) -> Result<Vec<String>, OsToolError> {
+            if self.deny_tcc {
+                return Err(OsToolError::PermissionDenied("Calendar denied".to_string()));
+            }
+            Ok(vec!["Work".to_string()])
+        }
+        fn list_events(
+            &self,
+            _range: &EventQuery,
+        ) -> Result<Vec<super::super::calendar::CalendarEventInfo>, OsToolError> {
+            if self.deny_tcc {
+                return Err(OsToolError::PermissionDenied("Calendar denied".to_string()));
+            }
+            Ok(vec![super::super::calendar::CalendarEventInfo {
+                id: "ev-1".to_string(),
+                title: "Standup".to_string(),
+                calendar: "Work".to_string(),
+                start_epoch: 100,
+                end_epoch: 200,
+                location: None,
+            }])
+        }
+        fn create_event(
+            &self,
+            input: &CreateEventInput,
+        ) -> Result<super::super::calendar::CalendarEventInfo, OsToolError> {
+            Ok(super::super::calendar::CalendarEventInfo {
+                id: "ev-2".to_string(),
+                title: input.title.clone(),
+                calendar: "Work".to_string(),
+                start_epoch: 100,
+                end_epoch: 200,
+                location: None,
+            })
+        }
+        fn delete_event(&self, title_or_id: &str, _when: Option<&str>) -> Result<String, OsToolError> {
+            Ok(title_or_id.to_string())
+        }
+        fn list_reminders(
+            &self,
+            _list_name: Option<&str>,
+            _include_completed: bool,
+        ) -> Result<Vec<super::super::calendar::ReminderInfo>, OsToolError> {
+            Ok(vec![super::super::calendar::ReminderInfo {
+                id: "r-1".to_string(),
+                title: "Pay rent".to_string(),
+                list_name: "Personal".to_string(),
+                completed: false,
+                due_epoch: None,
+            }])
+        }
+        fn create_reminder(
+            &self,
+            input: &CreateReminderInput,
+        ) -> Result<super::super::calendar::ReminderInfo, OsToolError> {
+            Ok(super::super::calendar::ReminderInfo {
+                id: "r-2".to_string(),
+                title: input.title.clone(),
+                list_name: "Personal".to_string(),
+                completed: false,
+                due_epoch: None,
+            })
+        }
+        fn complete_reminder(&self, title_or_id: &str, _list_name: Option<&str>) -> Result<String, OsToolError> {
+            Ok(title_or_id.to_string())
+        }
+        fn delete_reminder(&self, title_or_id: &str, _list_name: Option<&str>) -> Result<String, OsToolError> {
+            Ok(title_or_id.to_string())
+        }
+        fn open_calendar_view(&self, view: &str, _date: Option<&str>) -> Result<String, OsToolError> {
+            Ok(view.to_string())
+        }
+        fn list_notes(
+            &self,
+            _folder: Option<&str>,
+            _limit: usize,
+        ) -> Result<Vec<super::super::calendar::NoteSummary>, OsToolError> {
+            Ok(vec![super::super::calendar::NoteSummary {
+                title: "Roadmap".to_string(),
+                folder: "Notes".to_string(),
+            }])
+        }
+        fn search_notes(
+            &self,
+            _query: &str,
+            _limit: usize,
+        ) -> Result<Vec<super::super::calendar::NoteSummary>, OsToolError> {
+            Ok(vec![])
+        }
+        fn get_note(&self, title: &str, _folder: Option<&str>) -> Result<super::super::calendar::NoteContent, OsToolError> {
+            Ok(super::super::calendar::NoteContent {
+                title: title.to_string(),
+                folder: "Notes".to_string(),
+                body: "Body".to_string(),
+            })
+        }
+        fn create_note(&self, title: &str, _body: &str, _folder: Option<&str>) -> Result<String, OsToolError> {
+            Ok(title.to_string())
+        }
+        fn append_note(&self, title: &str, _text: &str, _folder: Option<&str>) -> Result<String, OsToolError> {
+            Ok(title.to_string())
+        }
+        fn delete_note(&self, title: &str, _folder: Option<&str>) -> Result<String, OsToolError> {
+            Ok(title.to_string())
+        }
+        fn set_timer_or_alarm(
+            &self,
+            _op: ClockOp,
+            _label: Option<&str>,
+            when_or_seconds: &str,
+        ) -> Result<super::super::calendar::ClockOutcome, OsToolError> {
+            Ok(super::super::calendar::ClockOutcome {
+                target: when_or_seconds.to_string(),
+                opened_clock_only: false,
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct MockCommunication;
+    impl CommunicationAdapter for MockCommunication {
+        fn search_contacts(&self, _query: &str, _limit: usize) -> Result<Vec<super::super::communication::ContactInfo>, OsToolError> {
+            Ok(vec![super::super::communication::ContactInfo {
+                identifier: "c-1".to_string(),
+                full_name: "Alice Smith".to_string(),
+                phones: vec!["+15550100".to_string()],
+                emails: vec!["alice@example.com".to_string()],
+                organization: None,
+            }])
+        }
+        fn create_contact(&self, input: &CreateContactInput) -> Result<super::super::communication::ContactInfo, OsToolError> {
+            Ok(super::super::communication::ContactInfo {
+                identifier: "c-2".to_string(),
+                full_name: input.given_name.clone(),
+                phones: vec![],
+                emails: vec![],
+                organization: None,
+            })
+        }
+        fn delete_contact(&self, query: &str) -> Result<String, OsToolError> {
+            Ok(query.to_string())
+        }
+        fn send_message(&self, recipient: &str, _body: &str, _service: MessageService) -> Result<String, OsToolError> {
+            Ok(recipient.to_string())
+        }
+        fn open_chat(&self, recipient: &str, _body: Option<&str>) -> Result<String, OsToolError> {
+            Ok(recipient.to_string())
+        }
+        fn list_unread_emails(&self, _limit: usize) -> Result<Vec<super::super::communication::EmailSummary>, OsToolError> {
+            Ok(vec![super::super::communication::EmailSummary {
+                sender: "alice@example.com".to_string(),
+                subject: "Quarterly report".to_string(),
+            }])
+        }
+        fn search_emails(&self, _query: &str, _limit: usize) -> Result<Vec<super::super::communication::EmailSummary>, OsToolError> {
+            Ok(vec![])
+        }
+        fn draft_email(&self, input: &EmailDraftInput) -> Result<String, OsToolError> {
+            Ok(input.recipient.clone())
+        }
+        fn send_email(&self, input: &EmailDraftInput) -> Result<String, OsToolError> {
+            Ok(input.recipient.clone())
+        }
+        fn flag_or_mark_email(&self, s: &str, _flag: Option<bool>, _read: Option<bool>) -> Result<String, OsToolError> {
+            Ok(s.to_string())
+        }
+        fn delete_email(&self, s: &str) -> Result<String, OsToolError> {
+            Ok(s.to_string())
+        }
+        fn place_call(&self, recipient: &str, _kind: CallKind) -> Result<String, OsToolError> {
+            Ok(recipient.to_string())
+        }
+    }
+
+    #[test]
+    fn executor_routes_domains_4_to_8_in_en_and_ar_with_tcc_and_fallback_handling() {
+        let exec = Tier1ToolExecutor::new(
+            Arc::new(MockApps::default()),
+            Arc::new(MockWindows::default()),
+            Arc::new(MockFiles::default()),
+            Arc::new(MockUtilities::default()),
+            None,
+            Arc::new(StaticSecureInput(SecureInputState::Clear)),
+        )
+        .with_system(Arc::new(MockSystem::default()))
+        .with_network(Arc::new(MockNetwork::default()))
+        .with_media(Arc::new(MockMedia))
+        .with_calendar(Arc::new(MockCalendar::default()))
+        .with_communication(Arc::new(MockCommunication));
+
+        let sys_ar = exec
+            .execute(&OsToolRequest {
+                request_id: "d4".into(),
+                tool_name: "set_system_setting".into(),
+                language: Some("ar".into()),
+                arguments: Some(json!({"setting": "night_shift", "enabled": true})),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(sys_ar, "تم تفعيل الوضع الليلي للشاشة.");
+
+        let net_en = exec
+            .execute(&OsToolRequest {
+                request_id: "d5".into(),
+                tool_name: "manage_network".into(),
+                operation: Some("speed_test".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(net_en.contains("300.0 Mbps"));
+
+        let media_ar = exec
+            .execute(&OsToolRequest {
+                request_id: "d6".into(),
+                tool_name: "media_control".into(),
+                language: Some("ar".into()),
+                operation: Some("play_pause".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(media_ar, "تم تبديل حالة التشغيل.");
+
+        let cal_en = exec
+            .execute(&OsToolRequest {
+                request_id: "d7".into(),
+                tool_name: "calendar_and_reminders".into(),
+                operation: Some("list_events".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(cal_en.contains("Standup"));
+
+        let comm_ar = exec
+            .execute(&OsToolRequest {
+                request_id: "d8".into(),
+                tool_name: "manage_contacts".into(),
+                language: Some("ar".into()),
+                operation: Some("search_contacts".into()),
+                arguments: Some(json!({"operation": "search_contacts", "query": "Alice"})),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(comm_ar.contains("Alice Smith"));
+
+        // get_dns / get_proxy / get_location / set_dns (pure AR) / volume_down extreme delta
+        let dns_en = exec
+            .execute(&OsToolRequest {
+                request_id: "net-dns".into(),
+                tool_name: "manage_network".into(),
+                operation: Some("get_dns".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(dns_en.contains("1.1.1.1"));
+
+        let set_dns_ar = exec
+            .execute(&OsToolRequest {
+                request_id: "net-sdns".into(),
+                tool_name: "manage_network".into(),
+                language: Some("ar".into()),
+                operation: Some("set_dns".into()),
+                arguments: Some(json!({"operation": "set_dns", "service": "Wi-Fi", "servers": ["1.1.1.1"]})),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(set_dns_ar, "تم تحديث خوادم أسماء النطاقات لخدمة Wi-Fi.");
+        assert!(!set_dns_ar.contains("Updated DNS"));
+
+        let proxy_en = exec
+            .execute(&OsToolRequest {
+                request_id: "net-proxy".into(),
+                tool_name: "manage_network".into(),
+                operation: Some("get_proxy".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(proxy_en.contains("127.0.0.1:8080"));
+
+        let loc_en = exec
+            .execute(&OsToolRequest {
+                request_id: "net-loc".into(),
+                tool_name: "manage_network".into(),
+                operation: Some("get_location".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(loc_en.contains("Automatic"));
+
+        let vol_clamp = exec
+            .execute(&OsToolRequest {
+                request_id: "med-delta".into(),
+                tool_name: "media_control".into(),
+                operation: Some("volume_down".into()),
+                arguments: Some(json!({"action": "volume_down", "delta": -32768})),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(vol_clamp, "Volume set to 0%.");
+
+        let mail_ch = exec
+            .execute(&OsToolRequest {
+                request_id: "mail-send".into(),
+                tool_name: "send_message".into(),
+                arguments: Some(json!({
+                    "operation": "send",
+                    "channel": "email",
+                    "recipient": "bob@example.com",
+                    "subject": "Hi",
+                    "body": "Body",
+                    "bcc": "audit@example.com"
+                })),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(mail_ch, "Sent email to bob@example.com.");
+
+        // Denied EventKit TCC surfaces clean Arabic error
+        let denied_cal = exec.with_calendar(Arc::new(MockCalendar { deny_tcc: true }));
+        let err = denied_cal
+            .execute(&OsToolRequest {
+                request_id: "d7-err".into(),
+                tool_name: "calendar_and_reminders".into(),
+                language: Some("ar".into()),
+                operation: Some("list_events".into()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(err.contains("يلزم منح الإذن المطلوب"));
     }
 }

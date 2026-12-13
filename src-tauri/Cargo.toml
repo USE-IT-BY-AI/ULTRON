@@ -39,9 +39,13 @@ libc = "0.2"
 objc2 = "0.6"
 objc2-core-graphics = "0.3.2"
 objc2-core-foundation = "0.3.2"
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSBundle", "NSError", "NSGeometry", "NSString", "NSURL"] }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "NSApplication", "NSWorkspace", "NSRunningApplication", "NSPasteboard", "NSScreen", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSCalendar", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSArray", "NSBundle", "NSError", "NSGeometry", "NSPredicate", "NSString", "NSTimeZone", "NSURL"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "NSApplication", "NSBitmapImageRep", "NSImageRep", "NSWorkspace", "NSRunningApplication", "NSPasteboard", "NSScreen", "objc2-core-foundation", "objc2-core-graphics"] }
 objc2-application-services = { version = "0.3.2", default-features = false, features = ["std", "libc", "HIServices", "AXUIElement", "AXValue", "AXValueConstants", "AXError", "AXAttributeConstants", "AXActionConstants", "AXRoleConstants"] }
 objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSound", "UNNotificationTrigger", "block2", "bitflags"] }
 objc2-local-authentication = { version = "0.3.2", default-features = false, features = ["LAContext", "LAError", "block2"] }
+objc2-event-kit = { version = "0.3.2", default-features = false, features = ["std", "EKCalendar", "EKCalendarItem", "EKEvent", "EKEventStore", "EKObject", "EKParticipant", "EKReminder", "EKTypes", "bitflags", "block2"] }
+objc2-contacts = { version = "0.3.2", default-features = false, features = ["std", "CNContact", "CNContactFetchRequest", "CNContactStore", "CNContact_Predicates", "CNLabeledValue", "CNMutableContact", "CNPhoneNumber", "CNSaveRequest", "block2"] }
+objc2-core-audio = { version = "0.3.2", default-features = false, features = ["std", "AudioHardware", "objc2-core-audio-types"] }
+objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = ["std", "SCError", "SCScreenshotManager", "SCShareableContent", "SCStream", "block2", "objc2-core-graphics"] }
 block2 = "0.6.2"

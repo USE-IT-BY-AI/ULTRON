@@ -6,5 +6,13 @@
     <string>ULTRON needs microphone access to listen locally for the Wake Word and capture voice Commands.</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>ULTRON uses macOS Automation to manage Login Items, empty Trash, and run scriptable system fallbacks when requested.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>ULTRON needs full Calendar access to list, create, and delete calendar events at your direction.</string>
+    <key>NSRemindersFullAccessUsageDescription</key>
+    <string>ULTRON needs full Reminders access to list, create, complete, and remove reminders at your direction.</string>
+    <key>NSContactsUsageDescription</key>
+    <string>ULTRON needs Contacts access to look up recipients and manage contacts when requested.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>ULTRON needs Screen Recording access to capture screenshots or record the screen when requested.</string>
 </dict>
 </plist>

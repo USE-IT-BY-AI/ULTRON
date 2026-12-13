@@ -4014,4 +4014,135 @@ mod tests {
         let _ = srv_handle.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn domains_4_to_8_confirmation_gate_and_category_lock_enforced_by_rust() {
+        use crate::safety::{
+            CategoryLock, CategoryLocks, ConfirmationGateEngine, DeviceAuthError,
+            DeviceAuthenticator, GateOutcome,
+        };
+        struct GateTestAuth;
+        impl DeviceAuthenticator for GateTestAuth {
+            fn authenticate_owner(&self, _reason: &str) -> Result<(), DeviceAuthError> {
+                Ok(())
+            }
+        }
+        let engine = ConfirmationGateEngine::with_timeout(
+            Duration::from_millis(40),
+            Arc::new(GateTestAuth),
+        );
+        let mut locks = CategoryLocks::default();
+        locks.set_locked(CategoryLock::SystemAndSecurity, true);
+
+        // 1. Sensitive restart blocked when SystemAndSecurity Category Lock is active
+        let restart_req = OsToolRequest {
+            request_id: "sys-1".to_string(),
+            tool_name: "set_system_setting".to_string(),
+            operation: Some("restart".to_string()),
+            action_label: "Restart Mac".to_string(),
+            arguments: Some(serde_json::json!({"setting": "restart"})),
+            ..Default::default()
+        };
+        let restart_outcome = engine.evaluate_and_wait(
+            &restart_req.to_action_target(),
+            "Restart Mac",
+            &locks,
+            false,
+            |_| {},
+        );
+        assert!(matches!(
+            restart_outcome,
+            GateOutcome::CategoryLocked {
+                category: CategoryLock::SystemAndSecurity,
+                ..
+            }
+        ));
+
+        // 2. toggle_wifi and record_screen are also gated under SystemAndSecurity
+        for (tool, op, args) in [
+            (
+                "manage_network",
+                "toggle_wifi",
+                serde_json::json!({"operation": "toggle_wifi", "enabled": false}),
+            ),
+            (
+                "media_control",
+                "record_screen",
+                serde_json::json!({"action": "record_screen"}),
+            ),
+        ] {
+            let req = OsToolRequest {
+                request_id: op.to_string(),
+                tool_name: tool.to_string(),
+                operation: Some(op.to_string()),
+                action_label: op.to_string(),
+                arguments: Some(args),
+                ..Default::default()
+            };
+            let outcome = engine.evaluate_and_wait(
+                &req.to_action_target(),
+                op,
+                &locks,
+                false,
+                |_| {},
+            );
+            assert!(matches!(
+                outcome,
+                GateOutcome::CategoryLocked {
+                    category: CategoryLock::SystemAndSecurity,
+                    ..
+                }
+            ));
+        }
+
+        // 3. Calendar invite escalates to MessagingAndEmail and times out safely if unconfirmed
+        let unlocked = CategoryLocks::default();
+        let invite_req = OsToolRequest {
+            request_id: "cal-inv".to_string(),
+            tool_name: "calendar_and_reminders".to_string(),
+            operation: Some("create_event".to_string()),
+            action_label: "Create team meeting".to_string(),
+            arguments: Some(serde_json::json!({
+                "operation": "create_event",
+                "title": "Team Sync",
+                "attendees": ["bob@example.com"]
+            })),
+            ..Default::default()
+        };
+        let mut seen_category = None;
+        let inv_outcome = engine.evaluate_and_wait(
+            &invite_req.to_action_target(),
+            "Create meeting with invitees",
+            &unlocked,
+            false,
+            |p| seen_category = Some(p.category),
+        );
+        assert_eq!(seen_category, Some(CategoryLock::MessagingAndEmail));
+        assert!(matches!(inv_outcome, GateOutcome::TimedOut { .. }));
+
+        // 4. Safe tools (lock_screen, speed_test, search_contacts, personal create_event) bypass Gate
+        for (tool, op, args) in [
+            ("set_system_setting", "lock_screen", serde_json::json!({"setting": "lock_screen"})),
+            ("manage_network", "speed_test", serde_json::json!({"operation": "speed_test"})),
+            ("calendar_and_reminders", "create_event", serde_json::json!({"operation": "create_event", "title": "Solo focus"})),
+            ("manage_contacts", "search_contacts", serde_json::json!({"operation": "search_contacts", "query": "Alice"})),
+        ] {
+            let req = OsToolRequest {
+                request_id: format!("safe-{op}"),
+                tool_name: tool.to_string(),
+                operation: Some(op.to_string()),
+                action_label: op.to_string(),
+                arguments: Some(args),
+                ..Default::default()
+            };
+            let res = engine.evaluate_and_wait(
+                &req.to_action_target(),
+                op,
+                &unlocked,
+                false,
+                |_| panic!("Safe tool {tool}:{op} must not trigger Confirmation Gate"),
+            );
+            assert_eq!(res, GateOutcome::SafeAllowed);
+        }
+    }
 }

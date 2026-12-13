@@ -1,4 +1,8 @@
+use super::calendar::{CalendarEventInfo, ClockOutcome, NoteContent, NoteSummary, ReminderInfo};
+use super::communication::{CallKind, ContactInfo, EmailSummary};
 use super::files::FileMetadataInfo;
+use super::media::{AudioDeviceInfo, AudioVolumeState};
+use super::network::{ProxyInfo, SpeedTestResult};
 use super::windows::{SnapPreset, SpacesView, WindowInfo};
 use super::OsToolError;
 
@@ -429,4 +433,604 @@ pub fn sent_notification(ar: bool, title: &str) -> String {
         format!("Sent notification '{title}'."),
         format!("تم إرسال الإشعار '{title}'."),
     )
+}
+
+pub fn locked_screen(ar: bool) -> String {
+    msg(
+        ar,
+        "Locked the screen.".to_string(),
+        "تم قفل الشاشة.".to_string(),
+    )
+}
+
+pub fn display_asleep(ar: bool) -> String {
+    msg(
+        ar,
+        "Put the display to sleep.".to_string(),
+        "تم إطفاء الشاشة في وضع السكون.".to_string(),
+    )
+}
+
+pub fn power_action(ar: bool, label_en: &str, label_ar: &str) -> String {
+    msg(
+        ar,
+        format!("Executed power action: {label_en}."),
+        format!("تم تنفيذ أمر الطاقة: {label_ar}."),
+    )
+}
+
+pub fn caffeinate_started(ar: bool, secs: u64) -> String {
+    msg(
+        ar,
+        format!("Keeping Mac awake for {secs} seconds."),
+        format!("تم تفعيل منع سكون الجهاز لمدة {secs} ثانية."),
+    )
+}
+
+pub fn caffeinate_stopped(ar: bool, stopped: bool) -> String {
+    if stopped {
+        msg(
+            ar,
+            "Stopped keeping Mac awake.".to_string(),
+            "تم إيقاف منع السكون.".to_string(),
+        )
+    } else {
+        msg(
+            ar,
+            "Keep-awake timer was not active.".to_string(),
+            "لم يكن مؤقت منع السكون نشطًا.".to_string(),
+        )
+    }
+}
+
+pub fn dark_mode(ar: bool, enabled: bool) -> String {
+    if enabled {
+        msg(
+            ar,
+            "Dark Mode enabled.".to_string(),
+            "تم تفعيل الوضع الداكن.".to_string(),
+        )
+    } else {
+        msg(
+            ar,
+            "Dark Mode disabled.".to_string(),
+            "تم إيقاف الوضع الداكن.".to_string(),
+        )
+    }
+}
+
+pub fn brightness(ar: bool, level: f32) -> String {
+    let pct = (level.clamp(0.0, 1.0) * 100.0).round() as u32;
+    msg(
+        ar,
+        format!("Display brightness set to {pct}%."),
+        format!("تم ضبط سطوع الشاشة على {pct}%."),
+    )
+}
+
+pub fn feature_toggled(ar: bool, name_en: &str, name_ar: &str, enabled: bool) -> String {
+    if enabled {
+        msg(
+            ar,
+            format!("{name_en} enabled."),
+            format!("تم تفعيل {name_ar}."),
+        )
+    } else {
+        msg(
+            ar,
+            format!("{name_en} disabled."),
+            format!("تم إيقاف {name_ar}."),
+        )
+    }
+}
+
+pub fn feature_toggled_or_opened(
+    ar: bool,
+    name_en: &str,
+    name_ar: &str,
+    enabled: bool,
+    opened_settings_only: bool,
+) -> String {
+    if opened_settings_only {
+        return msg(
+            ar,
+            format!("Opened System Settings for {name_en}."),
+            format!("تم فتح إعدادات النظام لضبط {name_ar}."),
+        );
+    }
+    feature_toggled(ar, name_en, name_ar, enabled)
+}
+
+pub fn low_power_mode(ar: bool, state: Option<bool>) -> String {
+    match state {
+        Some(true) => msg(
+            ar,
+            "Low Power Mode is enabled.".to_string(),
+            "وضع الطاقة المنخفضة مفعّل.".to_string(),
+        ),
+        Some(false) => msg(
+            ar,
+            "Low Power Mode is disabled.".to_string(),
+            "وضع الطاقة المنخفضة متوقف.".to_string(),
+        ),
+        None => msg(
+            ar,
+            "Low Power Mode status is unavailable.".to_string(),
+            "حالة وضع الطاقة المنخفضة غير متاحة.".to_string(),
+        ),
+    }
+}
+
+pub fn text_status(ar: bool, prefix_ar: &str, value: &str) -> String {
+    msg(
+        ar,
+        value.to_string(),
+        format!("{prefix_ar}: {value}."),
+    )
+}
+
+pub fn bluetooth_status(ar: bool, enabled: bool) -> String {
+    if enabled {
+        msg(
+            ar,
+            "Bluetooth is On.".to_string(),
+            "البلوتوث قيد التشغيل.".to_string(),
+        )
+    } else {
+        msg(
+            ar,
+            "Bluetooth is Off.".to_string(),
+            "البلوتوث متوقف.".to_string(),
+        )
+    }
+}
+
+pub fn dns_listed(ar: bool, service: &str, servers: &[String]) -> String {
+    if servers.is_empty() {
+        msg(
+            ar,
+            format!("DNS on {service} is automatic (DHCP)."),
+            format!("خوادم أسماء النطاقات لخدمة {service} تلقائية."),
+        )
+    } else {
+        let joined = servers.join(", ");
+        msg(
+            ar,
+            format!("DNS servers on {service}: {joined}."),
+            format!("خوادم أسماء النطاقات لخدمة {service}: {joined}."),
+        )
+    }
+}
+
+pub fn dns_updated(ar: bool, service: &str) -> String {
+    msg(
+        ar,
+        format!("Updated DNS servers for {service}."),
+        format!("تم تحديث خوادم أسماء النطاقات لخدمة {service}."),
+    )
+}
+
+pub fn proxy_info(ar: bool, info: &ProxyInfo) -> String {
+    if !info.enabled {
+        return msg(
+            ar,
+            format!("Web proxy on {} is disabled.", info.service),
+            format!("الوسيط الشبكي لخدمة {} متوقف.", info.service),
+        );
+    }
+    let endpoint = match (&info.server, &info.port) {
+        (Some(s), Some(p)) => format!("{s}:{p}"),
+        (Some(s), None) => s.clone(),
+        _ => "configured".to_string(),
+    };
+    msg(
+        ar,
+        format!("Web proxy on {} is enabled ({endpoint}).", info.service),
+        format!("الوسيط الشبكي لخدمة {} مفعّل ({endpoint}).", info.service),
+    )
+}
+
+pub fn location_current(ar: bool, location: &str) -> String {
+    msg(
+        ar,
+        format!("Current network location: {location}."),
+        format!("موقع الشبكة الحالي: {location}."),
+    )
+}
+
+pub fn airdrop_set(ar: bool, mode: &str) -> String {
+    let mode_ar = match mode {
+        "Off" => "متوقف",
+        "Contacts Only" => "جهات الاتصال فقط",
+        "Everyone" => "الجميع",
+        other => other,
+    };
+    msg(
+        ar,
+        format!("Set AirDrop mode to {mode}."),
+        format!("تم ضبط الإرسال السريع على {mode_ar}."),
+    )
+}
+
+pub fn speed_test_result(ar: bool, res: &SpeedTestResult) -> String {
+    if let (Some(dl), Some(ul)) = (res.download_mbps, res.upload_mbps) {
+        if let Some(rpm) = res.responsiveness_rpm {
+            return msg(
+                ar,
+                format!(
+                    "Download {dl:.1} Mbps, Upload {ul:.1} Mbps, Responsiveness {rpm:.0} RPM."
+                ),
+                format!(
+                    "سرعة التنزيل {dl:.1} ميجابت/ث، والرفع {ul:.1} ميجابت/ث، والاستجابة {rpm:.0}."
+                ),
+            );
+        }
+        return msg(
+            ar,
+            format!("Download {dl:.1} Mbps, Upload {ul:.1} Mbps."),
+            format!("سرعة التنزيل {dl:.1} ميجابت/ث، والرفع {ul:.1} ميجابت/ث."),
+        );
+    }
+    let text = res.fallback_text.as_deref().unwrap_or("Completed");
+    msg(
+        ar,
+        text.to_string(),
+        format!("نتيجة اختبار السرعة: {text}."),
+    )
+}
+
+pub fn clock_result(ar: bool, is_timer: bool, outcome: &ClockOutcome) -> String {
+    if outcome.opened_clock_only {
+        return if is_timer {
+            msg(
+                ar,
+                format!("Opened Clock app to set timer ({}).", outcome.target),
+                format!("تم فتح تطبيق الساعة لضبط المؤقت ({}).", outcome.target),
+            )
+        } else {
+            msg(
+                ar,
+                format!("Opened Clock app to set alarm ({}).", outcome.target),
+                format!("تم فتح تطبيق الساعة لضبط المنبه ({}).", outcome.target),
+            )
+        };
+    }
+    if is_timer {
+        msg(
+            ar,
+            format!("Timer set for {}.", outcome.target),
+            format!("تم ضبط المؤقت على {}.", outcome.target),
+        )
+    } else {
+        msg(
+            ar,
+            format!("Alarm configured for {}.", outcome.target),
+            format!("تم ضبط المنبه على {}.", outcome.target),
+        )
+    }
+}
+
+pub fn wallpaper_set(ar: bool, path: &str) -> String {
+    msg(
+        ar,
+        format!("Updated desktop wallpaper to {path}."),
+        format!("تم تغيير خلفية سطح المكتب إلى {path}."),
+    )
+}
+
+pub fn dock_updated(ar: bool, summary: &str) -> String {
+    msg(
+        ar,
+        format!("Updated Dock settings: {summary}."),
+        format!("تم تحديث إعدادات شريط التطبيقات: {summary}."),
+    )
+}
+
+pub fn screen_saver_started(ar: bool) -> String {
+    msg(
+        ar,
+        "Started the screen saver.".to_string(),
+        "تم تشغيل شاشة التوقف.".to_string(),
+    )
+}
+
+pub fn opened_settings_pane(ar: bool, pane: &str) -> String {
+    msg(
+        ar,
+        format!("Opened System Settings: {pane}."),
+        format!("تم فتح إعدادات النظام لقسم {pane}."),
+    )
+}
+
+pub fn wifi_connected(ar: bool, ssid: &str) -> String {
+    msg(
+        ar,
+        format!("Connected to Wi-Fi network {ssid}."),
+        format!("تم الاتصال بشبكة الواي فاي {ssid}."),
+    )
+}
+
+pub fn vpn_changed(ar: bool, name: &str, connected: bool) -> String {
+    if connected {
+        msg(
+            ar,
+            format!("Connecting VPN '{name}'."),
+            format!("تم بدء الاتصال بالشبكة الخاصة '{name}'."),
+        )
+    } else {
+        msg(
+            ar,
+            format!("Disconnected VPN '{name}'."),
+            format!("تم قطع الاتصال بالشبكة الخاصة '{name}'."),
+        )
+    }
+}
+
+pub fn string_list(ar: bool, empty_en: &str, empty_ar: &str, prefix_en: &str, prefix_ar: &str, items: &[String]) -> String {
+    if items.is_empty() {
+        return msg(ar, empty_en.to_string(), empty_ar.to_string());
+    }
+    let joined = items.iter().take(12).cloned().collect::<Vec<_>>().join(", ");
+    msg(
+        ar,
+        format!("{prefix_en}: {joined}."),
+        format!("{prefix_ar}: {joined}."),
+    )
+}
+
+pub fn volume_state(ar: bool, state: &AudioVolumeState) -> String {
+    if ar {
+        let mute_ar = if state.muted { "مكتوم" } else { "غير مكتوم" };
+        format!("مستوى الصوت {}% ({mute_ar}).", state.output_volume)
+    } else {
+        let mute_en = if state.muted { "muted" } else { "unmuted" };
+        format!("Volume is {}% ({mute_en}).", state.output_volume)
+    }
+}
+
+pub fn volume_set(ar: bool, vol: u8) -> String {
+    msg(
+        ar,
+        format!("Volume set to {vol}%."),
+        format!("تم ضبط مستوى الصوت على {vol}%."),
+    )
+}
+
+pub fn mic_volume_set(ar: bool, vol: u8) -> String {
+    msg(
+        ar,
+        format!("Microphone volume set to {vol}%."),
+        format!("تم ضبط مستوى الميكروفون على {vol}%."),
+    )
+}
+
+pub fn audio_devices(ar: bool, devices: &[AudioDeviceInfo]) -> String {
+    if devices.is_empty() {
+        return msg(
+            ar,
+            "No audio devices found.".to_string(),
+            "لم يتم العثور على أجهزة صوت.".to_string(),
+        );
+    }
+    let names = devices
+        .iter()
+        .take(10)
+        .map(|d| d.name.clone())
+        .collect::<Vec<_>>()
+        .join(", ");
+    msg(
+        ar,
+        format!("Audio devices: {names}."),
+        format!("أجهزة الصوت المتاحة: {names}."),
+    )
+}
+
+pub fn audio_device_switched(ar: bool, name: &str) -> String {
+    msg(
+        ar,
+        format!("Switched audio device to {name}."),
+        format!("تم تبديل جهاز الصوت إلى {name}."),
+    )
+}
+
+pub fn media_done(ar: bool, en_summary: &str, ar_summary: &str) -> String {
+    msg(ar, en_summary.to_string(), ar_summary.to_string())
+}
+
+pub fn spoke_text(ar: bool) -> String {
+    msg(
+        ar,
+        "Spoke the requested text aloud.".to_string(),
+        "تم نطق النص المطلوب.".to_string(),
+    )
+}
+
+pub fn played_sound(ar: bool, path: &str) -> String {
+    msg(
+        ar,
+        format!("Played audio file {path}."),
+        format!("تم تشغيل الملف الصوتي {path}."),
+    )
+}
+
+pub fn screenshot_saved(ar: bool, dest: &str) -> String {
+    if dest == "clipboard" {
+        msg(
+            ar,
+            "Captured screenshot to clipboard.".to_string(),
+            "تم التقاط لقطة الشاشة وحفظها في الحافظة.".to_string(),
+        )
+    } else {
+        msg(
+            ar,
+            format!("Saved screenshot to {dest}."),
+            format!("تم حفظ لقطة الشاشة في {dest}."),
+        )
+    }
+}
+
+pub fn events_listed(ar: bool, events: &[CalendarEventInfo]) -> String {
+    if events.is_empty() {
+        return msg(
+            ar,
+            "No upcoming events found.".to_string(),
+            "لا توجد مواعيد مطابقة.".to_string(),
+        );
+    }
+    let summary = events
+        .iter()
+        .take(10)
+        .map(|e| format!("{} ({})", e.title, e.calendar))
+        .collect::<Vec<_>>()
+        .join(", ");
+    msg(
+        ar,
+        format!("Found {} events: {summary}.", events.len()),
+        format!("تم العثور على {} مواعيد: {summary}.", events.len()),
+    )
+}
+
+pub fn event_created(ar: bool, ev: &CalendarEventInfo) -> String {
+    msg(
+        ar,
+        format!("Created event '{}' in {}.", ev.title, ev.calendar),
+        format!("تم إنشاء الموعد '{}' في تقويم {}.", ev.title, ev.calendar),
+    )
+}
+
+pub fn reminders_listed(ar: bool, items: &[ReminderInfo]) -> String {
+    if items.is_empty() {
+        return msg(
+            ar,
+            "No reminders found.".to_string(),
+            "لا توجد تذكيرات مطابقة.".to_string(),
+        );
+    }
+    let summary = items
+        .iter()
+        .take(10)
+        .map(|r| r.title.clone())
+        .collect::<Vec<_>>()
+        .join(", ");
+    msg(
+        ar,
+        format!("Found {} reminders: {summary}.", items.len()),
+        format!("تم العثور على {} تذكيرات: {summary}.", items.len()),
+    )
+}
+
+pub fn reminder_created(ar: bool, item: &ReminderInfo) -> String {
+    msg(
+        ar,
+        format!("Created reminder '{}' in {}.", item.title, item.list_name),
+        format!("تم إنشاء التذكير '{}' في قائمة {}.", item.title, item.list_name),
+    )
+}
+
+pub fn item_deleted_or_completed(ar: bool, en: String, ar_text: String) -> String {
+    msg(ar, en, ar_text)
+}
+
+pub fn notes_listed(ar: bool, notes: &[NoteSummary]) -> String {
+    if notes.is_empty() {
+        return msg(
+            ar,
+            "No notes found.".to_string(),
+            "لم يتم العثور على ملاحظات.".to_string(),
+        );
+    }
+    let titles = notes
+        .iter()
+        .take(10)
+        .map(|n| n.title.clone())
+        .collect::<Vec<_>>()
+        .join(", ");
+    msg(
+        ar,
+        format!("Found {} notes: {titles}.", notes.len()),
+        format!("تم العثور على {} ملاحظات: {titles}.", notes.len()),
+    )
+}
+
+pub fn note_read(ar: bool, note: &NoteContent) -> String {
+    let preview: String = note.body.chars().take(240).collect();
+    msg(
+        ar,
+        format!("Note '{}': {preview}", note.title),
+        format!("الملاحظة '{}': {preview}", note.title),
+    )
+}
+
+pub fn contacts_listed(ar: bool, contacts: &[ContactInfo]) -> String {
+    if contacts.is_empty() {
+        return msg(
+            ar,
+            "No matching contacts found.".to_string(),
+            "لم يتم العثور على جهات اتصال مطابقة.".to_string(),
+        );
+    }
+    let summary = contacts
+        .iter()
+        .take(8)
+        .map(|c| {
+            let detail = c
+                .phones
+                .first()
+                .or_else(|| c.emails.first())
+                .map(String::as_str)
+                .unwrap_or("");
+            if detail.is_empty() {
+                c.full_name.clone()
+            } else {
+                format!("{} ({detail})", c.full_name)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    msg(
+        ar,
+        format!("Found {} contacts: {summary}.", contacts.len()),
+        format!("تم العثور على {} جهات اتصال: {summary}.", contacts.len()),
+    )
+}
+
+pub fn emails_listed(ar: bool, emails: &[EmailSummary]) -> String {
+    if emails.is_empty() {
+        return msg(
+            ar,
+            "No matching emails found.".to_string(),
+            "لا توجد رسائل بريد إلكتروني مطابقة.".to_string(),
+        );
+    }
+    let summary = emails
+        .iter()
+        .take(8)
+        .map(|e| format!("{}: {}", e.sender, e.subject))
+        .collect::<Vec<_>>()
+        .join("; ");
+    msg(
+        ar,
+        format!("Found {} emails: {summary}.", emails.len()),
+        format!("تم العثور على {} رسائل بريد: {summary}.", emails.len()),
+    )
+}
+
+pub fn call_placed(ar: bool, recipient: &str, kind: CallKind) -> String {
+    match kind {
+        CallKind::Phone => msg(
+            ar,
+            format!("Calling {recipient}."),
+            format!("جاري الاتصال بـ {recipient}."),
+        ),
+        CallKind::FaceTimeVideo => msg(
+            ar,
+            format!("Starting FaceTime video call with {recipient}."),
+            format!("جاري بدء مكالمة فيديو مع {recipient}."),
+        ),
+        CallKind::FaceTimeAudio => msg(
+            ar,
+            format!("Starting FaceTime audio call with {recipient}."),
+            format!("جاري بدء مكالمة صوتية مع {recipient}."),
+        ),
+    }
 }

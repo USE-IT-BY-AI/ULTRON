@@ -1,6 +1,6 @@
 use super::{
-    dlopen_sym, run_checked_command, run_shortcut_with_input, try_private_with_fallback,
-    FallbackOutcome, OsToolError,
+    dlopen_sym, run_checked_command, run_osascript, run_shortcut_with_input,
+    try_private_with_fallback, FallbackOutcome, OsToolError,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,14 +115,65 @@ impl BluetoothHooks for LiveBluetoothHooks {
     }
 }
 
+pub(crate) trait AirDropHooks: Send + Sync {
+    fn private_set_airdrop(&self, normalized_mode: &str) -> Result<String, OsToolError>;
+    fn public_airdrop_fallback(&self, normalized_mode: &str) -> Result<String, OsToolError>;
+}
+
+#[derive(Default)]
+struct LiveAirDropHooks;
+
+impl AirDropHooks for LiveAirDropHooks {
+    fn private_set_airdrop(&self, normalized_mode: &str) -> Result<String, OsToolError> {
+        run_checked_command(
+            "/usr/bin/defaults",
+            &[
+                "write",
+                "com.apple.sharingd",
+                "DiscoverableMode",
+                "-string",
+                normalized_mode,
+            ],
+            "set AirDrop mode",
+        )?;
+        let _ = run_checked_command("/usr/bin/killall", &["sharingd"], "restart sharingd");
+        Ok(normalized_mode.to_string())
+    }
+
+    fn public_airdrop_fallback(&self, normalized_mode: &str) -> Result<String, OsToolError> {
+        if run_shortcut_with_input("ULTRON AirDrop", normalized_mode).is_ok() {
+            return Ok(normalized_mode.to_string());
+        }
+        if run_osascript(
+            r#"
+open location "x-apple.systempreferences:com.apple.Sharing-Settings.extension"
+tell application "System Settings" to activate
+"#,
+            &[],
+            "open AirDrop settings via AppleScript",
+        )
+        .is_ok()
+        {
+            return Ok(format!(
+                "{normalized_mode} (opened System Settings AirDrop pane)"
+            ));
+        }
+        Err(OsToolError::Execution(
+            "AirDrop toggle failed; install 'ULTRON AirDrop' shortcut or open System Settings > General > AirDrop & Handoff".to_string(),
+        ))
+    }
+}
+
 pub struct MacOsNetworkAdapter {
     bt_hooks: Box<dyn BluetoothHooks>,
+    airdrop_hooks: Box<dyn AirDropHooks>,
 }
 
 impl Default for MacOsNetworkAdapter {
     fn default() -> Self {
         Self {
             bt_hooks: Box::new(LiveBluetoothHooks),
+            airdrop_hooks: Box::new(LiveAirDropHooks),
         }
     }
 }
@@ -130,7 +181,29 @@ impl Default for MacOsNetworkAdapter {
 impl MacOsNetworkAdapter {
     #[cfg(test)]
     fn with_bt_hooks(bt_hooks: Box<dyn BluetoothHooks>) -> Self {
-        Self { bt_hooks }
+        Self {
+            bt_hooks,
+            airdrop_hooks: Box::new(LiveAirDropHooks),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_airdrop_hooks(airdrop_hooks: Box<dyn AirDropHooks>) -> Self {
+        Self {
+            bt_hooks: Box::new(LiveBluetoothHooks),
+            airdrop_hooks,
+        }
+    }
+
+    pub(crate) fn set_airdrop_with_path(
+        &self,
+        mode: &str,
+    ) -> Result<FallbackOutcome<String>, OsToolError> {
+        let normalized = normalize_airdrop_mode(mode)?;
+        try_private_with_fallback(
+            || self.airdrop_hooks.private_set_airdrop(normalized),
+            || self.airdrop_hooks.public_airdrop_fallback(normalized),
+        )
     }
 
     fn validate_arg_value(val: &str, field: &str) -> Result<String, OsToolError> {
@@ -537,14 +610,7 @@ impl NetworkAdapter for MacOsNetworkAdapter {
     }
 
     fn set_airdrop(&self, mode: &str) -> Result<String, OsToolError> {
-        let normalized = normalize_airdrop_mode(mode)?;
-        run_checked_command(
-            "/usr/bin/defaults",
-            &["write", "com.apple.sharingd", "DiscoverableMode", "-string", normalized],
-            "set AirDrop mode",
-        )?;
-        let _ = run_checked_command("/usr/bin/killall", &["sharingd"], "restart sharingd");
-        Ok(normalized.to_string())
+        Ok(self.set_airdrop_with_path(mode)?.value)
     }
 
     fn speed_test(&self) -> Result<SpeedTestResult, OsToolError> {
@@ -590,5 +656,40 @@ mod tests {
         assert!((parsed.download_mbps.unwrap() - 250.0).abs() < 0.01);
         assert!((parsed.upload_mbps.unwrap() - 85.0).abs() < 0.01);
         assert!((parsed.responsiveness_rpm.unwrap() - 420.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn set_airdrop_private_failure_triggers_public_fallback_and_errors_if_both_fail() {
+        struct FailingPrivateAirDropHooks {
+            fail_public: bool,
+        }
+        impl AirDropHooks for FailingPrivateAirDropHooks {
+            fn private_set_airdrop(&self, _normalized_mode: &str) -> Result<String, OsToolError> {
+                Err(OsToolError::Execution("sharingd write failed".to_string()))
+            }
+
+            fn public_airdrop_fallback(&self, normalized_mode: &str) -> Result<String, OsToolError> {
+                if self.fail_public {
+                    Err(OsToolError::Execution("public fallback unavailable".to_string()))
+                } else {
+                    Ok(normalized_mode.to_string())
+                }
+            }
+        }
+
+        let net_fallback = MacOsNetworkAdapter::with_airdrop_hooks(Box::new(
+            FailingPrivateAirDropHooks { fail_public: false },
+        ));
+        let outcome = net_fallback.set_airdrop_with_path("everyone").unwrap();
+        assert_eq!(outcome.path, ExecutionPath::PublicFallback);
+        assert!(outcome.used_fallback);
+        assert_eq!(outcome.value, "Everyone");
+        assert_eq!(net_fallback.set_airdrop("contacts_only").unwrap(), "Contacts Only");
+
+        let net_both_fail = MacOsNetworkAdapter::with_airdrop_hooks(Box::new(
+            FailingPrivateAirDropHooks { fail_public: true },
+        ));
+        let err = net_both_fail.set_airdrop("everyone").unwrap_err();
+        assert!(err.to_string().contains("public fallback unavailable"));
     }
 }

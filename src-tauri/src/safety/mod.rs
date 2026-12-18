@@ -9,15 +9,17 @@ pub(crate) mod cgevent_tap;
 pub(crate) mod iohid;
 
 pub use confirmation::{
-    classify_action_risk, classify_spoken_confirmation_intent, ActionRisk, CategoryLock,
-    CategoryLocks, ConfirmationChannel, ConfirmationGateEngine, DeviceAuthError,
+    classify_action_risk, classify_action_risk_with_custom_keywords,
+    classify_spoken_confirmation_intent, ActionRisk, CategoryLock, CategoryLocks,
+    ConfirmationChannel, ConfirmationGateEngine, CustomKeywordFilter, DeviceAuthError,
     DeviceAuthenticator, GateOutcome, LocalAuthenticationAuthenticator, PendingConfirmation,
     SensitiveActionTarget, SpokenConfirmationIntent, DEFAULT_CONFIRMATION_TIMEOUT,
 };
 pub use ptt::{ConfirmHotkey, HidEventSource};
 
 pub use kill_switch::{
-    GlobalHotkeyRegistrar, KillSwitchMonitor, KillSwitchSource, MainThreadGlobalHotkeyRegistrar,
+    normalize_kill_switch_hotkey, GlobalHotkeyRegistrar, KillSwitchHotkeySpec, KillSwitchMonitor,
+    KillSwitchSource, MainThreadGlobalHotkeyRegistrar, DEFAULT_KILL_SWITCH_HOTKEY,
 };
 pub use override_monitor::{
     generate_session_nonce, InputOverrideConfig, OverrideDecision, PhysicalInputOverrideMonitor,

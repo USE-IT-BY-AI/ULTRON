@@ -20,7 +20,10 @@ use super::system::{
 };
 use super::utilities::{MacOsUtilityAdapter, NotificationRequest, UtilityAdapter};
 use super::windows::{MacOsWindowManager, ScreenRect, SnapPreset, SpacesView, WindowManagerAdapter, WindowTarget};
-use super::{MainThreadRunner, ModifierKey, OsAction, OsExecutor, OsToolError, SimulatedKey};
+use super::{
+    run_checked_command, MainThreadRunner, ModifierKey, OsAction, OsExecutor, OsToolError,
+    SimulatedKey,
+};
 use crate::host::{
     AmbiguousToolPayload, PreparedSensitiveTarget, ToolExecutionOutcome, ToolExecutor,
 };
@@ -30,6 +33,63 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
+
+pub trait UrlOpenerAdapter: Send + Sync {
+    fn open_url(&self, url: &str) -> Result<(), OsToolError>;
+}
+
+#[derive(Default)]
+pub struct MacOsUrlOpener;
+
+impl UrlOpenerAdapter for MacOsUrlOpener {
+    fn open_url(&self, url: &str) -> Result<(), OsToolError> {
+        run_checked_command("/usr/bin/open", &[url], "open URL").map(|_| ())
+    }
+}
+
+fn validate_http_url(raw: &str) -> Result<String, OsToolError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(OsToolError::InvalidInput(
+            "URL cannot be empty or contain whitespace/control characters".to_string(),
+        ));
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let rest = if let Some(r) = lowered.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lowered.strip_prefix("http://") {
+        r
+    } else {
+        return Err(OsToolError::InvalidInput(
+            "only http:// and https:// URLs are supported".to_string(),
+        ));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let host = host_port.split(':').next().unwrap_or("");
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return Err(OsToolError::InvalidInput(format!(
+            "invalid HTTP(S) host in URL '{trimmed}'"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn encode_url_query(query: &str) -> String {
+    let mut encoded = String::with_capacity(query.len());
+    for byte in query.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(*byte as char);
+            }
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(&mut encoded, "%{byte:02X}");
+            }
+        }
+    }
+    encoded
+}
 
 pub struct Tier1ToolExecutor {
     apps: Arc<dyn AppManagerAdapter>,
@@ -43,6 +103,7 @@ pub struct Tier1ToolExecutor {
     media: Arc<dyn MediaAdapter>,
     calendar: Arc<dyn CalendarNotesAdapter>,
     communication: Arc<dyn CommunicationAdapter>,
+    url_opener: Arc<dyn UrlOpenerAdapter>,
 }
 
 impl Tier1ToolExecutor {
@@ -66,6 +127,7 @@ impl Tier1ToolExecutor {
             media: Arc::new(MacOsMediaAdapter::default()),
             calendar: Arc::new(MacOsCalendarNotesAdapter),
             communication: Arc::new(MacOsCommunicationAdapter),
+            url_opener: Arc::new(MacOsUrlOpener),
         }
     }
 
@@ -91,6 +153,12 @@ impl Tier1ToolExecutor {
 
     pub fn with_communication(mut self, communication: Arc<dyn CommunicationAdapter>) -> Self {
         self.communication = communication;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_url_opener(mut self, url_opener: Arc<dyn UrlOpenerAdapter>) -> Self {
+        self.url_opener = url_opener;
         self
     }
 
@@ -154,6 +222,28 @@ impl Tier1ToolExecutor {
             app_name: Self::arg_str(args, "app_name").map(str::to_string),
             window_title: Self::arg_str(args, "window_title").map(str::to_string),
         }
+    }
+
+    fn handle_open_url(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
+        let args = req.arguments.as_ref();
+        if let Some(raw_url) = Self::arg_str(args, "url") {
+            let validated = validate_http_url(raw_url)?;
+            self.url_opener.open_url(&validated)?;
+            return Ok(replies::opened_url(ar, &validated));
+        }
+        if let Some(query) = Self::arg_str(args, "query") {
+            if query.chars().any(char::is_control) {
+                return Err(OsToolError::InvalidInput(
+                    "search query cannot contain control characters".to_string(),
+                ));
+            }
+            let search_url = format!("https://www.google.com/search?q={}", encode_url_query(query));
+            self.url_opener.open_url(&search_url)?;
+            return Ok(replies::searched_web(ar, query));
+        }
+        Err(OsToolError::InvalidInput(
+            "open_url requires a validated 'url' or 'query'".to_string(),
+        ))
     }
 
     fn handle_open_application(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
@@ -1713,7 +1803,7 @@ impl Tier1ToolExecutor {
                 let matches = self.communication.search_contacts(q, limit)?;
                 Ok(replies::contacts_listed(ar, &matches))
             }
-            "create_contact" => {
+            "create" | "create_contact" => {
                 let given_name = Self::arg_str(args, "given_name")
                     .ok_or_else(|| {
                         OsToolError::InvalidInput("given_name is required for create_contact".to_string())
@@ -2169,6 +2259,9 @@ impl ToolExecutor for Tier1ToolExecutor {
                 .map(ToolExecutionOutcome::Executed),
             "send_message" => self.handle_send_message_outcome(request, ar),
             "manage_contacts" => self.handle_manage_contacts_outcome(request, ar),
+            "open_url" => self
+                .handle_open_url(request, ar)
+                .map(ToolExecutionOutcome::Executed),
             other => Err(OsToolError::InvalidInput(format!(
                 "tool '{other}' is not handled by native OS executor"
             ))),
@@ -3803,5 +3896,110 @@ mod tests {
             *files.opened.lock().unwrap(),
             vec!["/Users/owner/Documents/report.pdf"]
         );
+    }
+
+    #[test]
+    fn open_url_validates_urls_builds_google_search_and_localizes_replies() {
+        #[derive(Default)]
+        struct MockUrlOpener {
+            opened: Mutex<Vec<String>>,
+        }
+        impl UrlOpenerAdapter for MockUrlOpener {
+            fn open_url(&self, url: &str) -> Result<(), OsToolError> {
+                self.opened.lock().unwrap().push(url.to_string());
+                Ok(())
+            }
+        }
+
+        let opener = Arc::new(MockUrlOpener::default());
+        let exec = Tier1ToolExecutor::new(
+            Arc::new(MockApps::default()),
+            Arc::new(MockWindows::default()),
+            Arc::new(MockFiles::default()),
+            Arc::new(MockUtilities::default()),
+            None,
+            Arc::new(StaticSecureInput(SecureInputState::Clear)),
+        )
+        .with_communication(Arc::new(MockCommunication))
+        .with_url_opener(opener.clone());
+
+        let out_https = exec
+            .execute(&OsToolRequest {
+                request_id: "u1".into(),
+                tool_name: "open_url".into(),
+                arguments: Some(json!({"url": "https://example.com/docs?v=1"})),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(out_https.contains("https://example.com/docs?v=1"));
+
+        let out_http = exec
+            .execute(&OsToolRequest {
+                request_id: "u1b".into(),
+                tool_name: "open_url".into(),
+                arguments: Some(json!({"url": "http://localhost:3000/health"})),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(out_http.contains("http://localhost:3000/health"));
+
+        let out_query_ar = exec
+            .execute(&OsToolRequest {
+                request_id: "u2".into(),
+                tool_name: "open_url".into(),
+                language: Some("ar".into()),
+                arguments: Some(json!({"query": "weather Cairo & Giza"})),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(out_query_ar.contains("weather Cairo & Giza"));
+        assert!(out_query_ar.contains("تم البحث"));
+
+        let recorded = opener.opened.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                "https://example.com/docs?v=1".to_string(),
+                "http://localhost:3000/health".to_string(),
+                "https://www.google.com/search?q=weather%20Cairo%20%26%20Giza".to_string(),
+            ]
+        );
+
+        // Dangerous schemes, malformed hosts, control chars, or empty arguments must be rejected cleanly
+        for bad_args in [
+            json!({"url": "javascript:alert(1)"}),
+            json!({"url": "file:///etc/passwd"}),
+            json!({"url": "https://"}),
+            json!({"url": "https://.example.com"}),
+            json!({"url": "https://user@"}),
+            json!({"url": "https://example.com/with space"}),
+            json!({"url": "https://example.com/\x07"}),
+            json!({"query": "bad\x00query"}),
+            json!({}),
+        ] {
+            assert!(
+                exec.execute(&OsToolRequest {
+                    request_id: "bad".into(),
+                    tool_name: "open_url".into(),
+                    arguments: Some(bad_args.clone()),
+                    ..Default::default()
+                })
+                .is_err(),
+                "expected error for {bad_args}"
+            );
+        }
+        assert_eq!(opener.opened.lock().unwrap().len(), 3);
+
+        // manage_contacts 'create' alias executes create_contact cleanly
+        let created_out = exec
+            .execute(&OsToolRequest {
+                request_id: "c-create".into(),
+                tool_name: "manage_contacts".into(),
+                operation: Some("create".into()),
+                arguments: Some(json!({"operation": "create", "given_name": "Alice"})),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(created_out.contains("Alice"));
     }
 }

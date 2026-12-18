@@ -1,4 +1,4 @@
-use super::kill_switch::MACOS_VIRTUAL_KEY_ESCAPE;
+use super::kill_switch::{KillSwitchMonitor, MACOS_VIRTUAL_KEY_ESCAPE};
 use super::override_monitor::{TapInputEvent, TapInputKind};
 use super::ptt::SafetyError;
 use objc2_core_foundation::{
@@ -19,6 +19,7 @@ pub type TapEventHandler = Arc<dyn Fn(TapInputEvent) + Send + Sync>;
 struct TapContext {
     tx: mpsc::Sender<TapInputEvent>,
     mach_port_ptr: *const CFMachPort,
+    kill_switch: Option<KillSwitchMonitor>,
 }
 
 const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
@@ -71,10 +72,21 @@ unsafe extern "C-unwind" fn cg_event_tap_callback(
     let kind = if event_type == CGEventType::KeyDown {
         let keycode = CGEvent::integer_value_field(Some(ev_ref), CGEventField::KeyboardEventKeycode);
         let flags = CGEvent::flags(Some(ev_ref));
-        if keycode == MACOS_VIRTUAL_KEY_ESCAPE
-            && flags.contains(CGEventFlags::MaskCommand)
-            && flags.contains(CGEventFlags::MaskShift)
-        {
+        let is_kill_switch = match ctx.kill_switch {
+            Some(ref ks) => ks.matches_cgevent_chord(
+                keycode,
+                flags.contains(CGEventFlags::MaskCommand),
+                flags.contains(CGEventFlags::MaskControl),
+                flags.contains(CGEventFlags::MaskAlternate),
+                flags.contains(CGEventFlags::MaskShift),
+            ),
+            None => {
+                keycode == MACOS_VIRTUAL_KEY_ESCAPE
+                    && flags.contains(CGEventFlags::MaskCommand)
+                    && flags.contains(CGEventFlags::MaskShift)
+            }
+        };
+        if is_kill_switch {
             TapInputKind::KillSwitchChord
         } else {
             TapInputKind::KeyDown
@@ -116,7 +128,10 @@ pub struct MacOsCgEventTapHandle {
 }
 
 impl MacOsCgEventTapHandle {
-    pub fn start(on_event: TapEventHandler) -> Result<Self, SafetyError> {
+    pub fn start_with_kill_switch(
+        kill_switch: Option<KillSwitchMonitor>,
+        on_event: TapEventHandler,
+    ) -> Result<Self, SafetyError> {
         let (event_tx, event_rx) = mpsc::channel::<TapInputEvent>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<SendRunLoop, SafetyError>>();
         let stopped = Arc::new(AtomicBool::new(false));
@@ -128,6 +143,7 @@ impl MacOsCgEventTapHandle {
                 let mut ctx = Box::new(TapContext {
                     tx: event_tx,
                     mach_port_ptr: std::ptr::null(),
+                    kill_switch,
                 });
                 let ctx_ptr: *mut TapContext = &mut *ctx;
 

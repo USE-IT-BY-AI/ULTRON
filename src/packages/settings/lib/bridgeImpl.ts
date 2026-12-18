@@ -15,6 +15,7 @@ import {
   sanitizeSafetySettingsSnapshot,
   sanitizeSnapshot,
   sanitizeVoiceprintSnapshot,
+  validateSafetySettings,
   validateSlots,
   validateSpeech,
 } from "./model.ts";
@@ -147,9 +148,14 @@ export function buildSettingsClient(
     },
 
     async updateSafetySettings(safety) {
-      const sanitized = sanitizeSafetySettingsSnapshot(safety);
+      const check = validateSafetySettings(safety);
+      if (!check.valid || !check.normalized) {
+        throw new Error(
+          check.error ?? "Invalid safety settings configuration."
+        );
+      }
       const raw = await invokeFn("update_safety_settings", {
-        safety: sanitized,
+        safety: check.normalized,
       });
       return sanitizeSafetySettingsSnapshot(raw);
     },

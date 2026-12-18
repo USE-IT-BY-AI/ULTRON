@@ -1,4 +1,5 @@
 import {
+  createDefaultSafetySettingsSnapshot,
   createDefaultSettingsSnapshot,
   getApiKeyProviders,
   getSupportedProviders,
@@ -6,6 +7,7 @@ import {
   getSupportedTtsProviders,
   isProviderKeyConfigured,
   validateDualSlots,
+  validateSafetySettingsConfig,
   validateSlotConfig,
   validateSpeechConfig,
   type LlmSlotConfig,
@@ -371,6 +373,7 @@ export async function runSettingsTests(): Promise<void> {
   );
 
   const updatedSafety = await safetyClient.updateSafetySettings({
+    ...loadedSafety,
     category_locks: {
       ...loadedSafety.category_locks,
       file_deletion: true,
@@ -599,5 +602,167 @@ export async function runSettingsTests(): Promise<void> {
     workspace.getState().page.total_count,
     0,
     "Audit Log is empty after full Owner purge"
+  );
+
+  // 8. Safety customization defaults, validation, normalization, and IPC bridge serialization
+  const defaultSafety = createDefaultSafetySettingsSnapshot();
+  assertEqual(
+    defaultSafety.custom_sensitive_keywords.length,
+    0,
+    "default safety custom keywords start empty"
+  );
+  assertEqual(
+    defaultSafety.standard_threshold,
+    0.6,
+    "default standard threshold"
+  );
+  assertEqual(defaultSafety.strict_threshold, 0.75, "default strict threshold");
+  assertEqual(
+    defaultSafety.kill_switch_hotkey,
+    "Cmd+Shift+Escape",
+    "default kill switch hotkey"
+  );
+
+  const validSafety = validateSafetySettingsConfig({
+    ...defaultSafety,
+    custom_sensitive_keywords: [
+      "  Production Deploy ",
+      "wire transfer",
+      "production deploy",
+      "",
+    ],
+    standard_threshold: 0.55,
+    strict_threshold: 0.85,
+    kill_switch_hotkey: "opt + control + k",
+  });
+  assertEqual(validSafety.valid, true, "valid custom safety settings pass");
+  assertEqual(
+    validSafety.normalized?.custom_sensitive_keywords.join(","),
+    "production deploy,wire transfer",
+    "normalizes and deduplicates custom sensitive keywords"
+  );
+  assertEqual(
+    validSafety.normalized?.kill_switch_hotkey,
+    "Ctrl+Alt+K",
+    "normalizes kill switch hotkey canonically"
+  );
+
+  assertEqual(
+    validateSafetySettingsConfig({ ...defaultSafety, standard_threshold: 0.35 })
+      .valid,
+    false,
+    "rejects standard threshold below 0.40"
+  );
+  assertEqual(
+    validateSafetySettingsConfig({
+      ...defaultSafety,
+      standard_threshold: 0.8,
+      strict_threshold: 0.7,
+    }).valid,
+    false,
+    "rejects standard > strict threshold"
+  );
+  assertEqual(
+    validateSafetySettingsConfig({
+      ...defaultSafety,
+      kill_switch_hotkey: "Escape",
+    }).valid,
+    false,
+    "rejects kill switch hotkey without modifier"
+  );
+  assertEqual(
+    validateSafetySettingsConfig({
+      ...defaultSafety,
+      kill_switch_hotkey: "Cmd+Bogus",
+    }).valid,
+    false,
+    "rejects unsupported kill switch key"
+  );
+  assertEqual(
+    validateSafetySettingsConfig({
+      ...defaultSafety,
+      custom_sensitive_keywords: ["bad\u0007keyword"],
+    }).valid,
+    false,
+    "rejects control characters in custom sensitive keywords"
+  );
+
+  // Sanitization falls back cleanly when persisted fields are invalid or legacy
+  const fallbackClient = createSettingsClient(
+    async <T>() =>
+      ({
+        category_locks: { file_deletion: true },
+        touch_id_enabled: true,
+        custom_sensitive_keywords: ["  Deploy ", 42, "deploy"],
+        standard_threshold: 0.99,
+        strict_threshold: 0.4,
+        kill_switch_hotkey: "Escape",
+      }) as T
+  );
+  const sanitizedSafety = await fallbackClient.getSafetySettings();
+  assertEqual(
+    sanitizedSafety.category_locks.file_deletion,
+    true,
+    "keeps valid lock"
+  );
+  assertEqual(
+    sanitizedSafety.custom_sensitive_keywords.join(","),
+    "deploy",
+    "normalizes mixed keyword entries on sanitize"
+  );
+  assertEqual(
+    sanitizedSafety.standard_threshold,
+    0.6,
+    "resets invalid standard threshold"
+  );
+  assertEqual(
+    sanitizedSafety.strict_threshold,
+    0.75,
+    "resets invalid strict threshold"
+  );
+  assertEqual(
+    sanitizedSafety.kill_switch_hotkey,
+    "Cmd+Shift+Escape",
+    "resets invalid hotkey on sanitize"
+  );
+
+  const bridgeCalls: Array<{ cmd: string; args?: Record<string, unknown> }> =
+    [];
+  const customSafetyClient = createSettingsClient(
+    async <T>(cmd: string, args?: Record<string, unknown>) => {
+      bridgeCalls.push({ cmd, args });
+      return (args?.safety ?? defaultSafety) as T;
+    }
+  );
+  const savedSafety = await customSafetyClient.updateSafetySettings({
+    ...defaultSafety,
+    custom_sensitive_keywords: ["  Secret Key  "],
+    standard_threshold: 0.55,
+    strict_threshold: 0.8,
+    kill_switch_hotkey: "shift+cmd+esc",
+  });
+  assertEqual(
+    savedSafety.kill_switch_hotkey,
+    "Cmd+Shift+Escape",
+    "bridge saves normalized hotkey"
+  );
+  assertEqual(
+    bridgeCalls[0]?.cmd,
+    "update_safety_settings",
+    "invokes update_safety_settings"
+  );
+
+  let bridgeRejected = false;
+  try {
+    await customSafetyClient.updateSafetySettings({
+      ...defaultSafety,
+      kill_switch_hotkey: "Escape",
+    });
+  } catch {
+    bridgeRejected = true;
+  }
+  assertTrue(
+    bridgeRejected,
+    "bridge rejects invalid safety settings before invoking backend"
   );
 }

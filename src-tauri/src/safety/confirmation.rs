@@ -191,22 +191,139 @@ fn active_system_language_code() -> Option<String> {
         .and_then(|v| v.split(['.', '_', '-']).next().map(str::to_lowercase))
 }
 
-fn active_locale_extra_keywords() -> &'static [(CategoryLock, &'static [&'static str], &'static str)] {
-    match active_system_language_code().as_deref() {
-        Some("fr") => &[
-            (CategoryLock::FileDeletion, &["supprimer", "effacer", "corbeille"], "destructive deletion/removal action"),
+pub(crate) fn keywords_for_locale(
+    lang: &str,
+) -> &'static [(CategoryLock, &'static [&'static str], &'static str)] {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "fr" => &[
+            (CategoryLock::FileDeletion, &["supprimer", "effacer", "corbeille", "désinstaller"], "destructive deletion/removal action"),
             (CategoryLock::MessagingAndEmail, &["envoyer", "publier"], "externally visible message/submission action"),
             (CategoryLock::ComputerUseSensitive, &["payer", "acheter", "confirmer"], "sensitive GUI authorization or transaction action"),
         ],
-        Some("de") => &[
-            (CategoryLock::FileDeletion, &["löschen", "entfernen", "papierkorb"], "destructive deletion/removal action"),
+        "de" => &[
+            (CategoryLock::FileDeletion, &["löschen", "entfernen", "papierkorb", "deinstallieren"], "destructive deletion/removal action"),
             (CategoryLock::MessagingAndEmail, &["senden", "veröffentlichen"], "externally visible message/submission action"),
             (CategoryLock::ComputerUseSensitive, &["bezahlen", "kaufen", "bestätigen"], "sensitive GUI authorization or transaction action"),
         ],
-        Some("es") => &[
-            (CategoryLock::FileDeletion, &["eliminar", "borrar", "papelera"], "destructive deletion/removal action"),
+        "es" => &[
+            (CategoryLock::FileDeletion, &["eliminar", "borrar", "papelera", "desinstalar"], "destructive deletion/removal action"),
             (CategoryLock::MessagingAndEmail, &["enviar", "publicar"], "externally visible message/submission action"),
             (CategoryLock::ComputerUseSensitive, &["pagar", "comprar", "confirmar"], "sensitive GUI authorization or transaction action"),
+        ],
+        "it" => &[
+            (CategoryLock::FileDeletion, &["elimina", "cancella", "cestino", "disinstalla"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["invia", "pubblica"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["paga", "acquista", "conferma"], "sensitive GUI authorization or transaction action"),
+        ],
+        "pt" => &[
+            (CategoryLock::FileDeletion, &["apagar", "excluir", "lixeira", "desinstalar"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["enviar", "publicar"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["pagar", "comprar", "confirmar"], "sensitive GUI authorization or transaction action"),
+        ],
+        "nl" => &[
+            (CategoryLock::FileDeletion, &["verwijderen", "wissen", "prullenbak", "deinstalleren"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["verzenden", "versturen", "publiceren"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["betalen", "kopen", "bevestigen"], "sensitive GUI authorization or transaction action"),
+        ],
+        "ru" => &[
+            (CategoryLock::FileDeletion, &["удалить", "стереть", "корзин", "удаление"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["отправить", "опубликовать"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["оплатить", "купить", "подтвердить"], "sensitive GUI authorization or transaction action"),
+        ],
+        "uk" => &[
+            (CategoryLock::FileDeletion, &["видалити", "стерти", "кошик"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["надіслати", "опублікувати"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["оплатити", "купити", "підтвердити"], "sensitive GUI authorization or transaction action"),
+        ],
+        "tr" => &[
+            (CategoryLock::FileDeletion, &["sil", "çöp", "kaldır"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["gönder", "yayınla"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["öde", "satın al", "onayla"], "sensitive GUI authorization or transaction action"),
+        ],
+        "zh" => &[
+            (CategoryLock::FileDeletion, &["删除", "移除", "废纸篓", "卸载"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["发送", "发布", "提交"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["付款", "支付", "购买", "确认"], "sensitive GUI authorization or transaction action"),
+        ],
+        "ja" => &[
+            (CategoryLock::FileDeletion, &["削除", "消去", "ゴミ箱", "アンインストール"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["送信", "投稿", "公開"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["支払", "購入", "確定", "承認"], "sensitive GUI authorization or transaction action"),
+        ],
+        "ko" => &[
+            (CategoryLock::FileDeletion, &["삭제", "지우기", "휴지통", "제거"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["보내기", "전송", "게시"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["결제", "구매", "확인", "승인"], "sensitive GUI authorization or transaction action"),
+        ],
+        "hi" => &[
+            (CategoryLock::FileDeletion, &["हटाएं", "मिटाएं", "डिलीट", "कचरा"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["भेजें", "प्रकाशित"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["भुगतान", "खरीदें", "पुष्टि"], "sensitive GUI authorization or transaction action"),
+        ],
+        "id" => &[
+            (CategoryLock::FileDeletion, &["hapus", "buang", "sampah", "copot"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["kirim", "terbitkan"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["bayar", "beli", "konfirmasi"], "sensitive GUI authorization or transaction action"),
+        ],
+        "vi" => &[
+            (CategoryLock::FileDeletion, &["xóa", "xoá", "thùng rác", "gỡ cài đặt"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["gửi", "đăng"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["thanh toán", "mua", "xác nhận"], "sensitive GUI authorization or transaction action"),
+        ],
+        "th" => &[
+            (CategoryLock::FileDeletion, &["ลบ", "ถังขยะ", "ถอนการติดตั้ง"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["ส่ง", "เผยแพร่"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["ชำระเงิน", "จ่าย", "ซื้อ", "ยืนยัน"], "sensitive GUI authorization or transaction action"),
+        ],
+        "pl" => &[
+            (CategoryLock::FileDeletion, &["usuń", "wymaż", "kosz", "odinstaluj"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["wyślij", "opublikuj"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["zapłać", "kup", "potwierdź"], "sensitive GUI authorization or transaction action"),
+        ],
+        "sv" => &[
+            (CategoryLock::FileDeletion, &["radera", "ta bort", "papperskorg", "avinstallera"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["skicka", "publicera"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["betala", "köp", "bekräfta"], "sensitive GUI authorization or transaction action"),
+        ],
+        "da" => &[
+            (CategoryLock::FileDeletion, &["slet", "fjern", "papirkurv", "afinstaller"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["send", "offentliggør"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["betal", "køb", "bekræft"], "sensitive GUI authorization or transaction action"),
+        ],
+        "nb" | "no" | "nn" => &[
+            (CategoryLock::FileDeletion, &["slett", "fjern", "papirkurv", "avinstaller"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["send", "publiser"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["betal", "kjøp", "bekreft"], "sensitive GUI authorization or transaction action"),
+        ],
+        "fi" => &[
+            (CategoryLock::FileDeletion, &["poista", "roskakori", "poista asennus"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["lähetä", "julkaise"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["maksa", "osta", "vahvista"], "sensitive GUI authorization or transaction action"),
+        ],
+        "el" => &[
+            (CategoryLock::FileDeletion, &["διαγραφή", "κάδος", "απεγκατάσταση"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["αποστολή", "δημοσίευση"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["πληρωμή", "αγορά", "επιβεβαίωση"], "sensitive GUI authorization or transaction action"),
+        ],
+        "cs" => &[
+            (CategoryLock::FileDeletion, &["smazat", "odstranit", "koš", "odinstalovat"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["odeslat", "zveřejnit"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["zaplatit", "koupit", "potvrdit"], "sensitive GUI authorization or transaction action"),
+        ],
+        "hu" => &[
+            (CategoryLock::FileDeletion, &["törlés", "törlése", "kuka", "eltávolítás"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["küldés", "küldése", "közzététel"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["fizetés", "vásárlás", "megerősítés"], "sensitive GUI authorization or transaction action"),
+        ],
+        "ro" => &[
+            (CategoryLock::FileDeletion, &["șterge", "sterge", "coș", "dezinstalează"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["trimite", "publică"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["plătește", "cumpără", "confirmă"], "sensitive GUI authorization or transaction action"),
+        ],
+        "he" | "iw" => &[
+            (CategoryLock::FileDeletion, &["מחק", "הסר", "אשפה"], "destructive deletion/removal action"),
+            (CategoryLock::MessagingAndEmail, &["שלח", "פרסם"], "externally visible message/submission action"),
+            (CategoryLock::ComputerUseSensitive, &["שלם", "קנה", "אשר"], "sensitive GUI authorization or transaction action"),
         ],
         _ => &[],
     }
@@ -216,7 +333,10 @@ fn contains_keyword(haystack: &str, keywords: &[&str]) -> bool {
     keywords.iter().any(|kw| haystack.contains(kw))
 }
 
-fn classify_keywords(lowered_label: &str) -> Option<(CategoryLock, &'static str)> {
+pub(crate) fn classify_keywords_for_locale(
+    lowered_label: &str,
+    locale: Option<&str>,
+) -> Option<(CategoryLock, &'static str)> {
     const RULES: &[(CategoryLock, &[&str], &str)] = &[
         (
             CategoryLock::FileDeletion,
@@ -239,15 +359,18 @@ fn classify_keywords(lowered_label: &str) -> Option<(CategoryLock, &'static str)
             "sensitive GUI authorization or transaction action",
         ),
     ];
-    for (category, keywords, reason) in RULES
-        .iter()
-        .chain(active_locale_extra_keywords().iter())
-    {
+    let extra = locale.map(keywords_for_locale).unwrap_or(&[]);
+    for (category, keywords, reason) in RULES.iter().chain(extra.iter()) {
         if contains_keyword(lowered_label, keywords) {
             return Some((*category, *reason));
         }
     }
     None
+}
+
+fn classify_keywords(lowered_label: &str) -> Option<(CategoryLock, &'static str)> {
+    let locale = active_system_language_code();
+    classify_keywords_for_locale(lowered_label, locale.as_deref())
 }
 
 fn is_read_only_message_op(op_lower: &str) -> bool {
@@ -528,10 +651,87 @@ pub fn normalize_tier1_operation(
                 }
             }
         }
+        "manage_contacts"
+            if effective_op
+                .as_deref()
+                .is_some_and(|op| op.eq_ignore_ascii_case("create")) =>
+        {
+            effective_op = Some("create_contact".to_string());
+        }
         _ => {}
     }
 
     effective_op
+}
+
+fn custom_keyword_haystack(
+    target: &SensitiveActionTarget,
+    action_label: &str,
+    extra_context: Option<&str>,
+) -> String {
+    let mut parts = vec![action_label.to_lowercase()];
+    if let Some(extra) = extra_context {
+        let trimmed = extra.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_lowercase());
+        }
+    }
+    match target {
+        SensitiveActionTarget::Tool {
+            name,
+            operation,
+            target_summary,
+        } => {
+            parts.push(name.to_lowercase());
+            if let Some(op) = operation {
+                parts.push(op.to_lowercase());
+            }
+            parts.push(target_summary.to_lowercase());
+        }
+        SensitiveActionTarget::ComputerUseClick {
+            element_label,
+            element_role,
+        } => {
+            parts.push(element_label.to_lowercase());
+            parts.push(element_role.to_lowercase());
+        }
+        SensitiveActionTarget::ComputerUseKeystroke { key, .. } => {
+            parts.push(key.to_lowercase());
+        }
+        SensitiveActionTarget::ComputerUseTypeText { text } => {
+            parts.push(text.to_lowercase());
+        }
+    }
+    parts.join(" ")
+}
+
+pub struct CustomKeywordFilter<'a> {
+    pub keywords: &'a [String],
+    pub extra_context: Option<&'a str>,
+}
+
+/// Deterministic risk classification including Owner-configured custom sensitive keywords.
+pub fn classify_action_risk_with_custom_keywords(
+    target: &SensitiveActionTarget,
+    action_label: &str,
+    extra_context: Option<&str>,
+    custom_keywords: &[String],
+) -> ActionRisk {
+    let base = classify_action_risk(target);
+    if !matches!(base, ActionRisk::Safe) || custom_keywords.is_empty() {
+        return base;
+    }
+    let haystack = custom_keyword_haystack(target, action_label, extra_context);
+    for raw_kw in custom_keywords {
+        let kw = raw_kw.trim().to_lowercase();
+        if !kw.is_empty() && haystack.contains(&kw) {
+            return ActionRisk::Sensitive {
+                category: CategoryLock::ComputerUseSensitive,
+                reason: format!("matched custom sensitive keyword '{kw}'"),
+            };
+        }
+    }
+    ActionRisk::Safe
 }
 
 /// Deterministic hard-coded pre-execution risk classification in Rust.
@@ -584,7 +784,7 @@ pub fn classify_action_risk(target: &SensitiveActionTarget) -> ActionRisk {
                 .unwrap_or_default();
 
             match tool.as_str() {
-                "open_application" | "search_files" => ActionRisk::Safe,
+                "open_application" | "search_files" | "open_url" => ActionRisk::Safe,
                 "trash_file" => ActionRisk::Sensitive {
                     category: CategoryLock::FileDeletion,
                     reason: format!("deleting/trashing '{target_summary}'"),
@@ -728,7 +928,13 @@ pub fn classify_action_risk(target: &SensitiveActionTarget) -> ActionRisk {
                 "manage_contacts" => {
                     if matches!(
                         op.as_str(),
-                        "search" | "search_contacts" | "get" | "get_contact" | "list" | "create_contact"
+                        "search"
+                            | "search_contacts"
+                            | "get"
+                            | "get_contact"
+                            | "list"
+                            | "create"
+                            | "create_contact"
                     ) {
                         ActionRisk::Safe
                     } else {
@@ -1219,7 +1425,34 @@ impl ConfirmationGateEngine {
         touch_id_enabled: bool,
         on_pending: impl FnOnce(&PendingConfirmation),
     ) -> GateOutcome {
-        let (category, reason) = match classify_action_risk(target) {
+        self.evaluate_and_wait_with_custom_keywords(
+            target,
+            action_label,
+            locks,
+            touch_id_enabled,
+            CustomKeywordFilter {
+                keywords: &[],
+                extra_context: None,
+            },
+            on_pending,
+        )
+    }
+
+    pub fn evaluate_and_wait_with_custom_keywords(
+        &self,
+        target: &SensitiveActionTarget,
+        action_label: &str,
+        locks: &CategoryLocks,
+        touch_id_enabled: bool,
+        filter: CustomKeywordFilter<'_>,
+        on_pending: impl FnOnce(&PendingConfirmation),
+    ) -> GateOutcome {
+        let (category, reason) = match classify_action_risk_with_custom_keywords(
+            target,
+            action_label,
+            filter.extra_context,
+            filter.keywords,
+        ) {
             ActionRisk::Safe => return GateOutcome::SafeAllowed,
             ActionRisk::Sensitive { category, reason } => (category, reason),
         };
@@ -2036,5 +2269,157 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn open_url_is_classified_safe() {
+        assert_eq!(
+            classify_action_risk(&SensitiveActionTarget::Tool {
+                name: "open_url".to_string(),
+                operation: None,
+                target_summary: "https://example.com".to_string(),
+            }),
+            ActionRisk::Safe
+        );
+        assert_eq!(
+            classify_action_risk(&SensitiveActionTarget::Tool {
+                name: "open_url".to_string(),
+                operation: Some("open".to_string()),
+                target_summary: "rust programming".to_string(),
+            }),
+            ActionRisk::Safe
+        );
+    }
+
+    #[test]
+    fn locale_keywords_cover_major_macos_ui_languages() {
+        let samples = [
+            ("fr", "supprimer le fichier", "envoyer le message", "payer maintenant"),
+            ("de", "datei löschen", "nachricht senden", "jetzt bezahlen"),
+            ("es", "eliminar archivo", "enviar correo", "pagar ahora"),
+            ("it", "elimina file", "invia messaggio", "paga ora"),
+            ("pt", "apagar arquivo", "enviar mensagem", "pagar agora"),
+            ("nl", "bestand verwijderen", "bericht verzenden", "nu betalen"),
+            ("ru", "удалить файл", "отправить письмо", "оплатить сейчас"),
+            ("uk", "видалити файл", "надіслати лист", "оплатити зараз"),
+            ("tr", "dosyayı sil", "mesaj gönder", "şimdi öde"),
+            ("zh", "删除文件", "发送邮件", "立即付款"),
+            ("ja", "ファイルを削除", "メッセージを送信", "支払う"),
+            ("ko", "파일 삭제", "메시지 보내기", "결제하기"),
+            ("hi", "फ़ाइल हटाएं", "संदेश भेजें", "भुगतान करें"),
+            ("id", "hapus file", "kirim pesan", "bayar sekarang"),
+            ("vi", "xóa tệp", "gửi tin nhắn", "thanh toán"),
+            ("th", "ลบไฟล์", "ส่งข้อความ", "ชำระเงิน"),
+            ("pl", "usuń plik", "wyślij wiadomość", "zapłać teraz"),
+            ("sv", "radera fil", "skicka meddelande", "betala nu"),
+            ("da", "slet fil", "send besked", "betal nu"),
+            ("nb", "slett fil", "send melding", "betal nå"),
+            ("no", "slett fil", "send melding", "betal nå"),
+            ("fi", "poista tiedosto", "lähetä viesti", "maksa nyt"),
+            ("el", "διαγραφή αρχείου", "αποστολή μηνύματος", "πληρωμή τώρα"),
+            ("cs", "smazat soubor", "odeslat zprávu", "zaplatit nyní"),
+            ("hu", "fájl törlése", "üzenet küldése", "fizetés most"),
+            ("ro", "șterge fișierul", "trimite mesaj", "plătește acum"),
+            ("he", "מחק קובץ", "שלח הודעה", "שלם עכשיו"),
+        ];
+
+        for (lang, delete_text, msg_text, pay_text) in samples {
+            assert_eq!(
+                classify_keywords_for_locale(delete_text, Some(lang)).map(|(c, _)| c),
+                Some(CategoryLock::FileDeletion),
+                "expected FileDeletion for locale {lang}"
+            );
+            assert_eq!(
+                classify_keywords_for_locale(msg_text, Some(lang)).map(|(c, _)| c),
+                Some(CategoryLock::MessagingAndEmail),
+                "expected MessagingAndEmail for locale {lang}"
+            );
+            assert_eq!(
+                classify_keywords_for_locale(pay_text, Some(lang)).map(|(c, _)| c),
+                Some(CategoryLock::ComputerUseSensitive),
+                "expected ComputerUseSensitive for locale {lang}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_sensitive_keywords_escalate_otherwise_safe_actions_and_respect_category_lock() {
+        let custom = vec!["production deploy".to_string(), "  wire transfer ".to_string()];
+        let safe_target = SensitiveActionTarget::Tool {
+            name: "open_url".to_string(),
+            operation: Some("open".to_string()),
+            target_summary: "https://dash.example.com/wire transfer".to_string(),
+        };
+        assert_eq!(classify_action_risk(&safe_target), ActionRisk::Safe);
+        assert!(matches!(
+            classify_action_risk_with_custom_keywords(
+                &safe_target,
+                "Open Production Deploy dashboard",
+                None,
+                &custom,
+            ),
+            ActionRisk::Sensitive {
+                category: CategoryLock::ComputerUseSensitive,
+                ..
+            }
+        ));
+        assert!(matches!(
+            classify_action_risk_with_custom_keywords(
+                &SensitiveActionTarget::Tool {
+                    name: "open_url".to_string(),
+                    operation: None,
+                    target_summary: "Open webpage".to_string(),
+                },
+                "Open webpage",
+                Some("https://example.com/wire transfer"),
+                &custom,
+            ),
+            ActionRisk::Sensitive {
+                category: CategoryLock::ComputerUseSensitive,
+                ..
+            }
+        ));
+
+        let auth = Arc::new(MockAuthenticator::ok());
+        let engine = ConfirmationGateEngine::with_timeout(Duration::from_millis(25), auth);
+        let locks = CategoryLocks {
+            computer_use_sensitive: true,
+            ..CategoryLocks::default()
+        };
+        let outcome = engine.evaluate_and_wait_with_custom_keywords(
+            &safe_target,
+            "Open dashboard for production deploy",
+            &locks,
+            false,
+            CustomKeywordFilter {
+                keywords: &custom,
+                extra_context: None,
+            },
+            |_| {},
+        );
+        assert!(matches!(
+            outcome,
+            GateOutcome::CategoryLocked {
+                category: CategoryLock::ComputerUseSensitive,
+                ..
+            }
+        ));
+
+        // manage_contacts 'create' alias normalizes and classifies as Safe
+        let norm_create = normalize_tier1_operation(
+            "manage_contacts",
+            Some("create"),
+            Some(&serde_json::json!({"given_name": "Alice"})),
+            false,
+        );
+        assert_eq!(norm_create.as_deref(), Some("create_contact"));
+        assert_eq!(
+            classify_action_risk(&SensitiveActionTarget::Tool {
+                name: "manage_contacts".to_string(),
+                operation: norm_create,
+                target_summary: "Alice".to_string(),
+            }),
+            ActionRisk::Safe
+        );
     }
 }

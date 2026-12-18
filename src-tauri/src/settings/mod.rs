@@ -1,8 +1,7 @@
 pub mod audit;
 
 use crate::audio::voiceprint::{
-    DEFAULT_STANDARD_THRESHOLD, DEFAULT_STRICT_THRESHOLD, MAX_VOICEPRINT_THRESHOLD,
-    MIN_VOICEPRINT_THRESHOLD,
+    validate_voiceprint_thresholds, DEFAULT_STANDARD_THRESHOLD, DEFAULT_STRICT_THRESHOLD,
 };
 use crate::keychain::{KeychainError, KeychainStore};
 use crate::safety::{normalize_kill_switch_hotkey, CategoryLocks, DEFAULT_KILL_SWITCH_HOTKEY};
@@ -521,17 +520,8 @@ fn normalize_and_validate_session_timeout(seconds: u64) -> Result<u64, SettingsE
 pub fn normalize_and_validate_safety(
     safety: SafetySettingsSnapshot,
 ) -> Result<SafetySettingsSnapshot, SettingsError> {
-    if !safety.standard_threshold.is_finite()
-        || !safety.strict_threshold.is_finite()
-        || !(MIN_VOICEPRINT_THRESHOLD..=MAX_VOICEPRINT_THRESHOLD)
-            .contains(&safety.standard_threshold)
-        || !(MIN_VOICEPRINT_THRESHOLD..=MAX_VOICEPRINT_THRESHOLD).contains(&safety.strict_threshold)
-        || safety.standard_threshold > safety.strict_threshold
-    {
-        return Err(SettingsError::Validation(format!(
-            "Voiceprint thresholds must satisfy {MIN_VOICEPRINT_THRESHOLD:.2} <= standard <= strict <= {MAX_VOICEPRINT_THRESHOLD:.2}"
-        )));
-    }
+    validate_voiceprint_thresholds(safety.standard_threshold, safety.strict_threshold)
+        .map_err(SettingsError::Validation)?;
 
     let kill_switch_hotkey =
         normalize_kill_switch_hotkey(&safety.kill_switch_hotkey).map_err(SettingsError::Validation)?;

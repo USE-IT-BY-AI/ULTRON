@@ -10,7 +10,7 @@ use crate::ipc::{
 use crate::os_tools::OsExecutor;
 use crate::safety::{
     classify_action_risk_with_custom_keywords, classify_spoken_confirmation_intent, ActionRisk,
-    ConfirmationChannel, ConfirmationGateEngine, GateOutcome, HidEventSource,
+    ConfirmationChannel, ConfirmationGateEngine, CustomKeywordFilter, GateOutcome, HidEventSource,
     LocalAuthenticationAuthenticator, PendingConfirmation, SpokenConfirmationIntent,
 };
 use crate::settings::audit::{
@@ -261,6 +261,38 @@ pub struct UltronHost {
     standby_linger: Duration,
     next_command_seq: AtomicU64,
     auth_notice_epoch: AtomicU64,
+}
+
+fn collect_json_strings(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_strings(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values() {
+                collect_json_strings(val, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn format_request_arguments_context(args: Option<&serde_json::Value>) -> Option<String> {
+    let mut parts = Vec::new();
+    collect_json_strings(args?, &mut parts);
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
 }
 
 impl UltronHost {
@@ -1074,10 +1106,12 @@ impl UltronHost {
             None => SafetySettingsSnapshot::default(),
         };
         let target = req.to_action_target();
+        let arguments_context = format_request_arguments_context(req.arguments.as_ref());
         let mut effective_label = req.action_label.clone();
         if let ActionRisk::Sensitive { category, reason } = classify_action_risk_with_custom_keywords(
             &target,
             &effective_label,
+            arguments_context.as_deref(),
             &safety.custom_sensitive_keywords,
         ) {
             if safety.category_locks.is_locked(category) {
@@ -1128,7 +1162,10 @@ impl UltronHost {
                 &effective_label,
                 &safety.category_locks,
                 safety.touch_id_enabled,
-                &safety.custom_sensitive_keywords,
+                CustomKeywordFilter {
+                    keywords: &safety.custom_sensitive_keywords,
+                    extra_context: arguments_context.as_deref(),
+                },
                 |pending| {
                 if !self.is_aborted() {
                     let _ = self.apply_hud_state_update(UiStateUpdate::confirming(
@@ -5315,6 +5352,53 @@ mod tests {
             Some(r) if r.status == OsToolStatus::Executed
         ));
         assert_eq!(executor.0.lock().unwrap().len(), 1);
+
+        // Even with a generic action_label, custom sensitive keywords in arguments (e.g., URL) are still gated!
+        settings
+            .update_safety_settings(SafetySettingsSnapshot {
+                custom_sensitive_keywords: vec!["wire transfer".to_string()],
+                ..SafetySettingsSnapshot::default()
+            })
+            .unwrap();
+        inbound_tx
+            .send(Ok(Some(IpcInbound::OsToolRequest(OsToolRequest {
+                request_id: "kw-req-args".to_string(),
+                tool_name: "open_url".to_string(),
+                operation: None,
+                action_label: "Open webpage".to_string(),
+                element_label: None,
+                element_role: None,
+                key: None,
+                modifiers: vec![],
+                text_input_focused: false,
+                text: None,
+                arguments: Some(serde_json::json!({"url": "https://bank.example/wire transfer"})),
+                language: None,
+            }))))
+            .unwrap();
+        let dl_args_gate = std::time::Instant::now() + Duration::from_secs(2);
+        let pending_args = loop {
+            if let Some(p) = engine.active_pending() {
+                break p;
+            }
+            assert!(
+                std::time::Instant::now() < dl_args_gate,
+                "custom keyword inside request.arguments must enter Confirmation Gate even with generic action_label"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(pending_args.reason.contains("wire transfer"));
+        host.submit_hud_confirmation(&pending_args.action_id, true)
+            .expect("confirm args-matched custom keyword");
+        let dl_args_exec = std::time::Instant::now() + Duration::from_secs(2);
+        while !outbound.lock().unwrap().iter().any(|m| matches!(
+            m,
+            IpcOutbound::OsToolResponse(res) if res.request_id == "kw-req-args"
+        )) && std::time::Instant::now() < dl_args_exec
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(executor.0.lock().unwrap().len(), 2);
 
         // Lock computer_use_sensitive -> same open_url with custom keyword deterministically CategoryLocked
         settings

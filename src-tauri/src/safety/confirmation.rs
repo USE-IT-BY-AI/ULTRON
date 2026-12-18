@@ -329,13 +329,6 @@ pub(crate) fn keywords_for_locale(
     }
 }
 
-fn active_locale_extra_keywords() -> &'static [(CategoryLock, &'static [&'static str], &'static str)] {
-    active_system_language_code()
-        .as_deref()
-        .map(keywords_for_locale)
-        .unwrap_or(&[])
-}
-
 fn contains_keyword(haystack: &str, keywords: &[&str]) -> bool {
     keywords.iter().any(|kw| haystack.contains(kw))
 }
@@ -377,7 +370,6 @@ pub(crate) fn classify_keywords_for_locale(
 
 fn classify_keywords(lowered_label: &str) -> Option<(CategoryLock, &'static str)> {
     let locale = active_system_language_code();
-    let _ = active_locale_extra_keywords();
     classify_keywords_for_locale(lowered_label, locale.as_deref())
 }
 
@@ -659,14 +651,31 @@ pub fn normalize_tier1_operation(
                 }
             }
         }
+        "manage_contacts"
+            if effective_op
+                .as_deref()
+                .is_some_and(|op| op.eq_ignore_ascii_case("create")) =>
+        {
+            effective_op = Some("create_contact".to_string());
+        }
         _ => {}
     }
 
     effective_op
 }
 
-fn custom_keyword_haystack(target: &SensitiveActionTarget, action_label: &str) -> String {
+fn custom_keyword_haystack(
+    target: &SensitiveActionTarget,
+    action_label: &str,
+    extra_context: Option<&str>,
+) -> String {
     let mut parts = vec![action_label.to_lowercase()];
+    if let Some(extra) = extra_context {
+        let trimmed = extra.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_lowercase());
+        }
+    }
     match target {
         SensitiveActionTarget::Tool {
             name,
@@ -696,17 +705,23 @@ fn custom_keyword_haystack(target: &SensitiveActionTarget, action_label: &str) -
     parts.join(" ")
 }
 
+pub struct CustomKeywordFilter<'a> {
+    pub keywords: &'a [String],
+    pub extra_context: Option<&'a str>,
+}
+
 /// Deterministic risk classification including Owner-configured custom sensitive keywords.
 pub fn classify_action_risk_with_custom_keywords(
     target: &SensitiveActionTarget,
     action_label: &str,
+    extra_context: Option<&str>,
     custom_keywords: &[String],
 ) -> ActionRisk {
     let base = classify_action_risk(target);
     if !matches!(base, ActionRisk::Safe) || custom_keywords.is_empty() {
         return base;
     }
-    let haystack = custom_keyword_haystack(target, action_label);
+    let haystack = custom_keyword_haystack(target, action_label, extra_context);
     for raw_kw in custom_keywords {
         let kw = raw_kw.trim().to_lowercase();
         if !kw.is_empty() && haystack.contains(&kw) {
@@ -913,7 +928,13 @@ pub fn classify_action_risk(target: &SensitiveActionTarget) -> ActionRisk {
                 "manage_contacts" => {
                     if matches!(
                         op.as_str(),
-                        "search" | "search_contacts" | "get" | "get_contact" | "list" | "create_contact"
+                        "search"
+                            | "search_contacts"
+                            | "get"
+                            | "get_contact"
+                            | "list"
+                            | "create"
+                            | "create_contact"
                     ) {
                         ActionRisk::Safe
                     } else {
@@ -1409,7 +1430,10 @@ impl ConfirmationGateEngine {
             action_label,
             locks,
             touch_id_enabled,
-            &[],
+            CustomKeywordFilter {
+                keywords: &[],
+                extra_context: None,
+            },
             on_pending,
         )
     }
@@ -1420,15 +1444,18 @@ impl ConfirmationGateEngine {
         action_label: &str,
         locks: &CategoryLocks,
         touch_id_enabled: bool,
-        custom_keywords: &[String],
+        filter: CustomKeywordFilter<'_>,
         on_pending: impl FnOnce(&PendingConfirmation),
     ) -> GateOutcome {
-        let (category, reason) =
-            match classify_action_risk_with_custom_keywords(target, action_label, custom_keywords)
-            {
-                ActionRisk::Safe => return GateOutcome::SafeAllowed,
-                ActionRisk::Sensitive { category, reason } => (category, reason),
-            };
+        let (category, reason) = match classify_action_risk_with_custom_keywords(
+            target,
+            action_label,
+            filter.extra_context,
+            filter.keywords,
+        ) {
+            ActionRisk::Safe => return GateOutcome::SafeAllowed,
+            ActionRisk::Sensitive { category, reason } => (category, reason),
+        };
 
         if locks.is_locked(category) {
             return GateOutcome::CategoryLocked {
@@ -2328,6 +2355,23 @@ mod tests {
             classify_action_risk_with_custom_keywords(
                 &safe_target,
                 "Open Production Deploy dashboard",
+                None,
+                &custom,
+            ),
+            ActionRisk::Sensitive {
+                category: CategoryLock::ComputerUseSensitive,
+                ..
+            }
+        ));
+        assert!(matches!(
+            classify_action_risk_with_custom_keywords(
+                &SensitiveActionTarget::Tool {
+                    name: "open_url".to_string(),
+                    operation: None,
+                    target_summary: "Open webpage".to_string(),
+                },
+                "Open webpage",
+                Some("https://example.com/wire transfer"),
                 &custom,
             ),
             ActionRisk::Sensitive {
@@ -2347,7 +2391,10 @@ mod tests {
             "Open dashboard for production deploy",
             &locks,
             false,
-            &custom,
+            CustomKeywordFilter {
+                keywords: &custom,
+                extra_context: None,
+            },
             |_| {},
         );
         assert!(matches!(
@@ -2357,5 +2404,22 @@ mod tests {
                 ..
             }
         ));
+
+        // manage_contacts 'create' alias normalizes and classifies as Safe
+        let norm_create = normalize_tier1_operation(
+            "manage_contacts",
+            Some("create"),
+            Some(&serde_json::json!({"given_name": "Alice"})),
+            false,
+        );
+        assert_eq!(norm_create.as_deref(), Some("create_contact"));
+        assert_eq!(
+            classify_action_risk(&SensitiveActionTarget::Tool {
+                name: "manage_contacts".to_string(),
+                operation: norm_create,
+                target_summary: "Alice".to_string(),
+            }),
+            ActionRisk::Safe
+        );
     }
 }

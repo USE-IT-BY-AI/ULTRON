@@ -678,6 +678,53 @@ export async function runSettingsTests(): Promise<void> {
     false,
     "rejects unsupported kill switch key"
   );
+  assertEqual(
+    validateSafetySettingsConfig({
+      ...defaultSafety,
+      custom_sensitive_keywords: ["bad\u0007keyword"],
+    }).valid,
+    false,
+    "rejects control characters in custom sensitive keywords"
+  );
+
+  // Sanitization falls back cleanly when persisted fields are invalid or legacy
+  const fallbackClient = createSettingsClient(
+    async <T>() =>
+      ({
+        category_locks: { file_deletion: true },
+        touch_id_enabled: true,
+        custom_sensitive_keywords: ["  Deploy ", 42, "deploy"],
+        standard_threshold: 0.99,
+        strict_threshold: 0.4,
+        kill_switch_hotkey: "Escape",
+      }) as T
+  );
+  const sanitizedSafety = await fallbackClient.getSafetySettings();
+  assertEqual(
+    sanitizedSafety.category_locks.file_deletion,
+    true,
+    "keeps valid lock"
+  );
+  assertEqual(
+    sanitizedSafety.custom_sensitive_keywords.join(","),
+    "deploy",
+    "normalizes mixed keyword entries on sanitize"
+  );
+  assertEqual(
+    sanitizedSafety.standard_threshold,
+    0.6,
+    "resets invalid standard threshold"
+  );
+  assertEqual(
+    sanitizedSafety.strict_threshold,
+    0.75,
+    "resets invalid strict threshold"
+  );
+  assertEqual(
+    sanitizedSafety.kill_switch_hotkey,
+    "Cmd+Shift+Escape",
+    "resets invalid hotkey on sanitize"
+  );
 
   const bridgeCalls: Array<{ cmd: string; args?: Record<string, unknown> }> =
     [];

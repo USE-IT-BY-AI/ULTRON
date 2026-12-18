@@ -294,10 +294,6 @@ pub fn matches_kill_switch_hid(
         && has_key
 }
 
-pub fn is_cmd_shift_esc_hid_combo(held_keys: &HashSet<HidKeyUsage>) -> bool {
-    matches_kill_switch_hid(held_keys, &KillSwitchHotkeySpec::default_canonical())
-}
-
 #[derive(Clone)]
 struct KillSwitchBinding {
     hotkey: HotKey,
@@ -318,7 +314,15 @@ impl KillSwitchMonitor {
     }
 
     pub fn new_mirror_only(on_trigger: Arc<dyn Fn(KillSwitchSource) + Send + Sync>) -> Self {
-        let spec = KillSwitchHotkeySpec::default_canonical();
+        Self::new_mirror_only_with_hotkey(DEFAULT_KILL_SWITCH_HOTKEY, on_trigger)
+    }
+
+    pub fn new_mirror_only_with_hotkey(
+        hotkey_str: &str,
+        on_trigger: Arc<dyn Fn(KillSwitchSource) + Send + Sync>,
+    ) -> Self {
+        let spec = parse_kill_switch_hotkey(hotkey_str)
+            .unwrap_or_else(|_| KillSwitchHotkeySpec::default_canonical());
         let hotkey = spec.to_hotkey();
         Self {
             binding: Arc::new(Mutex::new(KillSwitchBinding {
@@ -382,6 +386,20 @@ impl KillSwitchMonitor {
             .unwrap_or_else(|_| KillSwitchHotkeySpec::default_canonical())
     }
 
+    pub fn rebind_mirror_only(&self, hotkey_str: &str) -> Result<HotKey, SafetyError> {
+        let new_spec = parse_kill_switch_hotkey(hotkey_str).map_err(SafetyError::HidInit)?;
+        let new_hotkey = new_spec.to_hotkey();
+        let new_id = new_hotkey.id();
+        let mut guard = self
+            .binding
+            .lock()
+            .map_err(|_| SafetyError::HidInit("Kill Switch binding lock poisoned".to_string()))?;
+        guard.hotkey = new_hotkey;
+        guard.hotkey_id = new_id;
+        guard.spec = new_spec;
+        Ok(new_hotkey)
+    }
+
     pub fn rebind<R: GlobalHotkeyRegistrar>(
         &self,
         registrar: &mut R,
@@ -398,14 +416,16 @@ impl KillSwitchMonitor {
         }
 
         let new_id = registrar.register_kill_switch(new_hotkey)?;
+        {
+            let mut guard = self
+                .binding
+                .lock()
+                .map_err(|_| SafetyError::HidInit("Kill Switch binding lock poisoned".to_string()))?;
+            guard.hotkey = new_hotkey;
+            guard.hotkey_id = new_id;
+            guard.spec = new_spec;
+        }
         let _ = registrar.unregister_kill_switch(old_hotkey);
-        let mut guard = self
-            .binding
-            .lock()
-            .map_err(|_| SafetyError::HidInit("Kill Switch binding lock poisoned".to_string()))?;
-        guard.hotkey = new_hotkey;
-        guard.hotkey_id = new_id;
-        guard.spec = new_spec;
         Ok(new_hotkey)
     }
 
@@ -452,36 +472,34 @@ impl KillSwitchMonitor {
             && has_shift == spec.require_shift
     }
 
-    pub fn detect_hid_edge(&self, held: &mut HashSet<HidKeyUsage>, event: HidKeyEvent) -> bool {
+    fn detect_hid_edge_for_spec(
+        held: &mut HashSet<HidKeyUsage>,
+        event: HidKeyEvent,
+        spec: &KillSwitchHotkeySpec,
+    ) -> bool {
         if event.source != HidEventSource::PhysicalHid {
             return false;
         }
-        let spec = self.spec();
-        let was_active = matches_kill_switch_hid(held, &spec);
+        let was_active = matches_kill_switch_hid(held, spec);
         if event.pressed {
             held.insert(event.key);
         } else {
             held.remove(&event.key);
         }
-        let is_active = matches_kill_switch_hid(held, &spec);
+        let is_active = matches_kill_switch_hid(held, spec);
         !was_active && is_active
+    }
+
+    pub fn detect_hid_edge(&self, held: &mut HashSet<HidKeyUsage>, event: HidKeyEvent) -> bool {
+        let spec = self.spec();
+        Self::detect_hid_edge_for_spec(held, event, &spec)
     }
 
     /// Updates `held` with a physical HID key transition and returns `true` only on the
     /// rising edge when Cmd+Shift+Esc becomes held. Does not invoke `on_trigger`, so
     /// callers holding a mutex around `held` can drop their lock before calling `trigger`.
     pub fn detect_hid_combo_edge(held: &mut HashSet<HidKeyUsage>, event: HidKeyEvent) -> bool {
-        if event.source != HidEventSource::PhysicalHid {
-            return false;
-        }
-        let was_active = is_cmd_shift_esc_hid_combo(held);
-        if event.pressed {
-            held.insert(event.key);
-        } else {
-            held.remove(&event.key);
-        }
-        let is_active = is_cmd_shift_esc_hid_combo(held);
-        !was_active && is_active
+        Self::detect_hid_edge_for_spec(held, event, &KillSwitchHotkeySpec::default_canonical())
     }
 
     pub fn evaluate_hid_event(&self, held: &mut HashSet<HidKeyUsage>, event: HidKeyEvent) -> bool {
@@ -753,9 +771,33 @@ mod tests {
         ));
         assert_eq!(triggers.load(Ordering::SeqCst), 2);
         assert!(matches_kill_switch_hid(&held, &monitor.spec()));
+        assert!(monitor.matches_cgevent_chord(monitor.spec().macos_keycode, false, true, true, false));
+        assert!(!monitor.matches_cgevent_chord(monitor.spec().macos_keycode, true, true, true, false));
+
+        // Extra held modifier fails strict HID mirror matching
+        let mut with_extra = held.clone();
+        with_extra.insert(HidKeyUsage {
+            usage_page: HID_PAGE_KEYBOARD_OR_KEYPAD,
+            usage: HID_USAGE_KEYBOARD_LEFT_GUI,
+        });
+        assert!(!matches_kill_switch_hid(&with_extra, &monitor.spec()));
 
         // Invalid hotkey fails without losing active binding
         assert!(monitor.rebind(&mut registrar, "Escape").is_err());
         assert_eq!(monitor.hotkey().key, Code::KeyK);
+
+        // Registrar failure preserves prior binding cleanly
+        registrar.fail_register = true;
+        assert!(monitor.rebind(&mut registrar, "Cmd+Shift+Escape").is_err());
+        assert_eq!(monitor.hotkey().key, Code::KeyK);
+
+        // Mirror-only fallback honors non-default initial hotkey and supports live rebinding
+        let mirror = KillSwitchMonitor::new_mirror_only_with_hotkey(
+            "Ctrl+Alt+K",
+            Arc::new(|_| {}),
+        );
+        assert_eq!(mirror.spec().canonical, "Ctrl+Alt+K");
+        mirror.rebind_mirror_only("Cmd+Shift+F12").unwrap();
+        assert_eq!(mirror.spec().canonical, "Cmd+Shift+F12");
     }
 }

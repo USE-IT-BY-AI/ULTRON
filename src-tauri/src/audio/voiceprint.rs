@@ -16,6 +16,20 @@ pub const MIN_VOICEPRINT_THRESHOLD: f32 = 0.40;
 pub const MAX_VOICEPRINT_THRESHOLD: f32 = 0.95;
 pub const DEFAULT_STANDARD_THRESHOLD: f32 = 0.60;
 pub const DEFAULT_STRICT_THRESHOLD: f32 = 0.75;
+
+pub fn validate_voiceprint_thresholds(standard: f32, strict: f32) -> Result<(), String> {
+    if !standard.is_finite()
+        || !strict.is_finite()
+        || !(MIN_VOICEPRINT_THRESHOLD..=MAX_VOICEPRINT_THRESHOLD).contains(&standard)
+        || !(MIN_VOICEPRINT_THRESHOLD..=MAX_VOICEPRINT_THRESHOLD).contains(&strict)
+        || standard > strict
+    {
+        return Err(format!(
+            "Voiceprint thresholds must satisfy {MIN_VOICEPRINT_THRESHOLD:.2} <= standard <= strict <= {MAX_VOICEPRINT_THRESHOLD:.2}"
+        ));
+    }
+    Ok(())
+}
 pub const DEFAULT_CONSECUTIVE_FAILURE_LIMIT: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,16 +278,7 @@ impl VoiceprintProfileStore {
     }
 
     pub fn set_thresholds(&self, standard: f32, strict: f32) -> Result<(), AudioError> {
-        if !standard.is_finite()
-            || !strict.is_finite()
-            || !(MIN_VOICEPRINT_THRESHOLD..=MAX_VOICEPRINT_THRESHOLD).contains(&standard)
-            || !(MIN_VOICEPRINT_THRESHOLD..=MAX_VOICEPRINT_THRESHOLD).contains(&strict)
-            || standard > strict
-        {
-            return Err(AudioError::InvalidPcm(format!(
-                "Voiceprint thresholds must satisfy {MIN_VOICEPRINT_THRESHOLD:.2} <= standard <= strict <= {MAX_VOICEPRINT_THRESHOLD:.2}"
-            )));
-        }
+        validate_voiceprint_thresholds(standard, strict).map_err(AudioError::InvalidPcm)?;
         let mut guard = self.state.lock().map_err(|_| AudioError::LockPoisoned)?;
         guard.standard_threshold = standard;
         guard.strict_threshold = strict;

@@ -2871,6 +2871,17 @@ def test_tier1_tool_registry_schemas_and_safe_rankable_guards() -> None:
         is False
     )
 
+    confirmation_rs = (
+        Path(__file__).resolve().parents[2]
+        / "src-tauri"
+        / "src"
+        / "safety"
+        / "confirmation.rs"
+    ).read_text(encoding="utf-8")
+    assert '"create_contact"' in confirmation_rs
+    assert '"create"' in confirmation_rs
+    assert '"open_url"' in confirmation_rs
+
 
 def test_ws_tier1_domains_language_strict_voice_clipboard_redaction_and_errors(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path

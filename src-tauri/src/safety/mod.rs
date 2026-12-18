@@ -11,9 +11,9 @@ pub(crate) mod iohid;
 pub use confirmation::{
     classify_action_risk, classify_action_risk_with_custom_keywords,
     classify_spoken_confirmation_intent, ActionRisk, CategoryLock, CategoryLocks,
-    ConfirmationChannel, ConfirmationGateEngine, DeviceAuthError, DeviceAuthenticator, GateOutcome,
-    LocalAuthenticationAuthenticator, PendingConfirmation, SensitiveActionTarget,
-    SpokenConfirmationIntent, DEFAULT_CONFIRMATION_TIMEOUT,
+    ConfirmationChannel, ConfirmationGateEngine, CustomKeywordFilter, DeviceAuthError,
+    DeviceAuthenticator, GateOutcome, LocalAuthenticationAuthenticator, PendingConfirmation,
+    SensitiveActionTarget, SpokenConfirmationIntent, DEFAULT_CONFIRMATION_TIMEOUT,
 };
 pub use ptt::{ConfirmHotkey, HidEventSource};
 

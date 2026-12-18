@@ -77,6 +77,7 @@ impl ConfirmationAnnouncer for SystemVoiceConfirmationAnnouncer {
 
 struct SafetyRuntimeGuards {
     kill_switch_watcher: Option<Arc<Mutex<GlobalHotkeyWatcher>>>,
+    kill_switch_monitor: KillSwitchMonitor,
     #[cfg(target_os = "macos")]
     _cgevent_tap: Option<MacOsCgEventTapHandle>,
 }
@@ -212,49 +213,72 @@ fn update_safety_settings(
     state: tauri::State<'_, SharedHostState>,
     safety: SafetySettingsSnapshot,
 ) -> Result<SafetySettingsSnapshot, String> {
+    let previous = state
+        .settings
+        .get_safety_settings()
+        .map_err(String::from)?;
     let normalized = state
         .settings
         .validate_safety_settings(safety)
         .map_err(String::from)?;
-
-    let watcher_arc = state
-        .safety
-        .lock()
-        .map_err(|_| "safety runtime lock poisoned".to_string())?
-        .as_ref()
-        .and_then(|g| g.kill_switch_watcher.clone());
-
-    if let Some(watcher) = watcher_arc {
-        let hotkey = normalized.kill_switch_hotkey.clone();
-        let runner = Some(Arc::new(TauriMainThreadRunner(state.app_handle.clone()))
-            as Arc<dyn MainThreadRunner>);
-        let rebind_res = crate::os_tools::run_on_main_thread_sync(runner.as_ref(), move || {
-            match watcher.lock() {
-                Ok(mut w) => w.rebind_on_main_thread(&hotkey).map_err(|e| e.to_string()),
-                Err(_) => Err("Kill Switch watcher lock poisoned".to_string()),
-            }
-        })
-        .ok_or_else(|| "failed to dispatch Kill Switch rebind to main thread".to_string())?;
-        rebind_res?;
-    }
-
-    if let Some(gate) = state.host.voiceprint_gate() {
-        gate.set_thresholds(normalized.standard_threshold, normalized.strict_threshold)
-            .map_err(|e| e.to_string())?;
-    }
-    if let Ok(guard) = state.voice.lock() {
-        if let Some(ref pipeline) = *guard {
-            let _ = pipeline.set_voiceprint_thresholds(
-                normalized.standard_threshold,
-                normalized.strict_threshold,
-            );
-        }
-    }
-
-    state
+    let saved = state
         .settings
-        .update_safety_settings(normalized)
-        .map_err(String::from)
+        .update_safety_settings(normalized.clone())
+        .map_err(String::from)?;
+
+    let apply_runtime = (|| -> Result<(), String> {
+        let (watcher_arc, monitor) = {
+            let guard = state
+                .safety
+                .lock()
+                .map_err(|_| "safety runtime lock poisoned".to_string())?;
+            let runtime = guard
+                .as_ref()
+                .ok_or_else(|| "safety runtime is not initialized".to_string())?;
+            (
+                runtime.kill_switch_watcher.clone(),
+                runtime.kill_switch_monitor.clone(),
+            )
+        };
+
+        if let Some(watcher) = watcher_arc {
+            let hotkey = saved.kill_switch_hotkey.clone();
+            let runner = Some(Arc::new(TauriMainThreadRunner(state.app_handle.clone()))
+                as Arc<dyn MainThreadRunner>);
+            let rebind_res = crate::os_tools::run_on_main_thread_sync(runner.as_ref(), move || {
+                match watcher.lock() {
+                    Ok(mut w) => w.rebind_on_main_thread(&hotkey).map_err(|e| e.to_string()),
+                    Err(_) => Err("Kill Switch watcher lock poisoned".to_string()),
+                }
+            })
+            .ok_or_else(|| "failed to dispatch Kill Switch rebind to main thread".to_string())?;
+            rebind_res?;
+        } else {
+            monitor
+                .rebind_mirror_only(&saved.kill_switch_hotkey)
+                .map_err(|e| e.to_string())?;
+        }
+
+        if let Some(gate) = state.host.voiceprint_gate() {
+            gate.set_thresholds(saved.standard_threshold, saved.strict_threshold)
+                .map_err(|e| e.to_string())?;
+        }
+        if let Ok(guard) = state.voice.lock() {
+            if let Some(ref pipeline) = *guard {
+                pipeline
+                    .set_voiceprint_thresholds(saved.standard_threshold, saved.strict_threshold)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = apply_runtime {
+        let _ = state.settings.update_safety_settings(previous);
+        return Err(err);
+    }
+
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -422,8 +446,11 @@ pub fn run() {
                         eprintln!("ULTRON Kill Switch Carbon hotkey registration failed: {err}");
                         (
                             None,
-                            KillSwitchMonitor::new_mirror_only(ks_callback)
-                                .with_coalesce_window(coalesce_window),
+                            KillSwitchMonitor::new_mirror_only_with_hotkey(
+                                &initial_safety.kill_switch_hotkey,
+                                ks_callback,
+                            )
+                            .with_coalesce_window(coalesce_window),
                         )
                     }
                 };
@@ -467,13 +494,15 @@ pub fn run() {
                 host.clone(),
                 &config_dir,
                 resource_dir.as_deref(),
-                Some(kill_switch_monitor),
+                Some(kill_switch_monitor.clone()),
             ) {
                 Ok(pipeline) => {
-                    let _ = pipeline.set_voiceprint_thresholds(
+                    if let Err(err) = pipeline.set_voiceprint_thresholds(
                         initial_safety.standard_threshold,
                         initial_safety.strict_threshold,
-                    );
+                    ) {
+                        eprintln!("ULTRON failed to apply persisted Voiceprint thresholds: {err}");
+                    }
                     Some(Arc::new(pipeline))
                 }
                 Err(err) => {
@@ -489,6 +518,7 @@ pub fn run() {
                 voice: Mutex::new(voice_pipeline),
                 safety: Mutex::new(Some(SafetyRuntimeGuards {
                     kill_switch_watcher,
+                    kill_switch_monitor,
                     #[cfg(target_os = "macos")]
                     _cgevent_tap: cgevent_tap,
                 })),

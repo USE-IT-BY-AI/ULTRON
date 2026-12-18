@@ -65,7 +65,9 @@ fn validate_http_url(raw: &str) -> Result<String, OsToolError> {
         ));
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.starts_with('.') {
+    let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let host = host_port.split(':').next().unwrap_or("");
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
         return Err(OsToolError::InvalidInput(format!(
             "invalid HTTP(S) host in URL '{trimmed}'"
         )));
@@ -230,7 +232,7 @@ impl Tier1ToolExecutor {
             return Ok(replies::opened_url(ar, &validated));
         }
         if let Some(query) = Self::arg_str(args, "query") {
-            if query.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
+            if query.chars().any(char::is_control) {
                 return Err(OsToolError::InvalidInput(
                     "search query cannot contain control characters".to_string(),
                 ));
@@ -1801,7 +1803,7 @@ impl Tier1ToolExecutor {
                 let matches = self.communication.search_contacts(q, limit)?;
                 Ok(replies::contacts_listed(ar, &matches))
             }
-            "create_contact" => {
+            "create" | "create_contact" => {
                 let given_name = Self::arg_str(args, "given_name")
                     .ok_or_else(|| {
                         OsToolError::InvalidInput("given_name is required for create_contact".to_string())
@@ -3918,6 +3920,7 @@ mod tests {
             None,
             Arc::new(StaticSecureInput(SecureInputState::Clear)),
         )
+        .with_communication(Arc::new(MockCommunication))
         .with_url_opener(opener.clone());
 
         let out_https = exec
@@ -3929,6 +3932,16 @@ mod tests {
             })
             .unwrap();
         assert!(out_https.contains("https://example.com/docs?v=1"));
+
+        let out_http = exec
+            .execute(&OsToolRequest {
+                request_id: "u1b".into(),
+                tool_name: "open_url".into(),
+                arguments: Some(json!({"url": "http://localhost:3000/health"})),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(out_http.contains("http://localhost:3000/health"));
 
         let out_query_ar = exec
             .execute(&OsToolRequest {
@@ -3947,15 +3960,21 @@ mod tests {
             recorded,
             vec![
                 "https://example.com/docs?v=1".to_string(),
+                "http://localhost:3000/health".to_string(),
                 "https://www.google.com/search?q=weather%20Cairo%20%26%20Giza".to_string(),
             ]
         );
 
-        // Dangerous schemes or empty arguments must be rejected cleanly
+        // Dangerous schemes, malformed hosts, control chars, or empty arguments must be rejected cleanly
         for bad_args in [
             json!({"url": "javascript:alert(1)"}),
             json!({"url": "file:///etc/passwd"}),
             json!({"url": "https://"}),
+            json!({"url": "https://.example.com"}),
+            json!({"url": "https://user@"}),
+            json!({"url": "https://example.com/with space"}),
+            json!({"url": "https://example.com/\x07"}),
+            json!({"query": "bad\x00query"}),
             json!({}),
         ] {
             assert!(
@@ -3969,6 +3988,18 @@ mod tests {
                 "expected error for {bad_args}"
             );
         }
-        assert_eq!(opener.opened.lock().unwrap().len(), 2);
+        assert_eq!(opener.opened.lock().unwrap().len(), 3);
+
+        // manage_contacts 'create' alias executes create_contact cleanly
+        let created_out = exec
+            .execute(&OsToolRequest {
+                request_id: "c-create".into(),
+                tool_name: "manage_contacts".into(),
+                operation: Some("create".into()),
+                arguments: Some(json!({"operation": "create", "given_name": "Alice"})),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(created_out.contains("Alice"));
     }
 }

@@ -152,15 +152,16 @@ export function SettingsWindow() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const auditLogRef = useRef<HTMLDivElement | null>(null);
+  const pendingAuditScrollRef = useRef(false);
+
+  const scrollToAuditLog = () => {
+    auditLogRef.current?.scrollIntoView({
+      behavior: "smooth",
+      block: "start",
+    });
+  };
 
   useEffect(() => {
-    const scrollToAuditLog = () => {
-      auditLogRef.current?.scrollIntoView({
-        behavior: "smooth",
-        block: "start",
-      });
-    };
-
     const win = window as Window & {
       __ULTRON_INITIAL_SETTINGS_SECTION__?: string;
     };
@@ -172,6 +173,7 @@ export function SettingsWindow() {
         : null);
     if (requestedInitial === "audit-log") {
       delete win.__ULTRON_INITIAL_SETTINGS_SECTION__;
+      pendingAuditScrollRef.current = true;
       requestAnimationFrame(scrollToAuditLog);
     }
 
@@ -222,6 +224,10 @@ export function SettingsWindow() {
         setStandardThresholdDraft(loadedSafety.standard_threshold);
         setStrictThresholdDraft(loadedSafety.strict_threshold);
         setKillSwitchHotkeyDraft(loadedSafety.kill_switch_hotkey);
+        if (pendingAuditScrollRef.current) {
+          pendingAuditScrollRef.current = false;
+          requestAnimationFrame(scrollToAuditLog);
+        }
       } catch (err) {
         if (active) {
           setErrorMessage(
@@ -287,7 +293,8 @@ export function SettingsWindow() {
 
   const saveSafetySettings = (
     nextSafety: SafetySettingsSnapshot,
-    feedback: string
+    feedback: string,
+    syncDrafts = false
   ) => {
     const check = validateSafetySettingsConfig(nextSafety);
     if (!check.valid || !check.normalized) {
@@ -298,7 +305,11 @@ export function SettingsWindow() {
     const normalized = check.normalized;
     void runBusyAction(async () => {
       const saved = await client.updateSafetySettings(normalized);
-      syncSafetyDrafts(saved);
+      if (syncDrafts) {
+        syncSafetyDrafts(saved);
+      } else {
+        setSafetySettings(saved);
+      }
       const updatedVp = await client.getVoiceprintStatus().catch(() => null);
       if (updatedVp) {
         setVoiceprint(updatedVp);
@@ -321,7 +332,8 @@ export function SettingsWindow() {
         strict_threshold: strictThresholdDraft,
         kill_switch_hotkey: killSwitchHotkeyDraft,
       },
-      "Saved custom sensitive keywords, Voiceprint thresholds, and Kill Switch hotkey."
+      "Saved custom sensitive keywords, Voiceprint thresholds, and Kill Switch hotkey.",
+      true
     );
   };
 

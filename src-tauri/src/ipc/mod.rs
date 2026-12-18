@@ -175,6 +175,19 @@ pub struct AudioReplyPayload {
     pub text: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioTranscribeResult {
+    pub id: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OsToolRequest {
     pub request_id: String,
@@ -368,6 +381,14 @@ pub enum IpcOutbound {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         is_follow_up: Option<bool>,
     },
+    #[serde(rename = "audio.transcribe")]
+    AudioTranscribe {
+        id: String,
+        audio_base64: String,
+        encoding: AudioEncoding,
+        sample_rate: u32,
+        channels: u8,
+    },
     #[serde(rename = "os.tool_response")]
     OsToolResponse(OsToolResponse),
     #[serde(rename = "security.abort")]
@@ -379,6 +400,7 @@ pub enum IpcInbound {
     ConfigSynced,
     UiStateUpdate(UiStateUpdate),
     AudioReply(AudioReplyPayload),
+    AudioTranscribeResult(AudioTranscribeResult),
     OsToolRequest(OsToolRequest),
     CommandResult(CommandResult),
 }
@@ -402,6 +424,8 @@ enum TaggedInbound {
     },
     #[serde(rename = "audio.reply")]
     AudioReply(AudioReplyPayload),
+    #[serde(rename = "audio.transcribe_result")]
+    AudioTranscribeResult(AudioTranscribeResult),
     #[serde(rename = "os.tool_request")]
     OsToolRequest(OsToolRequest),
     #[serde(rename = "command.result")]
@@ -524,6 +548,14 @@ impl IpcTransport for TungsteniteIpcTransport {
                                     break;
                                 }
                             }
+                            Ok(TaggedInbound::AudioTranscribeResult(res)) => {
+                                if inbound_tx
+                                    .send(Ok(Some(IpcInbound::AudioTranscribeResult(res))))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
                             Ok(TaggedInbound::OsToolRequest(req)) => {
                                 if inbound_tx
                                     .send(Ok(Some(IpcInbound::OsToolRequest(req))))
@@ -616,6 +648,7 @@ mod tests {
             match receiver.recv().expect("recv message") {
                 Some(IpcInbound::ConfigSynced)
                 | Some(IpcInbound::AudioReply(_))
+                | Some(IpcInbound::AudioTranscribeResult(_))
                 | Some(IpcInbound::OsToolRequest(_)) => {}
                 Some(IpcInbound::UiStateUpdate(update)) => seen_states.push(update.state),
                 Some(IpcInbound::CommandResult(res)) => en_reply = res.reply,
@@ -648,6 +681,27 @@ mod tests {
             }
         }
         assert!(ar_reply.contains("Abdelhamid Alm-eldeen"));
+
+        // Dedicated audio.transcribe RPC returns structured audio.transcribe_result without invoking LLM
+        use base64::Engine as _;
+        sender
+            .send(&IpcOutbound::AudioTranscribe {
+                id: "stt-check-1".to_string(),
+                audio_base64: base64::engine::general_purpose::STANDARD.encode(vec![0u8; 320]),
+                encoding: AudioEncoding::PcmS16le,
+                sample_rate: 16_000,
+                channels: 1,
+            })
+            .expect("send audio.transcribe");
+        let stt_msg = receiver.recv().expect("recv transcribe result").expect("not eof");
+        match stt_msg {
+            IpcInbound::AudioTranscribeResult(res) => {
+                assert_eq!(res.id, "stt-check-1");
+                // Without STT configured, sidecar returns structured stt_not_configured error
+                assert_eq!(res.error_code.as_deref(), Some("stt_not_configured"));
+            }
+            other => panic!("expected AudioTranscribeResult, got {other:?}"),
+        }
 
         drop(sender);
         drop(receiver);

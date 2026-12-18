@@ -1,17 +1,17 @@
-use crate::audio::voiceprint::{VerificationTier, VoiceprintGate};
+use crate::audio::voiceprint::{VerificationOutcome, VerificationTier, VoiceprintGate};
 use crate::audio::{
     AudioError, AudioOutputAdapter, NoopAudioOutputAdapter, PostVadAudioBuffer,
 };
 use crate::ipc::{
-    AudioEncoding, AudioReplyPayload, CommandResult, IpcCapabilities, IpcError, IpcInbound,
-    IpcOutbound, IpcReceiver, IpcSender, IpcTransport, OsToolRequest, OsToolResponse, OsToolStatus,
-    UiStateUpdate, UltronState,
+    AudioEncoding, AudioReplyPayload, AudioTranscribeResult, CommandResult, IpcCapabilities,
+    IpcError, IpcInbound, IpcOutbound, IpcReceiver, IpcSender, IpcTransport, OsToolCandidate,
+    OsToolRequest, OsToolResponse, OsToolStatus, UiStateUpdate, UltronState,
 };
 use crate::os_tools::OsExecutor;
 use crate::safety::{
-    classify_spoken_confirmation_intent, ConfirmationChannel, ConfirmationGateEngine,
-    GateOutcome, HidEventSource, LocalAuthenticationAuthenticator, PendingConfirmation,
-    SpokenConfirmationIntent,
+    classify_action_risk, classify_spoken_confirmation_intent, ActionRisk, ConfirmationChannel,
+    ConfirmationGateEngine, GateOutcome, HidEventSource, LocalAuthenticationAuthenticator,
+    PendingConfirmation, SpokenConfirmationIntent,
 };
 use crate::settings::audit::{
     AuditAppendRequest, AuditLogPage, AuditLogQuery, AuditLogStore, AuditOutcomeKind,
@@ -20,9 +20,10 @@ use crate::settings::audit::{
 use crate::settings::{ByokSettingsManager, SafetySettingsSnapshot, SettingsError};
 use crate::sidecar::{SidecarError, SidecarManager};
 use base64::Engine as _;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +99,9 @@ pub trait AudioCaptureController: Send + Sync {
     fn begin_confirmation_window(&self, _duration: Duration) -> Result<(), AudioError> {
         self.begin_follow_up_window()
     }
+    fn ensure_confirmation_window(&self, duration: Duration) -> Result<(), AudioError> {
+        self.begin_confirmation_window(duration)
+    }
 }
 
 #[derive(Default)]
@@ -148,7 +152,30 @@ impl ConfirmationGate for NoopConfirmationGate {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToolExecutionOutcome {
+    Executed(String),
+    Ambiguous {
+        summary: String,
+        is_safe: bool,
+        rankable: bool,
+        candidates: Vec<OsToolCandidate>,
+        question: Option<String>,
+    },
+}
+
 pub trait ToolExecutor: Send + Sync {
+    fn prepare_sensitive_target(
+        &self,
+        _request: &OsToolRequest,
+    ) -> Result<Option<ToolExecutionOutcome>, String> {
+        Ok(None)
+    }
+
+    fn execute_outcome(&self, request: &OsToolRequest) -> Result<ToolExecutionOutcome, String> {
+        self.execute(request).map(ToolExecutionOutcome::Executed)
+    }
+
     fn execute(&self, request: &OsToolRequest) -> Result<String, String>;
 }
 
@@ -172,6 +199,23 @@ impl ConfirmationAnnouncer for NoopConfirmationAnnouncer {
     fn announce(&self, _pending: &PendingConfirmation) {}
 }
 
+type PendingTranscribeWaiters =
+    Arc<Mutex<HashMap<String, mpsc::Sender<Result<AudioTranscribeResult, HostError>>>>>;
+
+struct DispatcherIpcReceiver {
+    rx: mpsc::Receiver<Result<Option<IpcInbound>, IpcError>>,
+    _reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl IpcReceiver for DispatcherIpcReceiver {
+    fn recv(&mut self) -> Result<Option<IpcInbound>, IpcError> {
+        match self.rx.recv() {
+            Ok(item) => item,
+            Err(_) => Ok(None),
+        }
+    }
+}
+
 pub struct UltronHost {
     sidecar: Mutex<SidecarManager>,
     command_gate: Mutex<()>,
@@ -191,6 +235,7 @@ pub struct UltronHost {
     synced_config_revision: Mutex<Option<u64>>,
     session_sender: Mutex<Option<Arc<dyn IpcSender>>>,
     session_receiver: Mutex<Option<Box<dyn IpcReceiver>>>,
+    pending_transcriptions: PendingTranscribeWaiters,
     hud_gate: Mutex<()>,
     latest_state: Mutex<UiStateUpdate>,
     abort_signal: (Mutex<bool>, Condvar),
@@ -237,6 +282,7 @@ impl UltronHost {
             synced_config_revision: Mutex::new(None),
             session_sender: Mutex::new(None),
             session_receiver: Mutex::new(None),
+            pending_transcriptions: Arc::new(Mutex::new(HashMap::new())),
             hud_gate: Mutex::new(()),
             latest_state: Mutex::new(UiStateUpdate::new(UltronState::Standby, "", "")),
             abort_signal: (Mutex::new(false), Condvar::new()),
@@ -457,7 +503,30 @@ impl UltronHost {
         action_id: &str,
         samples_i16: &[i16],
     ) -> Result<bool, HostError> {
-        self.evaluate_voice_confirmation_with_transcript(action_id, samples_i16, None)
+        let Some(verdict) = self.verify_strict_voiceprint(samples_i16)? else {
+            return Ok(false);
+        };
+        if !verdict.passed {
+            return self.finalize_voice_confirmation(action_id, verdict, None);
+        }
+        let transcript = match self.transcribe_audio_pcm16(samples_i16) {
+            Ok(text) => text,
+            Err(err) => {
+                self.record_audit_event(AuditAppendRequest {
+                    cmd_id: action_id.to_string(),
+                    command_text: "[voice_confirmation_stt_failed]".to_string(),
+                    voiceprint_status: VoiceprintAuditStatus::VerifiedStrict,
+                    voiceprint_score: Some(f64::from(verdict.score)),
+                    handled_by: "voiceprint_gate".to_string(),
+                    action: "confirmation_gate".to_string(),
+                    outcome: AuditOutcomeKind::Rejected,
+                    reply_text: format!("Voice confirmation STT failed closed: {err}"),
+                    error_code: Some("confirmation_stt_failed".to_string()),
+                });
+                return Ok(false);
+            }
+        };
+        self.finalize_voice_confirmation(action_id, verdict, Some(&transcript))
     }
 
     pub fn evaluate_voice_confirmation_with_transcript(
@@ -466,26 +535,110 @@ impl UltronHost {
         samples_i16: &[i16],
         transcript: Option<&str>,
     ) -> Result<bool, HostError> {
-        let Some(gate) = self.voiceprint_gate() else {
+        let Some(verdict) = self.verify_strict_voiceprint(samples_i16)? else {
             return Ok(false);
+        };
+        self.finalize_voice_confirmation(action_id, verdict, transcript)
+    }
+
+    fn verify_strict_voiceprint(
+        &self,
+        samples_i16: &[i16],
+    ) -> Result<Option<VerificationOutcome>, HostError> {
+        let Some(gate) = self.voiceprint_gate() else {
+            return Ok(None);
         };
         let outcome = gate.verify_command(samples_i16, VerificationTier::Strict);
         gate.release_on_standby();
-        let outcome = outcome?;
+        Ok(Some(outcome?))
+    }
 
-        if let Some(spoken) = transcript {
-            match classify_spoken_confirmation_intent(spoken) {
-                SpokenConfirmationIntent::Reject => {
-                    let _ = self
-                        .confirmation_engine()
-                        .submit_strict_voice(Some(action_id), outcome.passed, true);
-                    return Ok(false);
-                }
-                SpokenConfirmationIntent::Ambiguous => return Ok(false),
-                SpokenConfirmationIntent::Confirm => {}
-            }
+    fn transcribe_audio_pcm16(&self, samples_i16: &[i16]) -> Result<String, HostError> {
+        if samples_i16.is_empty() {
+            return Err(HostError::Audio(AudioError::InvalidPcm(
+                "confirmation audio buffer is empty".to_string(),
+            )));
+        }
+        let sender = self
+            .session_sender
+            .lock()
+            .map_err(|_| HostError::LockPoisoned)?
+            .clone()
+            .ok_or_else(|| {
+                HostError::Protocol(
+                    "IPC sender unavailable for voice confirmation STT".to_string(),
+                )
+            })?;
+
+        let mut pcm_bytes = Vec::with_capacity(samples_i16.len() * 2);
+        for &sample in samples_i16 {
+            pcm_bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        let audio_base64 = base64::engine::general_purpose::STANDARD.encode(&pcm_bytes);
+        let req_id = format!(
+            "stt-{}",
+            self.next_command_seq.fetch_add(1, Ordering::SeqCst)
+        );
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut pending = self
+                .pending_transcriptions
+                .lock()
+                .map_err(|_| HostError::LockPoisoned)?;
+            pending.insert(req_id.clone(), tx);
         }
 
+        if let Err(err) = sender.send(&IpcOutbound::AudioTranscribe {
+            id: req_id.clone(),
+            audio_base64,
+            encoding: AudioEncoding::PcmS16le,
+            sample_rate: 16_000,
+            channels: 1,
+        }) {
+            if let Ok(mut pending) = self.pending_transcriptions.lock() {
+                pending.remove(&req_id);
+            }
+            return Err(err.into());
+        }
+
+        let wait_timeout = self
+            .confirmation_engine()
+            .active_pending_with_remaining()
+            .map(|(_, rem)| rem.min(Duration::from_secs(10)))
+            .unwrap_or(Duration::from_secs(10));
+
+        let res = match rx.recv_timeout(wait_timeout) {
+            Ok(outcome) => outcome?,
+            Err(_) => {
+                if let Ok(mut pending) = self.pending_transcriptions.lock() {
+                    pending.remove(&req_id);
+                }
+                return Err(HostError::Protocol(
+                    "voice confirmation STT timed out".to_string(),
+                ));
+            }
+        };
+
+        if res.error_code.is_some() || res.error.is_some() {
+            let code = res.error_code.unwrap_or_else(|| "stt_error".to_string());
+            let detail = res.error.unwrap_or_else(|| "STT error".to_string());
+            return Err(HostError::Protocol(format!("{code}: {detail}")));
+        }
+        let text = res.text.trim().to_string();
+        if text.is_empty() {
+            return Err(HostError::Protocol(
+                "voice confirmation STT returned empty transcript".to_string(),
+            ));
+        }
+        Ok(text)
+    }
+
+    fn finalize_voice_confirmation(
+        &self,
+        action_id: &str,
+        outcome: VerificationOutcome,
+        transcript: Option<&str>,
+    ) -> Result<bool, HostError> {
         if !outcome.passed {
             self.record_audit_event(AuditAppendRequest {
                 cmd_id: action_id.to_string(),
@@ -500,6 +653,60 @@ impl UltronHost {
             });
             return Ok(false);
         }
+
+        let Some(spoken) = transcript.map(str::trim).filter(|s| !s.is_empty()) else {
+            self.record_audit_event(AuditAppendRequest {
+                cmd_id: action_id.to_string(),
+                command_text: "[voice_confirmation_missing_transcript]".to_string(),
+                voiceprint_status: VoiceprintAuditStatus::VerifiedStrict,
+                voiceprint_score: Some(f64::from(outcome.score)),
+                handled_by: "voiceprint_gate".to_string(),
+                action: "confirmation_gate".to_string(),
+                outcome: AuditOutcomeKind::Rejected,
+                reply_text: "Voice confirmation failed closed: missing spoken confirmation phrase."
+                    .to_string(),
+                error_code: Some("confirmation_stt_missing".to_string()),
+            });
+            return Ok(false);
+        };
+
+        match classify_spoken_confirmation_intent(spoken) {
+            SpokenConfirmationIntent::Reject => {
+                self.record_audit_event(AuditAppendRequest {
+                    cmd_id: action_id.to_string(),
+                    command_text: spoken.to_string(),
+                    voiceprint_status: VoiceprintAuditStatus::VerifiedStrict,
+                    voiceprint_score: Some(f64::from(outcome.score)),
+                    handled_by: "voiceprint_gate".to_string(),
+                    action: "confirmation_gate".to_string(),
+                    outcome: AuditOutcomeKind::Rejected,
+                    reply_text: "Confirmation rejected by voice.".to_string(),
+                    error_code: Some("confirmation_rejected".to_string()),
+                });
+                let _ = self
+                    .confirmation_engine()
+                    .submit_strict_voice(Some(action_id), true, true);
+                return Ok(false);
+            }
+            SpokenConfirmationIntent::Ambiguous => {
+                self.record_audit_event(AuditAppendRequest {
+                    cmd_id: action_id.to_string(),
+                    command_text: spoken.to_string(),
+                    voiceprint_status: VoiceprintAuditStatus::VerifiedStrict,
+                    voiceprint_score: Some(f64::from(outcome.score)),
+                    handled_by: "voiceprint_gate".to_string(),
+                    action: "confirmation_gate".to_string(),
+                    outcome: AuditOutcomeKind::Rejected,
+                    reply_text:
+                        "Spoken confirmation phrase was ambiguous; keeping confirmation gate active."
+                            .to_string(),
+                    error_code: Some("confirmation_intent_ambiguous".to_string()),
+                });
+                return Ok(false);
+            }
+            SpokenConfirmationIntent::Confirm => {}
+        }
+
         let _ = self
             .confirmation_engine()
             .submit_strict_voice(Some(action_id), true, false);
@@ -523,6 +730,12 @@ impl UltronHost {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| Arc::new(NoopAudioCaptureController))
+    }
+
+    pub fn ensure_confirmation_window(&self, duration: Duration) -> Result<(), HostError> {
+        self.audio_capture_controller()
+            .ensure_confirmation_window(duration)
+            .map_err(HostError::from)
     }
 
     pub fn interrupt_if_command_active(&self) -> Result<(), HostError> {
@@ -776,8 +989,8 @@ impl UltronHost {
         confirmed_by: Option<ConfirmationChannel>,
         touch_id_verified: Option<bool>,
     ) -> OsToolResponse {
-        match self.tool_executor().execute(req) {
-            Ok(step_summary) => {
+        match self.tool_executor().execute_outcome(req) {
+            Ok(ToolExecutionOutcome::Executed(step_summary)) => {
                 session.completed_steps.push(step_summary.clone());
                 session.response(
                     req,
@@ -788,6 +1001,13 @@ impl UltronHost {
                     touch_id_verified,
                 )
             }
+            Ok(ToolExecutionOutcome::Ambiguous {
+                summary,
+                is_safe,
+                rankable,
+                candidates,
+                question,
+            }) => session.ambiguous_response(req, summary, is_safe, rankable, candidates, question),
             Err(err) => {
                 session.cancelled = true;
                 let completed = session.completed_label_localized(req.is_arabic());
@@ -840,11 +1060,78 @@ impl UltronHost {
             Some(mgr) => mgr.get_safety_settings()?,
             None => SafetySettingsSnapshot::default(),
         };
+        let target = req.to_action_target();
+        let mut effective_label = req.action_label.clone();
+        if let ActionRisk::Sensitive { category, reason } = classify_action_risk(&target) {
+            if safety.category_locks.is_locked(category) {
+                session.cancelled = true;
+                let completed = session.completed_label_localized(ar);
+                let summary = if ar {
+                    format!(
+                        "هذه الفئة مقفلة ({}). ما اكتمل قبل التوقف: {completed}",
+                        category.label()
+                    )
+                } else {
+                    format!("{reason}. Completed before stopping: {completed}")
+                };
+                return Ok(session.response(
+                    req,
+                    OsToolStatus::CategoryLocked,
+                    summary,
+                    Some(category),
+                    None,
+                    None,
+                ));
+            }
+            match self.tool_executor().prepare_sensitive_target(req) {
+                Ok(Some(ToolExecutionOutcome::Ambiguous {
+                    summary,
+                    is_safe,
+                    rankable,
+                    candidates,
+                    question,
+                })) => {
+                    return Ok(session.ambiguous_response(
+                        req, summary, is_safe, rankable, candidates, question,
+                    ));
+                }
+                Ok(Some(ToolExecutionOutcome::Executed(resolved_label))) => {
+                    if !resolved_label.trim().is_empty() {
+                        effective_label = resolved_label;
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    session.cancelled = true;
+                    let completed = session.completed_label_localized(ar);
+                    let summary = if ar {
+                        format!(
+                            "فشل تنفيذ '{}': {err}. ما اكتمل قبل التوقف: {completed}",
+                            req.action_label
+                        )
+                    } else {
+                        format!(
+                            "Tool '{}' failed: {err}. Completed before stopping: {completed}",
+                            req.action_label
+                        )
+                    };
+                    return Ok(session.response(
+                        req,
+                        OsToolStatus::Error,
+                        summary,
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+            }
+        }
+
         let transcript = self.current_state().transcript;
         let announcer = self.confirmation_announcer();
         let gate_outcome = self.confirmation_engine().evaluate_and_wait(
-            &req.to_action_target(),
-            &req.action_label,
+            &target,
+            &effective_label,
             &safety.category_locks,
             safety.touch_id_enabled,
             |pending| {
@@ -891,11 +1178,12 @@ impl UltronHost {
                 touch_id_verified,
                 ..
             } => {
+                self.audio_capture_controller().abort_capture();
                 if !self.is_aborted() {
                     let _ = self.apply_hud_state_update(UiStateUpdate::new(
                         UltronState::Acting,
                         transcript,
-                        req.action_label.clone(),
+                        effective_label.clone(),
                     ));
                 }
                 Ok(self.execute_allowed_tool(
@@ -906,6 +1194,7 @@ impl UltronHost {
                 ))
             }
             GateOutcome::TimedOut { .. } => {
+                self.audio_capture_controller().abort_capture();
                 session.cancelled = true;
                 if !self.is_aborted() {
                     let _ = self.apply_hud_state_update(UiStateUpdate::new(
@@ -918,17 +1207,18 @@ impl UltronHost {
                 let summary = if ar {
                     format!(
                         "انتهت مهلة تأكيد '{}'؛ تم إلغاء الخطوات المتبقية. ما اكتمل قبل التوقف: {completed}",
-                        req.action_label
+                        effective_label
                     )
                 } else {
                     format!(
                         "Confirmation timed out for '{}'; cancelled remaining steps. Completed before stopping: {completed}",
-                        req.action_label
+                        effective_label
                     )
                 };
                 Ok(session.response(req, OsToolStatus::TimedOut, summary, None, None, None))
             }
             GateOutcome::Rejected { reason, .. } => {
+                self.audio_capture_controller().abort_capture();
                 session.cancelled = true;
                 if !self.is_aborted() {
                     let _ = self.apply_hud_state_update(UiStateUpdate::new(
@@ -941,12 +1231,12 @@ impl UltronHost {
                 let summary = if ar {
                     format!(
                         "تم إلغاء '{}'. ما اكتمل قبل التوقف: {completed}",
-                        req.action_label
+                        effective_label
                     )
                 } else {
                     format!(
                         "Cancelled '{}' ({reason}); cancelled remaining steps. Completed before stopping: {completed}",
-                        req.action_label
+                        effective_label
                     )
                 };
                 Ok(session.response(req, OsToolStatus::Rejected, summary, None, None, None))
@@ -976,7 +1266,7 @@ impl UltronHost {
             };
 
             match msg {
-                IpcInbound::ConfigSynced => continue,
+                IpcInbound::ConfigSynced | IpcInbound::AudioTranscribeResult(_) => continue,
                 IpcInbound::UiStateUpdate(update) => {
                     if update.state.is_active() {
                         if !self.is_aborted() {
@@ -1303,8 +1593,57 @@ impl UltronHost {
                 .is_none();
 
         if needs_connect {
-            let (sender, receiver) = self.transport.connect(endpoint.port, &endpoint.token)?;
+            let (sender, mut receiver) = self.transport.connect(endpoint.port, &endpoint.token)?;
             self.pending_abort_acks.store(0, Ordering::SeqCst);
+            if let Ok(mut pending) = self.pending_transcriptions.lock() {
+                for (_, tx) in pending.drain() {
+                    let _ = tx.send(Err(HostError::Protocol("IPC reconnected".to_string())));
+                }
+            }
+            let (session_tx, session_rx) = mpsc::channel();
+            let pending_map = self.pending_transcriptions.clone();
+            let reader = std::thread::Builder::new()
+                .name("ultron-ipc-reader".to_string())
+                .spawn(move || loop {
+                    match receiver.recv() {
+                        Ok(Some(IpcInbound::AudioTranscribeResult(res))) => {
+                            if let Ok(mut map) = pending_map.lock() {
+                                if let Some(tx) = map.remove(&res.id) {
+                                    let _ = tx.send(Ok(res));
+                                }
+                            }
+                        }
+                        Ok(Some(msg)) => {
+                            if session_tx.send(Ok(Some(msg))).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => {
+                            if let Ok(mut map) = pending_map.lock() {
+                                for (_, tx) in map.drain() {
+                                    let _ = tx.send(Err(HostError::Protocol(
+                                        "sidecar closed during transcription".to_string(),
+                                    )));
+                                }
+                            }
+                            let _ = session_tx.send(Ok(None));
+                            break;
+                        }
+                        Err(err) => {
+                            if let Ok(mut map) = pending_map.lock() {
+                                for (_, tx) in map.drain() {
+                                    let _ = tx.send(Err(HostError::Ipc(err.clone())));
+                                }
+                            }
+                            let _ = session_tx.send(Err(err));
+                            break;
+                        }
+                    }
+                })
+                .map_err(|e| {
+                    HostError::Protocol(format!("failed to spawn IPC reader thread: {e}"))
+                })?;
+
             *self
                 .synced_config_revision
                 .lock()
@@ -1316,13 +1655,21 @@ impl UltronHost {
             *self
                 .session_receiver
                 .lock()
-                .map_err(|_| HostError::LockPoisoned)? = Some(receiver);
+                .map_err(|_| HostError::LockPoisoned)? = Some(Box::new(DispatcherIpcReceiver {
+                rx: session_rx,
+                _reader: Some(reader),
+            }));
         }
         Ok(())
     }
 
     fn clear_session(&self) {
         self.pending_abort_acks.store(0, Ordering::SeqCst);
+        if let Ok(mut pending) = self.pending_transcriptions.lock() {
+            for (_, tx) in pending.drain() {
+                let _ = tx.send(Err(HostError::Protocol("IPC session cleared".to_string())));
+            }
+        }
         if let Ok(mut rev) = self.synced_config_revision.lock() {
             *rev = None;
         }
@@ -1410,6 +1757,30 @@ impl ToolSessionState {
             self.completed_steps.join("، ")
         } else {
             self.completed_steps.join(", ")
+        }
+    }
+
+    fn ambiguous_response(
+        &self,
+        req: &OsToolRequest,
+        summary: String,
+        is_safe: bool,
+        rankable: bool,
+        candidates: Vec<OsToolCandidate>,
+        question: Option<String>,
+    ) -> OsToolResponse {
+        OsToolResponse {
+            request_id: req.request_id.clone(),
+            status: OsToolStatus::Ambiguous,
+            summary,
+            completed_steps: self.completed_steps.clone(),
+            category: None,
+            confirmed_by: None,
+            touch_id_verified: None,
+            is_safe: Some(is_safe),
+            rankable: Some(rankable),
+            candidates,
+            question,
         }
     }
 
@@ -1623,7 +1994,7 @@ mod tests {
                 IpcOutbound::SecurityAbort { id, .. } => {
                     emit_abort_response(&self.inbound_tx, id);
                 }
-                IpcOutbound::OsToolResponse(_) => {}
+                IpcOutbound::OsToolResponse(_) | IpcOutbound::AudioTranscribe { .. } => {}
             }
             Ok(())
         }
@@ -2674,9 +3045,45 @@ mod tests {
 
         *next_vec.lock().unwrap() = unit_vec(0, 2, 0.25); // ~0.97: passes Strict 0.75
         assert!(
-            host.evaluate_voice_confirmation("act-1", &vec![500i16; 1_000])
-                .expect("verified owner confirmation"),
-            "0.97 score must pass Strict 0.75 threshold"
+            !host
+                .evaluate_voice_confirmation("act-1", &vec![500i16; 1_000])
+                .expect("missing STT session must fail closed"),
+            "Strict Voiceprint without spoken confirmation transcript must fail closed"
+        );
+        assert!(confirm_gate.0.lock().unwrap().is_empty());
+
+        assert!(
+            !host
+                .evaluate_voice_confirmation_with_transcript(
+                    "act-1",
+                    &vec![500i16; 1_000],
+                    Some("No, cancel."),
+                )
+                .expect("spoken rejection"),
+            "Strict Voiceprint + 'No, cancel.' must reject"
+        );
+        assert!(confirm_gate.0.lock().unwrap().is_empty());
+
+        assert!(
+            !host
+                .evaluate_voice_confirmation_with_transcript(
+                    "act-1",
+                    &vec![500i16; 1_000],
+                    Some("Wait, what?"),
+                )
+                .expect("ambiguous speech"),
+            "Strict Voiceprint + ambiguous speech must fail closed"
+        );
+        assert!(confirm_gate.0.lock().unwrap().is_empty());
+
+        assert!(
+            host.evaluate_voice_confirmation_with_transcript(
+                "act-1",
+                &vec![500i16; 1_000],
+                Some("Yes, confirm."),
+            )
+            .expect("verified owner confirmation"),
+            "0.97 score + 'Yes, confirm.' must pass Strict 0.75 threshold"
         );
         let delivered = confirm_gate.0.lock().unwrap();
         assert_eq!(delivered.len(), 1);
@@ -4144,5 +4551,626 @@ mod tests {
             );
             assert_eq!(res, GateOutcome::SafeAllowed);
         }
+    }
+
+    #[test]
+    fn host_e2e_ws_voice_confirmation_intent_and_disambiguation_with_real_python_sidecar() {
+        use crate::audio::voiceprint::{
+            LazyVoiceprintVerifier, VoiceprintEmbedder, VoiceprintGate, VoiceprintModelFactory,
+            VoiceprintProfileStore, WESPEAKER_EMBEDDING_DIM,
+        };
+        use crate::keychain::test_support::InMemoryKeychainAdapter;
+        use crate::keychain::KeychainStore;
+        use crate::os_tools::communication::{
+            CallKind, CommunicationAdapter, ContactInfo, CreateContactInput, EmailDraftInput,
+            EmailSummary, MessageService,
+        };
+        use crate::os_tools::files::{
+            FileManagerAdapter, FileMetadataInfo, ImageConvertOptions,
+        };
+        use crate::os_tools::secure_input::{SecureInputGuard, SecureInputState};
+        use crate::os_tools::utilities::{
+            NotificationBackend, NotificationDelivery, NotificationRequest, UtilityAdapter,
+        };
+        use crate::os_tools::windows::{ScreenRect, SnapPreset, SpacesView, WindowInfo, WindowManagerAdapter, WindowTarget};
+        use crate::os_tools::apps::{AppManagerAdapter, LaunchAppOptions, RunningAppInfo};
+        use crate::os_tools::executor::Tier1ToolExecutor;
+        use crate::os_tools::OsToolError;
+        use crate::safety::{CategoryLock, DeviceAuthError, DeviceAuthenticator};
+        use crate::settings::{
+            ApiKeyProvider, ByokSettingsManager, LlmSlotConfig, ProviderId, SttConfig,
+            SttProviderId,
+        };
+        use crate::settings::audit::{AuditLogQuery, SidecarCliAuditStore};
+        use crate::sidecar::SystemClock;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct StubAppAdapter(Mutex<Vec<String>>);
+        impl AppManagerAdapter for StubAppAdapter {
+            fn launch_app(&self, opts: &LaunchAppOptions) -> Result<String, OsToolError> {
+                Ok(opts.app_name.clone().unwrap_or_default())
+            }
+            fn quit_app(&self, app_name: Option<&str>, _: Option<&str>, _: Option<i32>, force: bool) -> Result<String, OsToolError> {
+                let name = app_name.unwrap_or("App").to_string();
+                self.0.lock().unwrap().push(format!("quit:{name}:force={force}"));
+                Ok(name)
+            }
+            fn set_app_visible(&self, n: &str, _: bool) -> Result<String, OsToolError> { Ok(n.to_string()) }
+            fn hide_other_apps(&self, _: Option<&str>) -> Result<usize, OsToolError> { Ok(0) }
+            fn list_running_apps(&self) -> Result<Vec<RunningAppInfo>, OsToolError> { Ok(vec![]) }
+            fn frontmost_app(&self) -> Result<Option<RunningAppInfo>, OsToolError> { Ok(None) }
+            fn list_installed_apps(&self, _: Option<&str>) -> Result<Vec<String>, OsToolError> { Ok(vec![]) }
+            fn list_login_items(&self) -> Result<Vec<String>, OsToolError> { Ok(vec![]) }
+            fn add_login_item(&self, p: &str, _: bool) -> Result<String, OsToolError> { Ok(p.to_string()) }
+            fn remove_login_item(&self, n: &str) -> Result<String, OsToolError> { Ok(n.to_string()) }
+        }
+
+        struct StubWindowAdapter;
+        impl WindowManagerAdapter for StubWindowAdapter {
+            fn list_windows(&self, _: Option<&str>) -> Result<Vec<WindowInfo>, OsToolError> { Ok(vec![]) }
+            fn focus_window(&self, _: &WindowTarget) -> Result<String, OsToolError> { Ok("Safari".into()) }
+            fn snap_window(&self, _: &WindowTarget, _: SnapPreset) -> Result<String, OsToolError> { Ok("Safari".into()) }
+            fn move_resize_window(&self, _: &WindowTarget, _: ScreenRect) -> Result<String, OsToolError> { Ok("Safari".into()) }
+            fn tile_two_up(&self, a: &str, b: &str) -> Result<(String, String), OsToolError> { Ok((a.into(), b.into())) }
+            fn set_minimized(&self, _: &WindowTarget, _: bool) -> Result<String, OsToolError> { Ok("Safari".into()) }
+            fn close_window(&self, _: &WindowTarget) -> Result<String, OsToolError> { Ok("Safari".into()) }
+            fn toggle_fullscreen(&self, _: &WindowTarget) -> Result<(String, bool), OsToolError> { Ok(("Safari".into(), true)) }
+            fn trigger_spaces_view(&self, v: SpacesView) -> Result<SpacesView, OsToolError> { Ok(v) }
+            fn set_stage_manager(&self, e: bool) -> Result<bool, OsToolError> { Ok(e) }
+        }
+
+        struct MultiFileAdapter(Mutex<Vec<String>>);
+        impl FileManagerAdapter for MultiFileAdapter {
+            fn search_files(&self, _: &str, _: Option<&str>, _: Option<&str>, _: bool, _: usize) -> Result<Vec<String>, OsToolError> {
+                Ok(vec![
+                    "/Users/owner/Documents/Draft report notes.txt".to_string(),
+                    "/Users/owner/Documents/report.pdf".to_string(),
+                ])
+            }
+            fn file_metadata(&self, p: &str) -> Result<FileMetadataInfo, OsToolError> {
+                Ok(FileMetadataInfo { path: p.to_string(), is_dir: false, size_bytes: 10, modified_epoch_secs: None, kind: None })
+            }
+            fn open_path(&self, p: &str, _: Option<&str>) -> Result<String, OsToolError> {
+                self.0.lock().unwrap().push(p.to_string());
+                Ok(p.to_string())
+            }
+            fn reveal_in_finder(&self, p: &str) -> Result<String, OsToolError> { Ok(p.to_string()) }
+            fn create_folder(&self, _: Option<&str>, n: &str) -> Result<String, OsToolError> { Ok(n.to_string()) }
+            fn copy_path(&self, _: &str, d: &str, _: bool) -> Result<String, OsToolError> { Ok(d.to_string()) }
+            fn move_or_rename(&self, _: &str, d: &str) -> Result<String, OsToolError> { Ok(d.to_string()) }
+            fn trash_paths(&self, p: &[String]) -> Result<Vec<String>, OsToolError> { Ok(p.to_vec()) }
+            fn empty_trash(&self) -> Result<String, OsToolError> { Ok("emptied".to_string()) }
+            fn compress_paths(&self, _: &[String], o: &str, _: bool) -> Result<String, OsToolError> { Ok(o.to_string()) }
+            fn convert_image(&self, o: &ImageConvertOptions) -> Result<String, OsToolError> { Ok(o.output_path.clone()) }
+            fn convert_document(&self, _: &str, f: &str, _: Option<&str>, _: bool) -> Result<String, OsToolError> { Ok(f.to_string()) }
+        }
+
+        struct StubUtilAdapter;
+        impl UtilityAdapter for StubUtilAdapter {
+            fn read_clipboard(&self) -> Result<Option<String>, OsToolError> { Ok(None) }
+            fn write_clipboard(&self, _: &str) -> Result<(), OsToolError> { Ok(()) }
+            fn send_notification(&self, _: &NotificationRequest) -> Result<NotificationDelivery, OsToolError> {
+                Ok(NotificationDelivery { backend: NotificationBackend::UserNotifications("com.ultron.assistant".to_string()) })
+            }
+        }
+
+        struct MultiCommAdapter {
+            deleted_contacts: Mutex<Vec<String>>,
+            deleted_emails: Mutex<Vec<String>>,
+        }
+        impl CommunicationAdapter for MultiCommAdapter {
+            fn search_contacts(&self, query: &str, _: usize) -> Result<Vec<ContactInfo>, OsToolError> {
+                if query.eq_ignore_ascii_case("Ahmed") {
+                    Ok(vec![
+                        ContactInfo {
+                            identifier: "cid-1".into(),
+                            full_name: "Ahmed Ali".into(),
+                            phones: vec!["+20100111222".into()],
+                            emails: vec![],
+                            organization: None,
+                        },
+                        ContactInfo {
+                            identifier: "cid-2".into(),
+                            full_name: "Ahmed Hassan".into(),
+                            phones: vec![],
+                            emails: vec!["ahmed.h@example.com".into()],
+                            organization: None,
+                        },
+                    ])
+                } else {
+                    Ok(vec![])
+                }
+            }
+            fn find_contact_by_id(&self, cid: &str) -> Result<Option<ContactInfo>, OsToolError> {
+                Ok(if cid == "cid-2" {
+                    Some(ContactInfo {
+                        identifier: "cid-2".into(),
+                        full_name: "Ahmed Hassan".into(),
+                        phones: vec![],
+                        emails: vec!["ahmed.h@example.com".into()],
+                        organization: None,
+                    })
+                } else {
+                    None
+                })
+            }
+            fn create_contact(&self, _: &CreateContactInput) -> Result<ContactInfo, OsToolError> { unreachable!() }
+            fn delete_contact(&self, q: &str) -> Result<String, OsToolError> {
+                self.deleted_contacts.lock().unwrap().push(format!("query:{q}"));
+                Ok(q.to_string())
+            }
+            fn delete_contact_by_id(&self, cid: &str) -> Result<String, OsToolError> {
+                self.deleted_contacts.lock().unwrap().push(cid.to_string());
+                Ok("Ahmed Hassan".to_string())
+            }
+            fn send_message(&self, r: &str, _: &str, _: MessageService) -> Result<String, OsToolError> { Ok(r.into()) }
+            fn open_chat(&self, r: &str, _: Option<&str>) -> Result<String, OsToolError> { Ok(r.into()) }
+            fn list_unread_emails(&self, _: usize) -> Result<Vec<EmailSummary>, OsToolError> { Ok(vec![]) }
+            fn search_emails(&self, q: &str, _: usize) -> Result<Vec<EmailSummary>, OsToolError> {
+                if q.eq_ignore_ascii_case("Invoice") {
+                    Ok(vec![
+                        EmailSummary {
+                            message_id: Some("9001".into()),
+                            sender: "billing@acme.com".into(),
+                            subject: "Q3 Invoice".into(),
+                            date_received: Some("Dec 1, 2026".into()),
+                        },
+                        EmailSummary {
+                            message_id: Some("9002".into()),
+                            sender: "finance@globex.com".into(),
+                            subject: "Q4 Invoice".into(),
+                            date_received: Some("Dec 15, 2026".into()),
+                        },
+                    ])
+                } else {
+                    Ok(vec![])
+                }
+            }
+            fn find_email_by_id(&self, mid: &str) -> Result<Option<EmailSummary>, OsToolError> {
+                Ok(if mid == "9002" {
+                    Some(EmailSummary {
+                        message_id: Some("9002".into()),
+                        sender: "finance@globex.com".into(),
+                        subject: "Q4 Invoice".into(),
+                        date_received: Some("Dec 15, 2026".into()),
+                    })
+                } else {
+                    None
+                })
+            }
+            fn draft_email(&self, i: &EmailDraftInput) -> Result<String, OsToolError> { Ok(i.recipient.clone()) }
+            fn send_email(&self, i: &EmailDraftInput) -> Result<String, OsToolError> { Ok(i.recipient.clone()) }
+            fn flag_or_mark_email(&self, s: &str, _: Option<bool>, _: Option<bool>) -> Result<String, OsToolError> { Ok(s.into()) }
+            fn delete_email(&self, s: &str) -> Result<String, OsToolError> {
+                self.deleted_emails.lock().unwrap().push(format!("query:{s}"));
+                Ok(s.into())
+            }
+            fn delete_email_by_id(&self, mid: &str) -> Result<String, OsToolError> {
+                self.deleted_emails.lock().unwrap().push(mid.to_string());
+                Ok("Q4 Invoice".into())
+            }
+            fn place_call(&self, r: &str, _: CallKind) -> Result<String, OsToolError> { Ok(r.into()) }
+        }
+
+        struct ClearGuard;
+        impl SecureInputGuard for ClearGuard {
+            fn check(&self) -> SecureInputState { SecureInputState::Clear }
+        }
+        struct OkAuth;
+        impl DeviceAuthenticator for OkAuth {
+            fn authenticate_owner(&self, _: &str) -> Result<(), DeviceAuthError> { Ok(()) }
+        }
+        struct OwnerEmbedder(Vec<f32>);
+        impl VoiceprintEmbedder for OwnerEmbedder {
+            fn embed_pcm_i16(&mut self, _: &[i16]) -> Result<Vec<f32>, AudioError> {
+                Ok(self.0.clone())
+            }
+        }
+        struct OwnerFactory(Vec<f32>);
+        impl VoiceprintModelFactory for OwnerFactory {
+            fn load(&self) -> Result<Box<dyn VoiceprintEmbedder>, AudioError> {
+                Ok(Box::new(OwnerEmbedder(self.0.clone())))
+            }
+            fn is_available(&self) -> bool { true }
+        }
+
+        struct SttBaseUrlTransport {
+            inner: TungsteniteIpcTransport,
+            stt_base_url: String,
+        }
+        struct SttBaseUrlSender {
+            inner: Arc<dyn IpcSender>,
+            stt_base_url: String,
+        }
+        impl IpcSender for SttBaseUrlSender {
+            fn send(&self, message: &IpcOutbound) -> Result<(), IpcError> {
+                match message {
+                    IpcOutbound::ConfigSync {
+                        fast_router,
+                        vision_computer_use,
+                        stt,
+                        tts,
+                        capabilities,
+                        session_timeout_seconds,
+                    } => {
+                        let mut stt_mod = (**stt).clone();
+                        stt_mod.base_url = Some(self.stt_base_url.clone());
+                        self.inner.send(&IpcOutbound::ConfigSync {
+                            fast_router: fast_router.clone(),
+                            vision_computer_use: vision_computer_use.clone(),
+                            stt: Box::new(stt_mod),
+                            tts: tts.clone(),
+                            capabilities: capabilities.clone(),
+                            session_timeout_seconds: *session_timeout_seconds,
+                        })
+                    }
+                    other => self.inner.send(other),
+                }
+            }
+        }
+        impl IpcTransport for SttBaseUrlTransport {
+            fn connect(&self, port: u16, token: &str) -> Result<IpcConnection, IpcError> {
+                let (tx, rx) = self.inner.connect(port, token)?;
+                Ok((
+                    Arc::new(SttBaseUrlSender {
+                        inner: tx,
+                        stt_base_url: self.stt_base_url.clone(),
+                    }),
+                    rx,
+                ))
+            }
+        }
+
+        fn tool_completion_json(name: &str, args: serde_json::Value) -> String {
+            serde_json::json!({
+                "id": "chatcmpl-rust-e2e",
+                "object": "chat.completion",
+                "created": 1_700_000_000,
+                "model": "stub-model",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": args.to_string(),
+                            }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            }).to_string()
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stub_port = listener.local_addr().unwrap().port();
+        let llm_bodies = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            tool_completion_json("quit_application", serde_json::json!({"app_name": "Chrome", "force": true})),
+            tool_completion_json("quit_application", serde_json::json!({"app_name": "Chrome", "force": true})),
+            tool_completion_json("search_files", serde_json::json!({"query": "report", "open_after_find": true})),
+            tool_completion_json("manage_contacts", serde_json::json!({"operation": "delete_contact", "query": "Ahmed"})),
+            tool_completion_json("manage_contacts", serde_json::json!({"operation": "delete_contact", "contact_id": "cid-2", "query": "Ahmed Hassan"})),
+            tool_completion_json("send_message", serde_json::json!({"operation": "delete_email", "query": "Invoice"})),
+            tool_completion_json("send_message", serde_json::json!({"operation": "delete_email", "message_id": "9002"})),
+        ])));
+        let stt_bodies = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            serde_json::json!({"text": "Wait, what?", "language": "english"}).to_string(),
+            serde_json::json!({"text": "No, cancel.", "language": "english"}).to_string(),
+            serde_json::json!({"text": "Yes, confirm.", "language": "english"}).to_string(),
+            serde_json::json!({"text": "Yes, confirm.", "language": "english"}).to_string(),
+            serde_json::json!({"text": "No, cancel.", "language": "english"}).to_string(),
+        ])));
+        let llm_q = llm_bodies.clone();
+        let stt_q = stt_bodies.clone();
+        let server_stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = server_stop.clone();
+        listener.set_nonblocking(true).unwrap();
+        let srv_handle = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 2048];
+                        let mut header_end = None;
+                        while header_end.is_none() {
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    header_end = buf.windows(4).position(|w| w == b"\r\n\r\n");
+                                }
+                            }
+                        }
+                        let mut req_line = String::new();
+                        if let Some(hend) = header_end {
+                            let hdr = String::from_utf8_lossy(&buf[..hend]);
+                            req_line = hdr.lines().next().unwrap_or("").to_string();
+                            let content_len = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            let total_needed = hend + 4 + content_len;
+                            while buf.len() < total_needed {
+                                match stream.read(&mut chunk) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                                }
+                            }
+                        }
+                        let body = if req_line.contains("/audio/transcriptions") {
+                            stt_q.lock().unwrap().pop_front().unwrap_or_else(|| "{}".to_string())
+                        } else {
+                            llm_q.lock().unwrap().pop_front().unwrap_or_else(|| "{}".to_string())
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let uniq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("ultron-e2e-bugs-{uniq}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("memory.db");
+        let vp_path = dir.join("voiceprint.json");
+
+        let mut owner_vec = vec![0.0f32; WESPEAKER_EMBEDDING_DIM];
+        owner_vec[0] = 1.0;
+        let vp_store = Arc::new(VoiceprintProfileStore::load_or_default(&vp_path).unwrap());
+        vp_store
+            .enroll_embeddings(&[owner_vec.clone(), owner_vec.clone(), owner_vec.clone()], true)
+            .unwrap();
+        let vp_gate = Arc::new(VoiceprintGate::new(
+            vp_store,
+            Arc::new(LazyVoiceprintVerifier::new(Arc::new(OwnerFactory(owner_vec)))),
+            3,
+        ));
+
+        let settings = Arc::new(
+            ByokSettingsManager::load_or_default(
+                dir.join("byok_settings.json"),
+                KeychainStore::new(Arc::new(InMemoryKeychainAdapter::new())),
+            )
+            .unwrap(),
+        );
+        settings.set_provider_api_key(ApiKeyProvider::Custom, "sk-stub-llm").unwrap();
+        settings.set_provider_api_key(ApiKeyProvider::Openai, "sk-stub-stt").unwrap();
+        let llm_base_url = format!("http://127.0.0.1:{stub_port}/v1");
+        let stt_base_url = format!("http://127.0.0.1:{stub_port}/v1/audio/transcriptions");
+        settings
+            .update_slots(
+                LlmSlotConfig {
+                    provider: ProviderId::Custom,
+                    model: "stub-router".to_string(),
+                    base_url: Some(llm_base_url.clone()),
+                },
+                LlmSlotConfig {
+                    provider: ProviderId::Custom,
+                    model: "stub-vision".to_string(),
+                    base_url: Some(llm_base_url),
+                },
+            )
+            .unwrap();
+        settings
+            .update_speech(
+                SttConfig {
+                    provider: SttProviderId::Openai,
+                    model: "whisper-large-v3-turbo".to_string(),
+                },
+                crate::settings::TtsConfig::default(),
+            )
+            .unwrap();
+
+        let (sidecar_dir, python_bin) = crate::sidecar::PythonSidecarLauncher::discover_paths().unwrap();
+        let launcher = Arc::new(dev_sidecar_launcher().with_memory_db_path(db_path.clone()));
+        let sidecar = SidecarManager::new(launcher, Arc::new(SystemClock::new()));
+        let hud = Arc::new(FakeHudHost::new());
+        let engine = Arc::new(ConfirmationGateEngine::with_timeout(
+            Duration::from_secs(6),
+            Arc::new(OkAuth),
+        ));
+        let apps = Arc::new(StubAppAdapter(Mutex::new(Vec::new())));
+        let files = Arc::new(MultiFileAdapter(Mutex::new(Vec::new())));
+        let comm = Arc::new(MultiCommAdapter {
+            deleted_contacts: Mutex::new(Vec::new()),
+            deleted_emails: Mutex::new(Vec::new()),
+        });
+        let tier1 = Arc::new(
+            Tier1ToolExecutor::new(
+                apps.clone(),
+                Arc::new(StubWindowAdapter),
+                files.clone(),
+                Arc::new(StubUtilAdapter),
+                None,
+                Arc::new(ClearGuard),
+            )
+            .with_communication(comm.clone()),
+        );
+
+        let host = Arc::new(
+            UltronHost::new(
+                sidecar,
+                Arc::new(SttBaseUrlTransport {
+                    inner: TungsteniteIpcTransport,
+                    stt_base_url,
+                }),
+                hud,
+            )
+            .with_settings(settings)
+            .with_audit_store(Arc::new(SidecarCliAuditStore::with_paths(
+                db_path,
+                sidecar_dir,
+                python_bin,
+            )))
+            .with_voiceprint_gate(vp_gate)
+            .with_confirmation_engine(engine.clone())
+            .with_tool_executor(tier1),
+        );
+
+        let pcm = vec![400i16; 1_600];
+
+        // --- Bug 1 E2E: Strict Voiceprint passed + Ambiguous -> stays pending; + "No, cancel." -> rejects ---
+        let h1 = host.clone();
+        let j1 = std::thread::spawn(move || h1.issue_command("Force quit Chrome"));
+        let dl = std::time::Instant::now() + Duration::from_secs(10);
+        let act1 = loop {
+            if let Some(p) = engine.active_pending() {
+                break p.action_id;
+            }
+            if j1.is_finished() {
+                let res = j1.join().unwrap();
+                panic!("j1 finished before entering confirmation gate: {res:?}");
+            }
+            assert!(std::time::Instant::now() < dl, "timed out waiting for j1 confirmation gate");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(!host.evaluate_voice_confirmation(&act1, &pcm).unwrap());
+        assert!(engine.active_pending().is_some(), "Ambiguous phrase must keep gate active");
+        assert!(!host.evaluate_voice_confirmation(&act1, &pcm).unwrap());
+        let res1 = j1.join().unwrap().expect("rejected command completes");
+        assert_eq!(res1.error_code.as_deref(), Some("confirmation_rejected"));
+        assert!(apps.0.lock().unwrap().is_empty(), "spoken rejection must never quit Chrome");
+
+        // --- Bug 1 E2E: Strict Voiceprint passed + "Yes, confirm." -> executes ---
+        let h2 = host.clone();
+        let j2 = std::thread::spawn(move || h2.issue_command("Force quit Chrome"));
+        let dl = std::time::Instant::now() + Duration::from_secs(10);
+        let act2 = loop {
+            if let Some(p) = engine.active_pending() {
+                break p.action_id;
+            }
+            if j2.is_finished() {
+                let res = j2.join().unwrap();
+                panic!("j2 finished before entering confirmation gate: {res:?}");
+            }
+            assert!(std::time::Instant::now() < dl, "timed out waiting for j2 confirmation gate");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(host.evaluate_voice_confirmation(&act2, &pcm).unwrap());
+        let res2 = j2.join().unwrap().expect("confirmed command completes");
+        assert_eq!(res2.reply, "Force quit Chrome.");
+        assert_eq!(*apps.0.lock().unwrap(), vec!["quit:Chrome:force=true"]);
+
+        let audit_fq = host
+            .query_audit_logs(&AuditLogQuery {
+                tool_name: Some("quit_application".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(audit_fq
+            .entries
+            .iter()
+            .any(|e| e.voiceprint_status == "verified_strict"));
+
+        // --- Bug 2 E2E (Safe rankable): search_files ranks & announces chosen report.pdf ---
+        let res_search = host.issue_command("Open report").expect("search_files E2E");
+        assert_eq!(res_search.chosen_target.as_deref(), Some("report.pdf"));
+        assert!(res_search.reply.contains("report.pdf"));
+        assert_eq!(
+            *files.0.lock().unwrap(),
+            vec!["/Users/owner/Documents/report.pdf"]
+        );
+
+        // --- Bug 2 E2E (Sensitive contact): Ambiguous -> Clarifying Question -> contact_id -> Gate shows exact target -> Confirm -> deletes cid-2 ---
+        let res_c1 = host
+            .issue_command("Delete contact Ahmed")
+            .expect("ambiguous delete_contact returns clarifying question");
+        assert_eq!(res_c1.action, "clarifying_question");
+        assert!(res_c1.needs_follow_up);
+        assert!(res_c1.reply.contains("Ahmed Ali"));
+        assert!(comm.deleted_contacts.lock().unwrap().is_empty());
+
+        let h_c2 = host.clone();
+        let j_c2 = std::thread::spawn(move || h_c2.issue_command("Ahmed Hassan"));
+        let dl = std::time::Instant::now() + Duration::from_secs(10);
+        let pending_c = loop {
+            if let Some(p) = engine.active_pending() {
+                break p;
+            }
+            if j_c2.is_finished() {
+                let res = j_c2.join().unwrap();
+                panic!("j_c2 finished before entering confirmation gate: {res:?}");
+            }
+            assert!(std::time::Instant::now() < dl, "timed out waiting for j_c2 confirmation gate");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(pending_c.category, CategoryLock::FileDeletion);
+        assert!(
+            pending_c.action_label.contains("Ahmed Hassan")
+                && pending_c.action_label.contains("ahmed.h@example.com"),
+            "Confirmation Gate must clearly identify exact chosen contact, got: {}",
+            pending_c.action_label
+        );
+        assert!(host
+            .evaluate_voice_confirmation(&pending_c.action_id, &pcm)
+            .unwrap());
+        let res_c2 = j_c2.join().unwrap().expect("targeted delete_contact completes");
+        assert!(res_c2.reply.contains("Ahmed Hassan"));
+        assert_eq!(*comm.deleted_contacts.lock().unwrap(), vec!["cid-2"]);
+
+        // --- Bug 2 E2E (Sensitive email): Ambiguous -> Clarifying Question -> message_id -> Gate shows exact target -> Reject -> never deletes ---
+        let res_e1 = host
+            .issue_command("Delete email Invoice")
+            .expect("ambiguous delete_email returns clarifying question");
+        assert_eq!(res_e1.action, "clarifying_question");
+        assert!(res_e1.needs_follow_up);
+        assert!(res_e1.reply.contains("Q3 Invoice"));
+        assert!(comm.deleted_emails.lock().unwrap().is_empty());
+
+        let h_e2 = host.clone();
+        let j_e2 = std::thread::spawn(move || h_e2.issue_command("the Q4 one"));
+        let dl = std::time::Instant::now() + Duration::from_secs(10);
+        let pending_e = loop {
+            if let Some(p) = engine.active_pending() {
+                break p;
+            }
+            if j_e2.is_finished() {
+                let res = j_e2.join().unwrap();
+                panic!("j_e2 finished before entering confirmation gate: {res:?}");
+            }
+            assert!(std::time::Instant::now() < dl, "timed out waiting for j_e2 confirmation gate");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            pending_e.action_label.contains("Q4 Invoice")
+                && pending_e.action_label.contains("finance@globex.com"),
+            "Confirmation Gate must clearly identify exact chosen email, got: {}",
+            pending_e.action_label
+        );
+        assert!(!host
+            .evaluate_voice_confirmation(&pending_e.action_id, &pcm)
+            .unwrap());
+        let res_e2 = j_e2.join().unwrap().expect("rejected delete_email completes");
+        assert_eq!(res_e2.error_code.as_deref(), Some("confirmation_rejected"));
+        assert!(comm.deleted_emails.lock().unwrap().is_empty());
+
+        host.shutdown().expect("clean shutdown");
+        server_stop.store(true, Ordering::SeqCst);
+        let _ = srv_handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

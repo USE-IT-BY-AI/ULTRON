@@ -270,6 +270,8 @@ impl fmt::Debug for RuntimeSlotConfig {
 pub struct RuntimeSttConfig {
     pub provider: SttProviderId,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
     #[serde(default)]
     pub api_key: Option<String>,
 }
@@ -722,6 +724,7 @@ impl ByokSettingsManager {
                 stt: RuntimeSttConfig {
                     provider: guard.stt.provider,
                     model: guard.stt.model.clone(),
+                    base_url: None,
                     api_key: stt_key,
                 },
                 tts: RuntimeTtsConfig {
@@ -1035,6 +1038,7 @@ mod tests {
             stt: RuntimeSttConfig {
                 provider: SttProviderId::Groq,
                 model: "whisper-large-v3-turbo".to_string(),
+                base_url: None,
                 api_key: Some("gsk-super-secret-stt-789".to_string()),
             },
             tts: RuntimeTtsConfig {

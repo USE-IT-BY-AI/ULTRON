@@ -1,0 +1,1181 @@
+use super::files::expand_tilde_path;
+use super::utilities::current_bundle_identifier;
+use super::{
+    dlopen_sym, run_checked_command, run_osascript, try_private_with_fallback, wait_slot_timeout,
+    AsyncResultSlot, FallbackOutcome, OsToolError,
+};
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioVolumeState {
+    pub output_volume: u8,
+    pub muted: bool,
+    pub input_volume: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDeviceInfo {
+    pub id: u32,
+    pub name: String,
+    pub is_output: bool,
+    pub is_input: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaPlaybackCommand {
+    PlayPause,
+    Play,
+    Pause,
+    NextTrack,
+    PreviousTrack,
+    NowPlaying,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaApp {
+    Music,
+    Spotify,
+    Tv,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScreenshotOptions {
+    pub output_path: Option<String>,
+    pub to_clipboard: bool,
+    pub selection: bool,
+    pub window_id: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordingKind {
+    Screen,
+    Audio,
+    Movie,
+}
+
+pub trait MediaAdapter: Send + Sync {
+    fn get_volume(&self) -> Result<AudioVolumeState, OsToolError>;
+    fn set_volume(&self, percent: u8) -> Result<u8, OsToolError>;
+    fn adjust_volume(&self, delta: i16) -> Result<u8, OsToolError>;
+    fn set_mute(&self, muted: Option<bool>) -> Result<bool, OsToolError>;
+    fn set_mic_volume(&self, percent: u8) -> Result<u8, OsToolError>;
+    fn list_audio_devices(&self) -> Result<Vec<AudioDeviceInfo>, OsToolError>;
+    fn switch_audio_device(&self, name: &str, is_input: bool) -> Result<String, OsToolError>;
+    fn media_playback(
+        &self,
+        cmd: MediaPlaybackCommand,
+    ) -> Result<FallbackOutcome<String>, OsToolError>;
+    fn control_media_app(
+        &self,
+        app: MediaApp,
+        action: &str,
+        query: Option<&str>,
+    ) -> Result<String, OsToolError>;
+    fn speak_text(&self, text: &str, voice: Option<&str>, rate: Option<u32>) -> Result<(), OsToolError>;
+    fn play_sound(&self, path: &str) -> Result<String, OsToolError>;
+    fn take_screenshot(
+        &self,
+        opts: &ScreenshotOptions,
+    ) -> Result<FallbackOutcome<String>, OsToolError>;
+    fn start_recording(
+        &self,
+        kind: RecordingKind,
+        output_path: Option<&str>,
+    ) -> Result<String, OsToolError>;
+    fn stop_recording(&self) -> Result<String, OsToolError>;
+}
+
+pub(crate) trait MediaPrivateHooks: Send + Sync {
+    fn private_media_remote(&self, cmd: MediaPlaybackCommand) -> Result<String, OsToolError>;
+    fn public_media_fallback(&self, cmd: MediaPlaybackCommand) -> Result<String, OsToolError>;
+    fn native_screen_capture(&self, output_path: &str) -> Result<String, OsToolError>;
+    fn public_screencapture_fallback(&self, opts: &ScreenshotOptions) -> Result<String, OsToolError>;
+}
+
+#[derive(Default)]
+struct LiveMediaHooks;
+
+#[cfg(target_os = "macos")]
+mod coreaudio_imp {
+    use super::*;
+    use core_foundation_sys::base::{CFRelease, CFTypeRef};
+    use core_foundation_sys::string::{kCFStringEncodingUTF8, CFStringGetCString, CFStringRef};
+    use objc2_core_audio::{
+        kAudioDevicePropertyMute, kAudioDevicePropertyStreams, kAudioDevicePropertyVolumeScalar,
+        kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioHardwarePropertyDevices, kAudioObjectPropertyElementMain, kAudioObjectPropertyName,
+        kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput,
+        kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject, AudioObjectGetPropertyData,
+        AudioObjectGetPropertyDataSize, AudioObjectID, AudioObjectPropertyAddress,
+        AudioObjectSetPropertyData,
+    };
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::ptr::{null, NonNull};
+
+    fn default_device(selector: u32) -> Result<AudioObjectID, OsToolError> {
+        let addr = AudioObjectPropertyAddress {
+            mSelector: selector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain,
+        };
+        let mut device_id: AudioObjectID = 0;
+        let mut size = size_of::<AudioObjectID>() as u32;
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                kAudioObjectSystemObject as AudioObjectID,
+                NonNull::from(&addr),
+                0,
+                null(),
+                NonNull::from(&mut size),
+                NonNull::from(&mut device_id).cast(),
+            )
+        };
+        if status != 0 || device_id == 0 {
+            return Err(OsToolError::Execution(format!(
+                "CoreAudio default device query failed ({status})"
+            )));
+        }
+        Ok(device_id)
+    }
+
+    fn device_name(device_id: AudioObjectID) -> Option<String> {
+        let addr = AudioObjectPropertyAddress {
+            mSelector: kAudioObjectPropertyName,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain,
+        };
+        let mut cf_name: CFStringRef = null();
+        let mut size = size_of::<CFStringRef>() as u32;
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                device_id,
+                NonNull::from(&addr),
+                0,
+                null(),
+                NonNull::from(&mut size),
+                NonNull::from(&mut cf_name).cast(),
+            )
+        };
+        if status != 0 || cf_name.is_null() {
+            return None;
+        }
+        let mut buf = [0i8; 256];
+        let ok = unsafe { CFStringGetCString(cf_name, buf.as_mut_ptr(), buf.len() as isize, kCFStringEncodingUTF8) };
+        unsafe { CFRelease(cf_name as CFTypeRef) };
+        if ok == 0 {
+            return None;
+        }
+        let cstr = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
+        Some(cstr.to_string_lossy().to_string())
+    }
+
+    fn has_streams(device_id: AudioObjectID, scope: u32) -> bool {
+        let addr = AudioObjectPropertyAddress {
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: scope,
+            mElement: kAudioObjectPropertyElementMain,
+        };
+        let mut size: u32 = 0;
+        let status = unsafe {
+            AudioObjectGetPropertyDataSize(
+                device_id,
+                NonNull::from(&addr),
+                0,
+                null(),
+                NonNull::from(&mut size),
+            )
+        };
+        status == 0 && size > 0
+    }
+
+    pub fn list_devices() -> Result<Vec<AudioDeviceInfo>, OsToolError> {
+        let addr = AudioObjectPropertyAddress {
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain,
+        };
+        let mut size: u32 = 0;
+        let status = unsafe {
+            AudioObjectGetPropertyDataSize(
+                kAudioObjectSystemObject as AudioObjectID,
+                NonNull::from(&addr),
+                0,
+                null(),
+                NonNull::from(&mut size),
+            )
+        };
+        if status != 0 || size == 0 {
+            return Err(OsToolError::Execution(format!(
+                "CoreAudio device enumeration failed ({status})"
+            )));
+        }
+        let count = (size as usize) / size_of::<AudioObjectID>();
+        let mut ids = vec![0u32; count];
+        let status2 = unsafe {
+            AudioObjectGetPropertyData(
+                kAudioObjectSystemObject as AudioObjectID,
+                NonNull::from(&addr),
+                0,
+                null(),
+                NonNull::from(&mut size),
+                NonNull::new(ids.as_mut_ptr() as *mut c_void).ok_or_else(|| {
+                    OsToolError::Execution("empty CoreAudio device allocation".to_string())
+                })?,
+            )
+        };
+        if status2 != 0 {
+            return Err(OsToolError::Execution(format!(
+                "CoreAudio device list read failed ({status2})"
+            )));
+        }
+        let out = ids
+            .into_iter()
+            .filter_map(|id| {
+                let name = device_name(id)?;
+                Some(AudioDeviceInfo {
+                    id,
+                    name,
+                    is_output: has_streams(id, kAudioObjectPropertyScopeOutput),
+                    is_input: has_streams(id, kAudioObjectPropertyScopeInput),
+                })
+            })
+            .collect();
+        Ok(out)
+    }
+
+    pub fn switch_default_device(query: &str, is_input: bool) -> Result<String, OsToolError> {
+        let clean = query.trim().to_lowercase();
+        if clean.is_empty() {
+            return Err(OsToolError::InvalidInput("device_name cannot be empty".to_string()));
+        }
+        let devices = list_devices()?;
+        let matched = devices
+            .into_iter()
+            .find(|d| {
+                (if is_input { d.is_input } else { d.is_output })
+                    && d.name.to_lowercase().contains(&clean)
+            })
+            .ok_or_else(|| {
+                OsToolError::Execution(format!("no matching audio device found for '{query}'"))
+            })?;
+        let addr = AudioObjectPropertyAddress {
+            mSelector: if is_input {
+                kAudioHardwarePropertyDefaultInputDevice
+            } else {
+                kAudioHardwarePropertyDefaultOutputDevice
+            },
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain,
+        };
+        let mut id = matched.id;
+        let status = unsafe {
+            AudioObjectSetPropertyData(
+                kAudioObjectSystemObject as AudioObjectID,
+                NonNull::from(&addr),
+                0,
+                null(),
+                size_of::<AudioObjectID>() as u32,
+                NonNull::from(&mut id).cast(),
+            )
+        };
+        if status != 0 {
+            return Err(OsToolError::Execution(format!(
+                "CoreAudio default device switch failed ({status})"
+            )));
+        }
+        Ok(matched.name)
+    }
+
+    pub fn get_device_scalar_volume(is_input: bool) -> Result<u8, OsToolError> {
+        let dev = default_device(if is_input {
+            kAudioHardwarePropertyDefaultInputDevice
+        } else {
+            kAudioHardwarePropertyDefaultOutputDevice
+        })?;
+        let scope = if is_input {
+            kAudioObjectPropertyScopeInput
+        } else {
+            kAudioObjectPropertyScopeOutput
+        };
+        for element in [kAudioObjectPropertyElementMain, 1, 2] {
+            let addr = AudioObjectPropertyAddress {
+                mSelector: kAudioDevicePropertyVolumeScalar,
+                mScope: scope,
+                mElement: element,
+            };
+            let mut scalar: f32 = 0.0;
+            let mut size = size_of::<f32>() as u32;
+            let status = unsafe {
+                AudioObjectGetPropertyData(
+                    dev,
+                    NonNull::from(&addr),
+                    0,
+                    null(),
+                    NonNull::from(&mut size),
+                    NonNull::from(&mut scalar).cast(),
+                )
+            };
+            if status == 0 {
+                return Ok((scalar.clamp(0.0, 1.0) * 100.0).round() as u8);
+            }
+        }
+        Err(OsToolError::Execution(
+            "CoreAudio device does not expose scalar volume".to_string(),
+        ))
+    }
+
+    pub fn get_device_mute() -> Result<bool, OsToolError> {
+        let dev = default_device(kAudioHardwarePropertyDefaultOutputDevice)?;
+        let addr = AudioObjectPropertyAddress {
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain,
+        };
+        let mut muted: u32 = 0;
+        let mut size = size_of::<u32>() as u32;
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                dev,
+                NonNull::from(&addr),
+                0,
+                null(),
+                NonNull::from(&mut size),
+                NonNull::from(&mut muted).cast(),
+            )
+        };
+        if status != 0 {
+            return Err(OsToolError::Execution(format!(
+                "CoreAudio mute query failed ({status})"
+            )));
+        }
+        Ok(muted != 0)
+    }
+
+    pub fn set_device_scalar_volume(is_input: bool, percent: u8) -> Result<u8, OsToolError> {
+        let clamped = percent.min(100);
+        let dev = default_device(if is_input {
+            kAudioHardwarePropertyDefaultInputDevice
+        } else {
+            kAudioHardwarePropertyDefaultOutputDevice
+        })?;
+        let scope = if is_input {
+            kAudioObjectPropertyScopeInput
+        } else {
+            kAudioObjectPropertyScopeOutput
+        };
+        let mut scalar: f32 = f32::from(clamped) / 100.0;
+        let mut updated = false;
+        for element in [kAudioObjectPropertyElementMain, 1, 2] {
+            let addr = AudioObjectPropertyAddress {
+                mSelector: kAudioDevicePropertyVolumeScalar,
+                mScope: scope,
+                mElement: element,
+            };
+            let status = unsafe {
+                AudioObjectSetPropertyData(
+                    dev,
+                    NonNull::from(&addr),
+                    0,
+                    null(),
+                    size_of::<f32>() as u32,
+                    NonNull::from(&mut scalar).cast(),
+                )
+            };
+            if status == 0 {
+                updated = true;
+            }
+        }
+        if !updated {
+            return Err(OsToolError::Execution(
+                "CoreAudio device does not expose scalar volume property".to_string(),
+            ));
+        }
+        Ok(clamped)
+    }
+
+    pub fn set_device_mute(muted: bool) -> Result<bool, OsToolError> {
+        let dev = default_device(kAudioHardwarePropertyDefaultOutputDevice)?;
+        let mut val: u32 = u32::from(muted);
+        let addr = AudioObjectPropertyAddress {
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain,
+        };
+        let status = unsafe {
+            AudioObjectSetPropertyData(
+                dev,
+                NonNull::from(&addr),
+                0,
+                null(),
+                size_of::<u32>() as u32,
+                NonNull::from(&mut val).cast(),
+            )
+        };
+        if status != 0 {
+            return Err(OsToolError::Execution(format!(
+                "CoreAudio mute update failed ({status})"
+            )));
+        }
+        Ok(muted)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod media_priv {
+    use super::*;
+    use block2::RcBlock;
+    use objc2::AnyThread;
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
+    use objc2_core_graphics::CGImage;
+    use objc2_foundation::{NSDictionary, NSError};
+    use objc2_screen_capture_kit::{
+        SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
+    };
+    use std::ffi::c_void;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    pub fn send_media_remote(cmd: MediaPlaybackCommand) -> Result<String, OsToolError> {
+        let mr_cmd: u32 = match cmd {
+            MediaPlaybackCommand::Play => 0,
+            MediaPlaybackCommand::Pause => 1,
+            MediaPlaybackCommand::PlayPause => 2,
+            MediaPlaybackCommand::NextTrack => 4,
+            MediaPlaybackCommand::PreviousTrack => 5,
+            MediaPlaybackCommand::NowPlaying => {
+                return Err(OsToolError::Execution(
+                    "NowPlaying uses public player bridge".to_string(),
+                ));
+            }
+        };
+        let sym = dlopen_sym(
+            c"/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote",
+            c"MRMediaRemoteSendCommand",
+        )
+        .ok_or_else(|| OsToolError::Execution("MediaRemote command unavailable".to_string()))?;
+        let send_fn: unsafe extern "C" fn(u32, *const c_void) -> u8 =
+            unsafe { std::mem::transmute(sym) };
+        let ok = unsafe { send_fn(mr_cmd, std::ptr::null()) != 0 };
+        if !ok {
+            return Err(OsToolError::Execution(
+                "MediaRemote command rejected".to_string(),
+            ));
+        }
+        let label = match cmd {
+            MediaPlaybackCommand::Play => "Playing media.",
+            MediaPlaybackCommand::Pause => "Paused media.",
+            MediaPlaybackCommand::PlayPause => "Toggled playback.",
+            MediaPlaybackCommand::NextTrack => "Skipped to next track.",
+            MediaPlaybackCommand::PreviousTrack => "Returned to previous track.",
+            MediaPlaybackCommand::NowPlaying => "",
+        };
+        Ok(label.to_string())
+    }
+
+    type SckBytesSlot = AsyncResultSlot<Result<Vec<u8>, String>>;
+
+    pub fn capture_via_screen_capture_kit(output_path: &str) -> Result<String, OsToolError> {
+        let bundle_id = current_bundle_identifier();
+        if bundle_id.is_none() {
+            return Err(OsToolError::Execution(
+                "ScreenCaptureKit requires bundled .app context".to_string(),
+            ));
+        }
+
+        let img_slot: SckBytesSlot = Arc::new((Mutex::new(None), Condvar::new()));
+        let sc_slot = img_slot.clone();
+        let sc_block = RcBlock::new(
+            move |content: *mut SCShareableContent, err: *mut NSError| {
+                let publish_err = |msg: String| {
+                    if let Ok(mut guard) = sc_slot.0.lock() {
+                        *guard = Some(Err(msg));
+                        sc_slot.1.notify_all();
+                    }
+                };
+                if content.is_null() {
+                    let msg = if !err.is_null() {
+                        unsafe { (&*err).localizedDescription().to_string() }
+                    } else {
+                        "ScreenCaptureKit returned empty content".to_string()
+                    };
+                    publish_err(msg);
+                    return;
+                }
+                let content_ref = unsafe { &*content };
+                let displays = unsafe { content_ref.displays() };
+                let Some(display) = displays.firstObject() else {
+                    publish_err("no display returned by ScreenCaptureKit".to_string());
+                    return;
+                };
+                let all_windows = unsafe { content_ref.windows() };
+                let excluded_windows: Vec<_> = all_windows
+                    .iter()
+                    .filter(|win| {
+                        unsafe { win.owningApplication() }
+                            .map(|app| {
+                                let bid = unsafe { app.bundleIdentifier().to_string() };
+                                is_password_manager_bundle(&bid)
+                            })
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                let excluded_arr = objc2_foundation::NSArray::from_retained_slice(&excluded_windows);
+                let filter = unsafe {
+                    SCContentFilter::initWithDisplay_excludingWindows(
+                        SCContentFilter::alloc(),
+                        &display,
+                        &excluded_arr,
+                    )
+                };
+                let scale = f64::from(unsafe { filter.pointPixelScale() }).max(1.0);
+                let config = unsafe { SCStreamConfiguration::new() };
+                unsafe {
+                    config.setWidth(((display.width() as f64) * scale).round() as usize);
+                    config.setHeight(((display.height() as f64) * scale).round() as usize);
+                }
+                let img_cb_slot = sc_slot.clone();
+                let img_block = RcBlock::new(move |cg_ptr: *mut CGImage, img_err: *mut NSError| {
+                    let outcome = if !cg_ptr.is_null() {
+                        let cg_ref = unsafe { &*cg_ptr };
+                        let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), cg_ref);
+                        let props = NSDictionary::new();
+                        let data = unsafe {
+                            rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props)
+                        };
+                        match data {
+                            Some(d) => Ok(d.to_vec()),
+                            None => Err("failed to encode PNG from CGImage".to_string()),
+                        }
+                    } else if !img_err.is_null() {
+                        Err(unsafe { (&*img_err).localizedDescription().to_string() })
+                    } else {
+                        Err("ScreenCaptureKit screenshot returned null image".to_string())
+                    };
+                    if let Ok(mut guard) = img_cb_slot.0.lock() {
+                        *guard = Some(outcome);
+                        img_cb_slot.1.notify_all();
+                    }
+                });
+                unsafe {
+                    SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
+                        &filter,
+                        &config,
+                        Some(&img_block),
+                    );
+                }
+            },
+        );
+        unsafe {
+            SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
+                false,
+                true,
+                &sc_block,
+            );
+        }
+        let png_bytes = wait_slot_timeout(
+            &img_slot,
+            Duration::from_secs(5),
+            "ScreenCaptureKit screenshot timed out",
+        )?
+        .map_err(OsToolError::Execution)?;
+        std::fs::write(output_path, png_bytes)
+            .map_err(|e| OsToolError::Execution(format!("failed to write screenshot: {e}")))?;
+        Ok(output_path.to_string())
+    }
+}
+
+pub fn clamp_volume_percent(raw: i32) -> u8 {
+    raw.clamp(0, 100) as u8
+}
+
+pub fn default_screenshot_path() -> PathBuf {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Some(home) = std::env::var_os("HOME") {
+        PathBuf::from(home)
+            .join("Desktop")
+            .join(format!("ULTRON-Screenshot-{ts}.png"))
+    } else {
+        PathBuf::from(format!("/tmp/ULTRON-Screenshot-{ts}.png"))
+    }
+}
+
+const PASSWORD_MANAGER_BUNDLE_IDS: &[&str] = &[
+    "com.1password.1password",
+    "com.agilebits.onepassword7",
+    "com.bitwarden.desktop",
+    "com.apple.keychainaccess",
+    "com.apple.passwords",
+    "org.keepassxc.keepassxc",
+    "com.dashlane.dashlane",
+    "com.lastpass.lastpass",
+];
+
+pub fn is_password_manager_bundle(bundle_id: &str) -> bool {
+    let lower = bundle_id.trim().to_lowercase();
+    PASSWORD_MANAGER_BUNDLE_IDS
+        .iter()
+        .any(|known| lower == *known || lower.starts_with(&format!("{known}.")))
+}
+
+pub fn hid_media_key_type(cmd: MediaPlaybackCommand) -> Option<u32> {
+    match cmd {
+        MediaPlaybackCommand::PlayPause
+        | MediaPlaybackCommand::Play
+        | MediaPlaybackCommand::Pause => Some(16), // NX_KEYTYPE_PLAY
+        MediaPlaybackCommand::NextTrack => Some(17), // NX_KEYTYPE_NEXT
+        MediaPlaybackCommand::PreviousTrack => Some(18), // NX_KEYTYPE_PREVIOUS
+        MediaPlaybackCommand::NowPlaying => None,
+    }
+}
+
+fn send_hid_media_key_jxa(key_type: u32) -> Result<(), OsToolError> {
+    let script = r#"ObjC.import("AppKit");
+ObjC.import("CoreGraphics");
+function run(argv) {
+    var keyType = parseInt(argv[0], 10);
+    [0x0a00, 0x0b00].forEach(function(flags) {
+        var ev = $.NSEvent.otherEventWithTypeLocationModifierFlagsTimestampWindowNumberContextSubtypeData1Data2(
+            14,
+            {x: 0, y: 0},
+            flags,
+            0,
+            0,
+            null,
+            8,
+            (keyType << 16) | flags,
+            -1
+        );
+        $.CGEventPost(0, ev.CGEvent);
+    });
+}"#;
+    let key_arg = key_type.to_string();
+    run_checked_command(
+        "/usr/bin/osascript",
+        &["-l", "JavaScript", "-e", script, "--", &key_arg],
+        "post HID media key",
+    )?;
+    Ok(())
+}
+
+fn is_media_app_running(app_name: &str) -> bool {
+    let script = r#"on run argv
+return application (item 1 of argv) is running
+end run"#;
+    run_osascript(script, &[app_name], "check running player")
+        .map(|s| s.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn dispatch_player_applescript(
+    app_name: &str,
+    cmd: MediaPlaybackCommand,
+) -> Result<String, OsToolError> {
+    let static_app = match app_name {
+        "Spotify" => "Spotify",
+        "TV" => "TV",
+        _ => "Music",
+    };
+    if matches!(cmd, MediaPlaybackCommand::NowPlaying) {
+        let expr = if static_app == "TV" {
+            "name of current track"
+        } else {
+            r#"(name of current track) & " — " & (artist of current track)"#
+        };
+        let script = format!(r#"tell application "{static_app}" to return {expr}"#);
+        return run_osascript(&script, &[], "read current track");
+    }
+
+    let verb = match cmd {
+        MediaPlaybackCommand::Play => "play",
+        MediaPlaybackCommand::Pause => "pause",
+        MediaPlaybackCommand::NextTrack => "next track",
+        MediaPlaybackCommand::PreviousTrack => "previous track",
+        MediaPlaybackCommand::PlayPause => "playpause",
+        MediaPlaybackCommand::NowPlaying => unreachable!(),
+    };
+    let script = format!("tell application \"{static_app}\" to {verb}");
+    run_osascript(&script, &[], "control media player")?;
+    Ok(format!("{verb} ({static_app})"))
+}
+
+pub fn normalize_media_playback_verb(raw: &str) -> MediaPlaybackCommand {
+    match raw.trim().to_lowercase().as_str() {
+        "play" => MediaPlaybackCommand::Play,
+        "pause" => MediaPlaybackCommand::Pause,
+        "next" | "next_track" => MediaPlaybackCommand::NextTrack,
+        "previous" | "previous_track" => MediaPlaybackCommand::PreviousTrack,
+        "now_playing" | "status" => MediaPlaybackCommand::NowPlaying,
+        _ => MediaPlaybackCommand::PlayPause,
+    }
+}
+
+impl MediaPrivateHooks for LiveMediaHooks {
+    fn private_media_remote(&self, cmd: MediaPlaybackCommand) -> Result<String, OsToolError> {
+        #[cfg(target_os = "macos")]
+        {
+            media_priv::send_media_remote(cmd)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = cmd;
+            Err(OsToolError::Execution("macOS only".to_string()))
+        }
+    }
+
+    fn public_media_fallback(&self, cmd: MediaPlaybackCommand) -> Result<String, OsToolError> {
+        if let Some(active_player) = ["Spotify", "Music", "TV"]
+            .into_iter()
+            .find(|app| is_media_app_running(app))
+        {
+            return dispatch_player_applescript(active_player, cmd);
+        }
+        if matches!(cmd, MediaPlaybackCommand::NowPlaying) {
+            return Ok("No media player is currently running.".to_string());
+        }
+        if let Some(key_type) = hid_media_key_type(cmd) {
+            if send_hid_media_key_jxa(key_type).is_ok() {
+                return Ok("Sent media key".to_string());
+            }
+        }
+        dispatch_player_applescript("Music", cmd)
+    }
+
+    fn native_screen_capture(&self, output_path: &str) -> Result<String, OsToolError> {
+        #[cfg(target_os = "macos")]
+        {
+            media_priv::capture_via_screen_capture_kit(output_path)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = output_path;
+            Err(OsToolError::Execution("macOS only".to_string()))
+        }
+    }
+
+    fn public_screencapture_fallback(&self, opts: &ScreenshotOptions) -> Result<String, OsToolError> {
+        let mut args: Vec<String> = vec!["-x".to_string()];
+        if opts.selection {
+            args.push("-i".to_string());
+        } else if let Some(wid) = opts.window_id {
+            args.push("-l".to_string());
+            args.push(wid.to_string());
+        }
+        if opts.to_clipboard {
+            args.push("-c".to_string());
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_checked_command("/usr/sbin/screencapture", &arg_refs, "capture screenshot to clipboard")?;
+            return Ok("clipboard".to_string());
+        }
+        let target = match &opts.output_path {
+            Some(p) => expand_tilde_path(p)?,
+            None => default_screenshot_path(),
+        };
+        let target_str = target.to_string_lossy().to_string();
+        args.push("--".to_string());
+        args.push(target_str.clone());
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_checked_command("/usr/sbin/screencapture", &arg_refs, "capture screenshot")?;
+        Ok(target_str)
+    }
+}
+
+pub struct MacOsMediaAdapter {
+    hooks: Box<dyn MediaPrivateHooks>,
+}
+
+impl Default for MacOsMediaAdapter {
+    fn default() -> Self {
+        Self {
+            hooks: Box::new(LiveMediaHooks),
+        }
+    }
+}
+
+impl MacOsMediaAdapter {
+    #[cfg(test)]
+    fn with_hooks(hooks: Box<dyn MediaPrivateHooks>) -> Self {
+        Self { hooks }
+    }
+}
+
+impl MediaAdapter for MacOsMediaAdapter {
+    fn get_volume(&self) -> Result<AudioVolumeState, OsToolError> {
+        #[cfg(target_os = "macos")]
+        if let (Ok(output_volume), Ok(muted)) = (
+            coreaudio_imp::get_device_scalar_volume(false),
+            coreaudio_imp::get_device_mute(),
+        ) {
+            return Ok(AudioVolumeState {
+                output_volume,
+                muted,
+                input_volume: coreaudio_imp::get_device_scalar_volume(true).ok(),
+            });
+        }
+        let out = run_osascript(
+            "return (output volume of (get volume settings) as text) & \"|\" & (output muted of (get volume settings) as text) & \"|\" & (input volume of (get volume settings) as text)",
+            &[],
+            "read audio volume settings",
+        )?;
+        let parts: Vec<&str> = out.split('|').collect();
+        let output_volume = parts
+            .first()
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .unwrap_or(50);
+        let muted = parts
+            .get(1)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("true"));
+        let input_volume = parts.get(2).and_then(|s| s.trim().parse::<u8>().ok());
+        Ok(AudioVolumeState {
+            output_volume,
+            muted,
+            input_volume,
+        })
+    }
+
+    fn set_volume(&self, percent: u8) -> Result<u8, OsToolError> {
+        let clamped = percent.min(100);
+        #[cfg(target_os = "macos")]
+        if let Ok(v) = coreaudio_imp::set_device_scalar_volume(false, clamped) {
+            return Ok(v);
+        }
+        let val = clamped.to_string();
+        run_osascript(
+            r#"on run argv
+set volNum to (item 1 of argv) as integer
+set volume output volume volNum
+end run"#,
+            &[&val],
+            "set output volume",
+        )?;
+        Ok(clamped)
+    }
+
+    fn adjust_volume(&self, delta: i16) -> Result<u8, OsToolError> {
+        let current = self.get_volume()?;
+        let next = clamp_volume_percent(i32::from(current.output_volume) + i32::from(delta));
+        self.set_volume(next)
+    }
+
+    fn set_mute(&self, muted: Option<bool>) -> Result<bool, OsToolError> {
+        let target = match muted {
+            Some(m) => m,
+            None => !self.get_volume()?.muted,
+        };
+        #[cfg(target_os = "macos")]
+        if let Ok(m) = coreaudio_imp::set_device_mute(target) {
+            return Ok(m);
+        }
+        let script = if target {
+            "set volume with output muted"
+        } else {
+            "set volume without output muted"
+        };
+        run_osascript(script, &[], "set audio mute state")?;
+        Ok(target)
+    }
+
+    fn set_mic_volume(&self, percent: u8) -> Result<u8, OsToolError> {
+        let clamped = percent.min(100);
+        #[cfg(target_os = "macos")]
+        if let Ok(v) = coreaudio_imp::set_device_scalar_volume(true, clamped) {
+            return Ok(v);
+        }
+        let val = clamped.to_string();
+        run_osascript(
+            r#"on run argv
+set volNum to (item 1 of argv) as integer
+set volume input volume volNum
+end run"#,
+            &[&val],
+            "set microphone volume",
+        )?;
+        Ok(clamped)
+    }
+
+    fn list_audio_devices(&self) -> Result<Vec<AudioDeviceInfo>, OsToolError> {
+        #[cfg(target_os = "macos")]
+        {
+            coreaudio_imp::list_devices()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(Vec::new())
+        }
+    }
+
+    fn switch_audio_device(&self, name: &str, is_input: bool) -> Result<String, OsToolError> {
+        #[cfg(target_os = "macos")]
+        {
+            coreaudio_imp::switch_default_device(name, is_input)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (name, is_input);
+            Err(OsToolError::Execution("macOS only".to_string()))
+        }
+    }
+
+    fn media_playback(
+        &self,
+        cmd: MediaPlaybackCommand,
+    ) -> Result<FallbackOutcome<String>, OsToolError> {
+        try_private_with_fallback(
+            || self.hooks.private_media_remote(cmd),
+            || self.hooks.public_media_fallback(cmd),
+        )
+    }
+
+    fn control_media_app(
+        &self,
+        app: MediaApp,
+        action: &str,
+        query: Option<&str>,
+    ) -> Result<String, OsToolError> {
+        let app_name = match app {
+            MediaApp::Music => "Music",
+            MediaApp::Spotify => "Spotify",
+            MediaApp::Tv => "TV",
+        };
+        let act = action.trim().to_lowercase();
+        let q = query.map(str::trim).unwrap_or("");
+        if act == "play_playlist" {
+            if q.is_empty() {
+                return Err(OsToolError::InvalidInput(
+                    "query is required for play_playlist".to_string(),
+                ));
+            }
+            return match app {
+                MediaApp::Music => {
+                    let script = r#"on run argv
+set plName to item 1 of argv
+tell application "Music"
+    play playlist plName
+end tell
+end run"#;
+                    run_osascript(script, &[q], "play Music playlist")?;
+                    Ok(format!("Playing playlist {q}"))
+                }
+                MediaApp::Spotify => {
+                    if !(q.starts_with("spotify:") || q.starts_with("https://open.spotify.com/"))
+                    {
+                        return Err(OsToolError::InvalidInput(
+                            "Spotify play_playlist requires a spotify: URI or open.spotify.com URL"
+                                .to_string(),
+                        ));
+                    }
+                    let script = r#"on run argv
+set uriVal to item 1 of argv
+tell application "Spotify"
+    play track uriVal
+end tell
+end run"#;
+                    run_osascript(script, &[q], "play Spotify playlist URI")?;
+                    Ok(format!("Playing {q} in Spotify"))
+                }
+                MediaApp::Tv => Err(OsToolError::InvalidInput(
+                    "play_playlist is not supported for Apple TV".to_string(),
+                )),
+            };
+        }
+        let cmd = normalize_media_playback_verb(&act);
+        if matches!(cmd, MediaPlaybackCommand::NowPlaying) && !is_media_app_running(app_name) {
+            return Ok(format!("{app_name} is not currently running."));
+        }
+        dispatch_player_applescript(app_name, cmd)
+    }
+
+    fn speak_text(
+        &self,
+        text: &str,
+        voice: Option<&str>,
+        rate: Option<u32>,
+    ) -> Result<(), OsToolError> {
+        let clean = text.trim();
+        if clean.is_empty() || clean.contains('\0') {
+            return Err(OsToolError::InvalidInput("text cannot be empty".to_string()));
+        }
+        let mut args: Vec<String> = Vec::new();
+        if let Some(v) = voice.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push("-v".to_string());
+            args.push(v.to_string());
+        }
+        if let Some(r) = rate {
+            args.push("-r".to_string());
+            args.push(r.clamp(80, 450).to_string());
+        }
+        args.push("--".to_string());
+        args.push(clean.to_string());
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_checked_command("/usr/bin/say", &arg_refs, "speak text with say")?;
+        Ok(())
+    }
+
+    fn play_sound(&self, path: &str) -> Result<String, OsToolError> {
+        let expanded = expand_tilde_path(path)?;
+        if !expanded.exists() {
+            return Err(OsToolError::InvalidInput(format!(
+                "audio file does not exist: {}",
+                expanded.display()
+            )));
+        }
+        let path_str = expanded.to_string_lossy().to_string();
+        run_checked_command("/usr/bin/afplay", &["--", &path_str], "play sound with afplay")?;
+        Ok(path_str)
+    }
+
+    fn take_screenshot(
+        &self,
+        opts: &ScreenshotOptions,
+    ) -> Result<FallbackOutcome<String>, OsToolError> {
+        if !opts.to_clipboard && !opts.selection && opts.window_id.is_none() {
+            let target = match &opts.output_path {
+                Some(p) => expand_tilde_path(p)?,
+                None => default_screenshot_path(),
+            };
+            let target_str = target.to_string_lossy().to_string();
+            return try_private_with_fallback(
+                || self.hooks.native_screen_capture(&target_str),
+                || {
+                    let mut opts_with_path = opts.clone();
+                    opts_with_path.output_path = Some(target_str.clone());
+                    self.hooks.public_screencapture_fallback(&opts_with_path)
+                },
+            );
+        }
+        self.hooks
+            .public_screencapture_fallback(opts)
+            .map(FallbackOutcome::public_fallback)
+    }
+
+    fn start_recording(
+        &self,
+        kind: RecordingKind,
+        output_path: Option<&str>,
+    ) -> Result<String, OsToolError> {
+        if matches!(kind, RecordingKind::Screen) {
+            if let Some(raw_out) = output_path.map(str::trim).filter(|s| !s.is_empty()) {
+                let target = expand_tilde_path(raw_out)?;
+                let target_str = target.to_string_lossy().to_string();
+                run_checked_command(
+                    "/usr/sbin/screencapture",
+                    &["-x", "-v", "-V", "5", "--", &target_str],
+                    "record screen clip",
+                )?;
+                return Ok(target_str);
+            }
+        }
+        let kind_arg = match kind {
+            RecordingKind::Screen => "screen",
+            RecordingKind::Audio => "audio",
+            RecordingKind::Movie => "movie",
+        };
+        let script = r#"on run argv
+set recKind to item 1 of argv
+tell application "QuickTime Player"
+    activate
+    if recKind is "screen" then
+        set recDoc to new screen recording
+    else if recKind is "audio" then
+        set recDoc to new audio recording
+    else
+        set recDoc to new movie recording
+    end if
+    start recDoc
+end tell
+end run"#;
+        run_osascript(script, &[kind_arg], "start QuickTime recording")?;
+        Ok(kind_arg.to_string())
+    }
+
+    fn stop_recording(&self) -> Result<String, OsToolError> {
+        let script = r#"tell application "QuickTime Player"
+    if (count of documents) > 0 then
+        stop document 1
+        return "stopped"
+    end if
+    return "none"
+end tell"#;
+        let out = run_osascript(script, &[], "stop QuickTime recording")?;
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::os_tools::ExecutionPath;
+
+    struct FailingMediaHooks;
+    impl MediaPrivateHooks for FailingMediaHooks {
+        fn private_media_remote(&self, _cmd: MediaPlaybackCommand) -> Result<String, OsToolError> {
+            Err(OsToolError::Execution("MediaRemote restricted".to_string()))
+        }
+
+        fn public_media_fallback(&self, _cmd: MediaPlaybackCommand) -> Result<String, OsToolError> {
+            Ok("toggled playback on Music".to_string())
+        }
+
+        fn native_screen_capture(&self, _output_path: &str) -> Result<String, OsToolError> {
+            Err(OsToolError::Execution("SCK requires bundle".to_string()))
+        }
+
+        fn public_screencapture_fallback(
+            &self,
+            opts: &ScreenshotOptions,
+        ) -> Result<String, OsToolError> {
+            Ok(opts
+                .output_path
+                .clone()
+                .unwrap_or_else(|| "/tmp/fallback.png".to_string()))
+        }
+    }
+
+    #[test]
+    fn mediaremote_and_sck_fall_back_automatically_on_error() {
+        let media = MacOsMediaAdapter::with_hooks(Box::new(FailingMediaHooks));
+        let play = media.media_playback(MediaPlaybackCommand::PlayPause).unwrap();
+        assert_eq!(play.path, ExecutionPath::PublicFallback);
+        assert!(play.used_fallback);
+
+        let shot = media
+            .take_screenshot(&ScreenshotOptions {
+                output_path: Some("/tmp/ultron-test-shot.png".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(shot.path, ExecutionPath::PublicFallback);
+        assert!(shot.used_fallback);
+        assert_eq!(shot.value, "/tmp/ultron-test-shot.png");
+
+        assert_eq!(clamp_volume_percent(-20), 0);
+        assert_eq!(clamp_volume_percent(140), 100);
+        assert_eq!(clamp_volume_percent(55), 55);
+
+        assert!(is_password_manager_bundle("com.1password.1password"));
+        assert!(is_password_manager_bundle("com.apple.Passwords"));
+        assert!(!is_password_manager_bundle("com.apple.Safari"));
+
+        assert_eq!(hid_media_key_type(MediaPlaybackCommand::PlayPause), Some(16));
+        assert_eq!(hid_media_key_type(MediaPlaybackCommand::NextTrack), Some(17));
+        assert_eq!(hid_media_key_type(MediaPlaybackCommand::PreviousTrack), Some(18));
+        assert_eq!(hid_media_key_type(MediaPlaybackCommand::NowPlaying), None);
+
+        let adapter = MacOsMediaAdapter::default();
+        assert!(matches!(
+            adapter.control_media_app(MediaApp::Music, "play_playlist", None),
+            Err(OsToolError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            adapter.control_media_app(MediaApp::Spotify, "play_playlist", Some("Chill Mix")),
+            Err(OsToolError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            adapter.control_media_app(MediaApp::Tv, "play_playlist", Some("Favorites")),
+            Err(OsToolError::InvalidInput(_))
+        ));
+    }
+}

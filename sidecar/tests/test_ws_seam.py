@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from app.main import app
+from app.tools.registry import ToolRegistry
 
 
 def test_ws_rejects_missing_or_mismatched_ipc_token(
@@ -3026,6 +3027,272 @@ def test_ws_tier1_domains_language_strict_voice_clipboard_redaction_and_errors(
     finally:
         stt_stub.close()
         llm_stub.close()
+
+
+def test_domains_4_to_8_registry_classification_ws_routing_and_wifi_password_redaction(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from app.tools.registry import ToolRegistry
+
+    reg = ToolRegistry()
+    assert reg.is_safe_rankable("set_system_setting", {"setting": "dark_mode", "enabled": True}) is True
+    assert reg.is_safe_rankable("set_system_setting", {"setting": "lock_screen"}) is True
+    assert reg.is_safe_rankable("set_system_setting", {"setting": "restart"}) is False
+    assert reg.is_safe_rankable("set_system_setting", {"setting": "low_power_mode", "enabled": True}) is False
+    assert reg.is_safe_rankable("manage_network", {"operation": "wifi_status"}) is True
+    assert reg.is_safe_rankable("manage_network", {"operation": "toggle_wifi", "enabled": False}) is False
+    assert reg.is_safe_rankable("media_control", {"action": "play_pause"}) is True
+    assert reg.is_safe_rankable("media_control", {"action": "screenshot"}) is True
+    assert reg.is_safe_rankable("media_control", {"action": "record_screen"}) is False
+    assert reg.is_safe_rankable("calendar_and_reminders", {"operation": "list_events"}) is True
+    assert (
+        reg.is_safe_rankable(
+            "calendar_and_reminders",
+            {"operation": "list_events", "attendees": ["alice@example.com"]},
+        )
+        is False
+    )
+    assert reg.is_safe_rankable("send_message", {"operation": "list_unread_emails"}) is True
+    assert (
+        reg.is_safe_rankable(
+            "send_message",
+            {"channel": "imessage", "recipient": "Alice", "body": "Hey"},
+        )
+        is False
+    )
+    assert reg.is_safe_rankable("manage_contacts", {"operation": "search_contacts", "query": "Alice"}) is True
+    assert reg.is_safe_rankable("manage_contacts", {"operation": "delete_contact", "query": "Alice"}) is False
+
+    db_path = tmp_path / "domains_4_to_8_ws.db"
+    monkeypatch.setenv("ULTRON_MEMORY_DB_PATH", str(db_path))
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+
+    llm_stub = _StubLlmServer()
+    # 1. Domain 4: set_system_setting(setting="night_shift") forwards setting as operation
+    llm_stub.queue_response(
+        200,
+        _chat_tool_call_response("set_system_setting", {"setting": "night_shift", "enabled": True}),
+    )
+    # 2. Domain 5: manage_network(connect_wifi) redacts password from action_label and audit log
+    llm_stub.queue_response(
+        200,
+        _chat_tool_call_response(
+            "manage_network",
+            {
+                "operation": "connect_wifi",
+                "ssid": "Studio5G",
+                "password": "ultra-secret-wifi-pass",
+            },
+        ),
+    )
+    # 3. Domain 7: TCC denied surfaced as clean tool error
+    llm_stub.queue_response(
+        200,
+        _chat_tool_call_response("calendar_and_reminders", {"operation": "list_events"}),
+    )
+    # 4. Domain 8: rejected call via Confirmation Gate
+    llm_stub.queue_response(
+        200,
+        _chat_tool_call_response(
+            "send_message",
+            {"operation": "facetime_call", "channel": "facetime", "recipient": "Alice"},
+        ),
+    )
+
+    client = TestClient(app)
+    try:
+        with client.websocket_connect(
+            "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+        ) as ws:
+            ws.send_json(
+                {
+                    "type": "config.sync",
+                    "capabilities": {"os_tool_bridge": True},
+                    "fast_router": {
+                        "provider": "custom",
+                        "model": "router-fast-v1",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-router-secret",
+                    },
+                    "vision_computer_use": {
+                        "provider": "custom",
+                        "model": "vision-v1",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-vision-secret",
+                    },
+                }
+            )
+            assert ws.receive_json() == {"type": "config.synced"}
+
+            # 1) set_system_setting
+            ws.send_json({"type": "command.execute", "id": "d4-cmd", "text": "Turn on Night Shift"})
+            assert ws.receive_json()["state"] == "listening"
+            assert ws.receive_json()["state"] == "thinking"
+            req_d4 = ws.receive_json()
+            assert req_d4["tool_name"] == "set_system_setting"
+            assert req_d4["operation"] == "night_shift"
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": req_d4["request_id"],
+                    "status": "executed",
+                    "summary": "Night Shift enabled.",
+                }
+            )
+            msgs_d4 = [ws.receive_json() for _ in range(3)]
+            res_d4 = next(m for m in msgs_d4 if m["type"] == "command.result")
+            assert res_d4["reply"] == "Night Shift enabled."
+
+            # 2) manage_network connect_wifi with password redaction
+            ws.send_json(
+                {"type": "command.execute", "id": "d5-cmd", "text": "Connect to Studio5G"}
+            )
+            assert ws.receive_json()["state"] == "listening"
+            assert ws.receive_json()["state"] == "thinking"
+            req_d5 = ws.receive_json()
+            assert req_d5["tool_name"] == "manage_network"
+            assert req_d5["operation"] == "connect_wifi"
+            assert "ultra-secret-wifi-pass" not in req_d5["action_label"]
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": req_d5["request_id"],
+                    "status": "executed",
+                    "summary": "Connected to Wi-Fi network Studio5G.",
+                    "confirmed_by": "hud_button",
+                }
+            )
+            _ = [ws.receive_json() for _ in range(3)]
+
+            ws.send_json({"type": "audit.query", "id": "q-wifi", "tool_name": "manage_network"})
+            q_wifi = ws.receive_json()
+            assert q_wifi["total_count"] == 1
+            assert "ultra-secret-wifi-pass" not in q_wifi["entries"][0]["action_summary"]
+
+            # 3) Calendar TCC denied error reporting
+            ws.send_json({"type": "command.execute", "id": "d7-cmd", "text": "List today's events"})
+            assert ws.receive_json()["state"] == "listening"
+            assert ws.receive_json()["state"] == "thinking"
+            req_d7 = ws.receive_json()
+            assert req_d7["tool_name"] == "calendar_and_reminders"
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": req_d7["request_id"],
+                    "status": "error",
+                    "summary": "permission denied: Calendar access is denied.",
+                }
+            )
+            msgs_d7 = [ws.receive_json() for _ in range(3)]
+            res_d7 = next(m for m in msgs_d7 if m["type"] == "command.result")
+            assert res_d7["error_code"] == "tool_error"
+            assert "permission denied" in res_d7["reply"]
+
+            # 4) Confirmation Gate rejection on facetime_call
+            ws.send_json({"type": "command.execute", "id": "d8-cmd", "text": "FaceTime Alice"})
+            assert ws.receive_json()["state"] == "listening"
+            assert ws.receive_json()["state"] == "thinking"
+            req_d8 = ws.receive_json()
+            assert req_d8["tool_name"] == "send_message"
+            assert req_d8["operation"] == "facetime_call"
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": req_d8["request_id"],
+                    "status": "rejected",
+                    "summary": "Cancelled calling Alice.",
+                }
+            )
+            msgs_d8 = [ws.receive_json() for _ in range(3)]
+            res_d8 = next(m for m in msgs_d8 if m["type"] == "command.result")
+            assert res_d8["error_code"] == "confirmation_rejected"
+    finally:
+        llm_stub.close()
+
+
+def test_domains_4_to_8_media_subcommand_and_send_message_registry_safety(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = ToolRegistry()
+    assert (
+        registry.is_safe_rankable(
+            "media_control",
+            {"action": "music", "subcommand": "play_playlist", "query": "Chill"},
+        )
+        is True
+    )
+    assert (
+        registry.is_safe_rankable(
+            "media_control",
+            {"action": "record_screen", "subcommand": "start"},
+        )
+        is False
+    )
+    assert registry.is_safe_rankable("send_message", {}) is False
+    assert (
+        registry.is_safe_rankable(
+            "set_system_setting",
+            {"setting": "restart", "operation": "dark_mode"},
+        )
+        is False
+    )
+
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+    llm_stub = _StubLlmServer()
+    llm_stub.queue_response(
+        200,
+        _chat_tool_call_response(
+            "media_control",
+            {"action": "music", "subcommand": "play_playlist", "query": "Chill"},
+        ),
+    )
+    client = TestClient(app)
+    try:
+        with client.websocket_connect(
+            "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+        ) as ws:
+            ws.send_json(
+                {
+                    "type": "config.sync",
+                    "capabilities": {"os_tool_bridge": True},
+                    "fast_router": {
+                        "provider": "custom",
+                        "model": "router-fast-v1",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-router-secret-123",
+                    },
+                    "vision_computer_use": {
+                        "provider": "custom",
+                        "model": "vision-v1",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-vision-secret-456",
+                    },
+                }
+            )
+            assert ws.receive_json() == {"type": "config.synced"}
+            ws.send_json(
+                {"type": "command.execute", "id": "d6-sub", "text": "Play Chill playlist"}
+            )
+            assert ws.receive_json()["state"] == "listening"
+            assert ws.receive_json()["state"] == "thinking"
+            req_d6 = ws.receive_json()
+            assert req_d6["type"] == "os.tool_request"
+            assert req_d6["tool_name"] == "media_control"
+            assert req_d6["operation"] == "music"
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": req_d6["request_id"],
+                    "status": "executed",
+                    "summary": "Played playlist Chill in Music.",
+                }
+            )
+            msgs_d6 = [ws.receive_json() for _ in range(3)]
+            res_d6 = next(m for m in msgs_d6 if m["type"] == "command.result")
+            assert res_d6["reply"] == "Played playlist Chill in Music."
+    finally:
+        llm_stub.close()
+
 
 
 

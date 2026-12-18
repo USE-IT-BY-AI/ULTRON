@@ -246,7 +246,7 @@ impl OsToolRequest {
         let target_summary = if self.action_label.trim().is_empty() {
             self.arguments
                 .as_ref()
-                .map(|v| v.to_string())
+                .map(|v| sanitize_json_for_summary(v).to_string())
                 .unwrap_or_default()
         } else {
             self.action_label.clone()
@@ -256,6 +256,39 @@ impl OsToolRequest {
             operation: self.effective_operation(),
             target_summary,
         }
+    }
+}
+
+fn sanitize_json_for_summary(val: &serde_json::Value) -> serde_json::Value {
+    match val {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                let low = k.trim().to_lowercase();
+                if matches!(
+                    low.as_str(),
+                    "password"
+                        | "wifi_password"
+                        | "network_password"
+                        | "passwd"
+                        | "passcode"
+                        | "secret"
+                        | "token"
+                        | "api_key"
+                        | "apikey"
+                        | "authorization"
+                ) {
+                    out.insert(k.clone(), serde_json::Value::String("[REDACTED]".to_string()));
+                } else {
+                    out.insert(k.clone(), sanitize_json_for_summary(v));
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(sanitize_json_for_summary).collect())
+        }
+        _ => val.clone(),
     }
 }
 
@@ -744,6 +777,66 @@ mod tests {
                 operation: Some(op),
                 ..
             } if name == "manage_files" && op == "overwrite"
+        ));
+
+        let invite_event = OsToolRequest {
+            request_id: "r7".to_string(),
+            tool_name: "calendar_and_reminders".to_string(),
+            operation: Some("create_event".to_string()),
+            action_label: "Create meeting".to_string(),
+            arguments: Some(serde_json::json!({
+                "operation": "create_event",
+                "title": "Demo",
+                "attendees": ["alice@example.com"]
+            })),
+            ..Default::default()
+        };
+        assert!(matches!(
+            invite_event.to_action_target(),
+            SensitiveActionTarget::Tool {
+                name,
+                operation: Some(op),
+                ..
+            } if name == "calendar_and_reminders" && op == "create_event_with_invites"
+        ));
+
+        let wifi_setting = OsToolRequest {
+            request_id: "r8".to_string(),
+            tool_name: "set_system_setting".to_string(),
+            operation: None,
+            action_label: "Turn off Wi-Fi".to_string(),
+            arguments: Some(serde_json::json!({
+                "setting": "wifi",
+                "enabled": false
+            })),
+            ..Default::default()
+        };
+        assert!(matches!(
+            wifi_setting.to_action_target(),
+            SensitiveActionTarget::Tool {
+                name,
+                operation: Some(op),
+                ..
+            } if name == "set_system_setting" && op == "toggle_wifi"
+        ));
+
+        let fallback_redacted = OsToolRequest {
+            request_id: "r9".to_string(),
+            tool_name: "manage_network".to_string(),
+            operation: Some("connect_wifi".to_string()),
+            action_label: String::new(),
+            arguments: Some(serde_json::json!({
+                "operation": "connect_wifi",
+                "ssid": "Studio5G",
+                "password": "secret-password-value"
+            })),
+            ..Default::default()
+        };
+        assert!(matches!(
+            fallback_redacted.to_action_target(),
+            SensitiveActionTarget::Tool { target_summary, .. }
+                if !target_summary.contains("secret-password-value")
+                    && target_summary.contains("[REDACTED]")
         ));
     }
 }

@@ -254,7 +254,13 @@ class _WsSession:
         *,
         language: str = "en",
     ) -> dict[str, object]:
-        raw_op = args.get("operation") or args.get("action")
+        normalized_tool = tool_name.strip().lower()
+        if normalized_tool == "set_system_setting":
+            raw_op = args.get("setting") or args.get("operation")
+        elif normalized_tool == "media_control":
+            raw_op = args.get("action") or args.get("operation")
+        else:
+            raw_op = args.get("operation") or args.get("action") or args.get("setting")
         operation = str(raw_op) if raw_op is not None else None
         payload: dict[str, object] = {
             "type": "os.tool_request",
@@ -295,8 +301,16 @@ class _WsSession:
             or args.get("output_path")
             or args.get("item_path")
             or args.get("bundle_id")
-            or args.get("recipient")
             or args.get("setting")
+            or args.get("vpn_name")
+            or args.get("ssid")
+            or args.get("device_name")
+            or args.get("service")
+            or args.get("host")
+            or args.get("location")
+            or args.get("mode")
+            or args.get("folder")
+            or args.get("recipient")
             or args.get("query")
             or args.get("goal")
             or args.get("title")

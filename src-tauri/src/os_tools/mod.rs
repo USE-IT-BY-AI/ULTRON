@@ -1,8 +1,13 @@
 pub mod apps;
+pub mod calendar;
+pub mod communication;
 pub mod executor;
 pub mod files;
+pub mod media;
+pub mod network;
 pub mod replies;
 pub mod secure_input;
+pub mod system;
 pub mod utilities;
 pub mod windows;
 
@@ -81,6 +86,145 @@ pub(crate) fn run_checked_command(
         }));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+pub(crate) fn run_osascript(
+    script: &str,
+    argv: &[&str],
+    err_ctx: &str,
+) -> Result<String, OsToolError> {
+    let mut args = Vec::with_capacity(argv.len() + 3);
+    args.push("-e");
+    args.push(script);
+    if !argv.is_empty() {
+        args.push("--");
+        args.extend_from_slice(argv);
+    }
+    run_checked_command("/usr/bin/osascript", &args, err_ctx)
+}
+
+pub(crate) fn run_shortcut_with_input(
+    shortcut_name: &str,
+    input: &str,
+) -> Result<(), OsToolError> {
+    use std::io::Write;
+    let mut child = std::process::Command::new("/usr/bin/shortcuts")
+        .args(["run", shortcut_name])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| OsToolError::Execution(format!("failed to invoke shortcut '{shortcut_name}': {e}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    let status = child
+        .wait()
+        .map_err(|e| OsToolError::Execution(format!("shortcut '{shortcut_name}' wait failed: {e}")))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(OsToolError::Execution(format!(
+            "shortcut '{shortcut_name}' exited with non-zero status"
+        )))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn dlopen_sym(
+    path: &std::ffi::CStr,
+    sym: &std::ffi::CStr,
+) -> Option<*mut std::ffi::c_void> {
+    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY) };
+    if handle.is_null() {
+        return None;
+    }
+    let ptr = unsafe { libc::dlsym(handle, sym.as_ptr()) };
+    if ptr.is_null() {
+        None
+    } else {
+        Some(ptr)
+    }
+}
+
+pub(crate) type AsyncResultSlot<T> = Arc<(Mutex<Option<T>>, Condvar)>;
+
+pub(crate) fn wait_slot_timeout<T>(
+    slot: &AsyncResultSlot<T>,
+    timeout: Duration,
+    timeout_msg: &str,
+) -> Result<T, OsToolError> {
+    let deadline = Instant::now() + timeout;
+    let mut guard = slot
+        .0
+        .lock()
+        .map_err(|_| OsToolError::Execution("async completion mutex poisoned".to_string()))?;
+    while guard.is_none() {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(OsToolError::Execution(timeout_msg.to_string()));
+        };
+        let (next, res) = slot
+            .1
+            .wait_timeout(guard, rem)
+            .map_err(|_| OsToolError::Execution("async completion condvar poisoned".to_string()))?;
+        guard = next;
+        if guard.is_none() && res.timed_out() {
+            return Err(OsToolError::Execution(timeout_msg.to_string()));
+        }
+    }
+    guard
+        .take()
+        .ok_or_else(|| OsToolError::Execution(timeout_msg.to_string()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionPath {
+    Native,
+    PrivateApi,
+    PublicFallback,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackOutcome<T> {
+    pub value: T,
+    pub path: ExecutionPath,
+    pub used_fallback: bool,
+}
+
+impl<T> FallbackOutcome<T> {
+    pub fn native(value: T) -> Self {
+        Self {
+            value,
+            path: ExecutionPath::Native,
+            used_fallback: false,
+        }
+    }
+
+    pub fn private_api(value: T) -> Self {
+        Self {
+            value,
+            path: ExecutionPath::PrivateApi,
+            used_fallback: false,
+        }
+    }
+
+    pub fn public_fallback(value: T) -> Self {
+        Self {
+            value,
+            path: ExecutionPath::PublicFallback,
+            used_fallback: true,
+        }
+    }
+}
+
+pub(crate) fn try_private_with_fallback<T>(
+    private_fn: impl FnOnce() -> Result<T, OsToolError>,
+    fallback_fn: impl FnOnce() -> Result<T, OsToolError>,
+) -> Result<FallbackOutcome<T>, OsToolError> {
+    match private_fn() {
+        Ok(val) => Ok(FallbackOutcome::private_api(val)),
+        Err(_) => fallback_fn().map(FallbackOutcome::public_fallback),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

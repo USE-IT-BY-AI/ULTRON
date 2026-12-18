@@ -564,9 +564,188 @@ export interface CategoryLocksSnapshot {
   readonly computer_use_sensitive: boolean;
 }
 
+export const MIN_VOICEPRINT_THRESHOLD = 0.4;
+export const MAX_VOICEPRINT_THRESHOLD = 0.95;
+export const DEFAULT_STANDARD_THRESHOLD = 0.6;
+export const DEFAULT_STRICT_THRESHOLD = 0.75;
+export const DEFAULT_KILL_SWITCH_HOTKEY = "Cmd+Shift+Escape";
+
 export interface SafetySettingsSnapshot {
   readonly category_locks: CategoryLocksSnapshot;
   readonly touch_id_enabled: boolean;
+  readonly custom_sensitive_keywords: readonly string[];
+  readonly standard_threshold: number;
+  readonly strict_threshold: number;
+  readonly kill_switch_hotkey: string;
+}
+
+export interface SafetyValidationResult {
+  readonly valid: boolean;
+  readonly error: string | null;
+  readonly normalized: SafetySettingsSnapshot | null;
+}
+
+const VALID_HOTKEY_KEYS: Readonly<Record<string, string>> = {
+  escape: "Escape",
+  esc: "Escape",
+  space: "Space",
+  spacebar: "Space",
+  tab: "Tab",
+  enter: "Enter",
+  return: "Enter",
+  backspace: "Backspace",
+  delete: "Backspace",
+  ...Object.fromEntries(
+    Array.from({ length: 12 }, (_, idx) => [`f${idx + 1}`, `F${idx + 1}`])
+  ),
+  ...Object.fromEntries(
+    "abcdefghijklmnopqrstuvwxyz".split("").flatMap((ch) => [
+      [ch, ch.toUpperCase()],
+      [`key${ch}`, ch.toUpperCase()],
+    ])
+  ),
+  ...Object.fromEntries(
+    "0123456789".split("").flatMap((d) => [
+      [d, d],
+      [`digit${d}`, d],
+    ])
+  ),
+};
+
+export function normalizeKillSwitchHotkey(raw: string): string | null {
+  const parts = raw
+    .trim()
+    .split("+")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length < 2) {
+    return null;
+  }
+
+  let hasCmd = false;
+  let hasCtrl = false;
+  let hasAlt = false;
+  let hasShift = false;
+
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    const mod = parts[i].toLowerCase();
+    if (
+      mod === "cmd" ||
+      mod === "command" ||
+      mod === "meta" ||
+      mod === "super"
+    ) {
+      if (hasCmd) return null;
+      hasCmd = true;
+    } else if (mod === "ctrl" || mod === "control") {
+      if (hasCtrl) return null;
+      hasCtrl = true;
+    } else if (mod === "alt" || mod === "opt" || mod === "option") {
+      if (hasAlt) return null;
+      hasAlt = true;
+    } else if (mod === "shift") {
+      if (hasShift) return null;
+      hasShift = true;
+    } else {
+      return null;
+    }
+  }
+
+  const keyRaw = parts[parts.length - 1].toLowerCase();
+  const canonicalKey = VALID_HOTKEY_KEYS[keyRaw];
+  if (!canonicalKey) {
+    return null;
+  }
+
+  const normalizedParts: string[] = [];
+  if (hasCmd) normalizedParts.push("Cmd");
+  if (hasCtrl) normalizedParts.push("Ctrl");
+  if (hasAlt) normalizedParts.push("Alt");
+  if (hasShift) normalizedParts.push("Shift");
+  normalizedParts.push(canonicalKey);
+  return normalizedParts.join("+");
+}
+
+function normalizeCustomSensitiveKeywords(
+  keywords: readonly unknown[]
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of keywords) {
+    if (typeof item !== "string") continue;
+    const cleaned = item.trim().toLowerCase();
+    if (cleaned.length > 0 && !seen.has(cleaned)) {
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+  }
+  return out;
+}
+
+export function validateSafetySettings(
+  safety: SafetySettingsSnapshot
+): SafetyValidationResult {
+  const standard = Number(safety.standard_threshold);
+  const strict = Number(safety.strict_threshold);
+  if (
+    !Number.isFinite(standard) ||
+    !Number.isFinite(strict) ||
+    standard < MIN_VOICEPRINT_THRESHOLD ||
+    strict > MAX_VOICEPRINT_THRESHOLD ||
+    standard > strict
+  ) {
+    return {
+      valid: false,
+      error: `Voiceprint thresholds must satisfy ${MIN_VOICEPRINT_THRESHOLD.toFixed(2)} <= standard <= strict <= ${MAX_VOICEPRINT_THRESHOLD.toFixed(2)}.`,
+      normalized: null,
+    };
+  }
+
+  const hotkey = normalizeKillSwitchHotkey(safety.kill_switch_hotkey ?? "");
+  if (!hotkey) {
+    return {
+      valid: false,
+      error:
+        "Kill Switch hotkey must combine modifier(s) (Cmd, Ctrl, Alt, Shift) with a supported key (e.g. Cmd+Shift+Escape).",
+      normalized: null,
+    };
+  }
+
+  for (const kw of safety.custom_sensitive_keywords ?? []) {
+    if (/[\u0000-\u001f\u007f]/.test(kw)) {
+      return {
+        valid: false,
+        error: "Custom sensitive keywords cannot contain control characters.",
+        normalized: null,
+      };
+    }
+  }
+
+  return {
+    valid: true,
+    error: null,
+    normalized: {
+      category_locks: {
+        file_deletion: Boolean(safety.category_locks?.file_deletion),
+        messaging_and_email: Boolean(
+          safety.category_locks?.messaging_and_email
+        ),
+        system_and_security: Boolean(
+          safety.category_locks?.system_and_security
+        ),
+        computer_use_sensitive: Boolean(
+          safety.category_locks?.computer_use_sensitive
+        ),
+      },
+      touch_id_enabled: Boolean(safety.touch_id_enabled),
+      custom_sensitive_keywords: normalizeCustomSensitiveKeywords(
+        safety.custom_sensitive_keywords ?? []
+      ),
+      standard_threshold: Math.round(standard * 100) / 100,
+      strict_threshold: Math.round(strict * 100) / 100,
+      kill_switch_hotkey: hotkey,
+    },
+  };
 }
 
 const CATEGORY_LOCKS: readonly CategoryLockMetadata[] = [
@@ -609,6 +788,10 @@ export function buildDefaultSafetySettingsSnapshot(): SafetySettingsSnapshot {
       computer_use_sensitive: false,
     },
     touch_id_enabled: false,
+    custom_sensitive_keywords: [],
+    standard_threshold: DEFAULT_STANDARD_THRESHOLD,
+    strict_threshold: DEFAULT_STRICT_THRESHOLD,
+    kill_switch_hotkey: DEFAULT_KILL_SWITCH_HOTKEY,
   };
 }
 
@@ -624,6 +807,25 @@ export function sanitizeSafetySettingsSnapshot(
     typeof obj.category_locks === "object" && obj.category_locks !== null
       ? (obj.category_locks as Record<string, unknown>)
       : {};
+  const rawStandard =
+    typeof obj.standard_threshold === "number" &&
+    Number.isFinite(obj.standard_threshold)
+      ? obj.standard_threshold
+      : defaults.standard_threshold;
+  const rawStrict =
+    typeof obj.strict_threshold === "number" &&
+    Number.isFinite(obj.strict_threshold)
+      ? obj.strict_threshold
+      : defaults.strict_threshold;
+  const validThresholds =
+    rawStandard >= MIN_VOICEPRINT_THRESHOLD &&
+    rawStrict <= MAX_VOICEPRINT_THRESHOLD &&
+    rawStandard <= rawStrict;
+  const rawHotkey =
+    typeof obj.kill_switch_hotkey === "string"
+      ? normalizeKillSwitchHotkey(obj.kill_switch_hotkey)
+      : null;
+
   return {
     category_locks: {
       file_deletion: Boolean(locksObj.file_deletion),
@@ -632,5 +834,15 @@ export function sanitizeSafetySettingsSnapshot(
       computer_use_sensitive: Boolean(locksObj.computer_use_sensitive),
     },
     touch_id_enabled: Boolean(obj.touch_id_enabled),
+    custom_sensitive_keywords: Array.isArray(obj.custom_sensitive_keywords)
+      ? normalizeCustomSensitiveKeywords(obj.custom_sensitive_keywords)
+      : defaults.custom_sensitive_keywords,
+    standard_threshold: validThresholds
+      ? Math.round(rawStandard * 100) / 100
+      : defaults.standard_threshold,
+    strict_threshold: validThresholds
+      ? Math.round(rawStrict * 100) / 100
+      : defaults.strict_threshold,
+    kill_switch_hotkey: rawHotkey ?? defaults.kill_switch_hotkey,
   };
 }

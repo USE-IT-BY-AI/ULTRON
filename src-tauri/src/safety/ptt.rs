@@ -193,8 +193,10 @@ impl HidSafetyState {
                 .as_ref()
                 .is_some_and(|(hk, _)| hk.is_held(&held));
             // Evaluate Kill Switch edge using the same physical `held` set before releasing lock.
-            let ks_edge = self.kill_switch.is_some()
-                && KillSwitchMonitor::detect_hid_combo_edge(&mut held, event);
+            let ks_edge = self
+                .kill_switch
+                .as_ref()
+                .is_some_and(|ks| ks.detect_hid_edge(&mut held, event));
             if self.kill_switch.is_none() {
                 if event.pressed {
                     held.insert(event.key);

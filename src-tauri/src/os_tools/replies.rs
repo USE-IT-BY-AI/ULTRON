@@ -1043,3 +1043,15 @@ pub fn call_placed(ar: bool, recipient: &str, kind: CallKind) -> String {
         ),
     }
 }
+
+pub fn opened_url(ar: bool, url: &str) -> String {
+    msg(ar, format!("Opened {url}."), format!("تم فتح الرابط {url}."))
+}
+
+pub fn searched_web(ar: bool, query: &str) -> String {
+    msg(
+        ar,
+        format!("Searched the web for {query}."),
+        format!("تم البحث على الويب عن {query}."),
+    )
+}

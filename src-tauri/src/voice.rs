@@ -596,6 +596,11 @@ impl VoicePipeline {
         }
     }
 
+    pub fn set_voiceprint_thresholds(&self, standard: f32, strict: f32) -> Result<(), VoiceError> {
+        self.voiceprint.set_thresholds(standard, strict)?;
+        Ok(())
+    }
+
     fn clear_enrollment_draft(&self) {
         if let Ok(mut draft) = self.enrollment_draft.lock() {
             draft.clear();

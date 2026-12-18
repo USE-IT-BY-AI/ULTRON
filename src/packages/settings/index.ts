@@ -8,6 +8,7 @@ import {
   listProviders,
   listSttProviders,
   listTtsProviders,
+  validateSafetySettings,
   validateSlot,
   validateSlots,
   validateSpeech,
@@ -23,6 +24,7 @@ import type {
   ProviderId,
   ProviderMetadata,
   SafetySettingsSnapshot,
+  SafetyValidationResult,
   SlotValidationResult,
   SttConfig,
   SttProviderId,
@@ -45,6 +47,7 @@ export type {
   ProviderId,
   ProviderMetadata,
   SafetySettingsSnapshot,
+  SafetyValidationResult,
   SlotValidationResult,
   SttConfig,
   SttProviderId,
@@ -94,6 +97,13 @@ export function getCategoryLockMetadata(): readonly CategoryLockMetadata[] {
 /** Returns default Safety Settings (all Category Locks off, Touch ID disabled). */
 export function createDefaultSafetySettingsSnapshot(): SafetySettingsSnapshot {
   return buildDefaultSafetySettingsSnapshot();
+}
+
+/** Validates and normalizes custom keywords, Voiceprint thresholds, Kill Switch hotkey, Touch ID, and locks. */
+export function validateSafetySettingsConfig(
+  safety: SafetySettingsSnapshot
+): SafetyValidationResult {
+  return validateSafetySettings(safety);
 }
 
 /** Validates and normalizes a single LLM slot configuration. */

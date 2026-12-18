@@ -9,9 +9,9 @@ use crate::ipc::{
 };
 use crate::os_tools::OsExecutor;
 use crate::safety::{
-    classify_action_risk, classify_spoken_confirmation_intent, ActionRisk, ConfirmationChannel,
-    ConfirmationGateEngine, GateOutcome, HidEventSource, LocalAuthenticationAuthenticator,
-    PendingConfirmation, SpokenConfirmationIntent,
+    classify_action_risk_with_custom_keywords, classify_spoken_confirmation_intent, ActionRisk,
+    ConfirmationChannel, ConfirmationGateEngine, GateOutcome, HidEventSource,
+    LocalAuthenticationAuthenticator, PendingConfirmation, SpokenConfirmationIntent,
 };
 use crate::settings::audit::{
     AuditAppendRequest, AuditLogPage, AuditLogQuery, AuditLogStore, AuditOutcomeKind,
@@ -1075,7 +1075,11 @@ impl UltronHost {
         };
         let target = req.to_action_target();
         let mut effective_label = req.action_label.clone();
-        if let ActionRisk::Sensitive { category, reason } = classify_action_risk(&target) {
+        if let ActionRisk::Sensitive { category, reason } = classify_action_risk_with_custom_keywords(
+            &target,
+            &effective_label,
+            &safety.custom_sensitive_keywords,
+        ) {
             if safety.category_locks.is_locked(category) {
                 return Ok(session.category_locked_response(req, category, &reason));
             }
@@ -1117,12 +1121,15 @@ impl UltronHost {
 
         let transcript = self.current_state().transcript;
         let announcer = self.confirmation_announcer();
-        let gate_outcome = self.confirmation_engine().evaluate_and_wait(
-            &target,
-            &effective_label,
-            &safety.category_locks,
-            safety.touch_id_enabled,
-            |pending| {
+        let gate_outcome = self
+            .confirmation_engine()
+            .evaluate_and_wait_with_custom_keywords(
+                &target,
+                &effective_label,
+                &safety.category_locks,
+                safety.touch_id_enabled,
+                &safety.custom_sensitive_keywords,
+                |pending| {
                 if !self.is_aborted() {
                     let _ = self.apply_hud_state_update(UiStateUpdate::confirming(
                         transcript.clone(),
@@ -3658,6 +3665,7 @@ mod tests {
                     ..CategoryLocks::default()
                 },
                 touch_id_enabled: true,
+                ..SafetySettingsSnapshot::default()
             })
             .unwrap();
 
@@ -5162,5 +5170,225 @@ mod tests {
         server_stop.store(true, Ordering::SeqCst);
         let _ = srv_handle.join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_sensitive_keywords_configured_in_settings_gate_otherwise_safe_tools_in_host() {
+        use crate::keychain::test_support::InMemoryKeychainAdapter;
+        use crate::keychain::KeychainStore;
+        use crate::safety::{CategoryLock, CategoryLocks, DeviceAuthError, DeviceAuthenticator};
+
+        struct RecordingTouchIdAuth(Mutex<Vec<String>>);
+        impl DeviceAuthenticator for RecordingTouchIdAuth {
+            fn authenticate_owner(&self, reason: &str) -> Result<(), DeviceAuthError> {
+                self.0.lock().unwrap().push(reason.to_string());
+                Ok(())
+            }
+        }
+        struct RecordingToolExecutor(Mutex<Vec<String>>);
+        impl ToolExecutor for RecordingToolExecutor {
+            fn execute(&self, request: &OsToolRequest) -> Result<String, String> {
+                self.0.lock().unwrap().push(request.action_label.clone());
+                Ok(request.action_label.clone())
+            }
+        }
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cfg_dir = std::env::temp_dir().join(format!("ultron-host-custom-kw-{uniq}"));
+        let settings = Arc::new(
+            ByokSettingsManager::load_or_default(
+                cfg_dir.join("byok_settings.json"),
+                KeychainStore::new(Arc::new(InMemoryKeychainAdapter::new())),
+            )
+            .unwrap(),
+        );
+        settings
+            .update_safety_settings(SafetySettingsSnapshot {
+                custom_sensitive_keywords: vec!["production deploy".to_string()],
+                ..SafetySettingsSnapshot::default()
+            })
+            .unwrap();
+
+        let touch_id = Arc::new(RecordingTouchIdAuth(Mutex::new(Vec::new())));
+        let engine = Arc::new(ConfirmationGateEngine::with_timeout(
+            Duration::from_secs(2),
+            touch_id,
+        ));
+        let executor = Arc::new(RecordingToolExecutor(Mutex::new(Vec::new())));
+        let (transport, inbound_tx, outbound) = FakeTransport::with_manual_channel();
+        let sidecar = SidecarManager::new(Arc::new(FakeLauncher::new()), Arc::new(FakeClock::new()));
+        let hud = Arc::new(FakeHudHost::new());
+
+        let host = Arc::new(
+            UltronHost::new(sidecar, Arc::new(transport), hud)
+                .with_settings(settings.clone())
+                .with_confirmation_engine(engine.clone())
+                .with_tool_executor(executor.clone()),
+        );
+
+        let cmd_host = host.clone();
+        let handle = std::thread::spawn(move || cmd_host.issue_command("Open prod console"));
+
+        let dl = std::time::Instant::now() + Duration::from_secs(2);
+        let mut config_synced = false;
+        while !outbound
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| matches!(m, IpcOutbound::CommandExecute { .. }))
+            && std::time::Instant::now() < dl
+        {
+            if !config_synced
+                && outbound
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|m| matches!(m, IpcOutbound::ConfigSync { .. }))
+            {
+                let _ = inbound_tx.send(Ok(Some(IpcInbound::ConfigSynced)));
+                config_synced = true;
+            }
+            std::thread::yield_now();
+        }
+        let cmd_id = match outbound
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|m| matches!(m, IpcOutbound::CommandExecute { .. }))
+            .unwrap()
+        {
+            IpcOutbound::CommandExecute { id, .. } => id.clone(),
+            _ => unreachable!(),
+        };
+
+        inbound_tx
+            .send(Ok(Some(IpcInbound::OsToolRequest(OsToolRequest {
+                request_id: "kw-req-1".to_string(),
+                tool_name: "open_url".to_string(),
+                operation: None,
+                action_label: "Open Production Deploy console".to_string(),
+                element_label: None,
+                element_role: None,
+                key: None,
+                modifiers: vec![],
+                text_input_focused: false,
+                text: None,
+                arguments: Some(serde_json::json!({"url": "https://dash.example.com"})),
+                language: None,
+            }))))
+            .unwrap();
+
+        let dl_gate = std::time::Instant::now() + Duration::from_secs(2);
+        let pending = loop {
+            if let Some(p) = engine.active_pending() {
+                break p;
+            }
+            assert!(
+                std::time::Instant::now() < dl_gate,
+                "custom sensitive keyword must route open_url through Confirmation Gate"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(pending.category, CategoryLock::ComputerUseSensitive);
+        assert!(pending.reason.contains("production deploy"));
+        assert!(executor.0.lock().unwrap().is_empty());
+
+        host.submit_hud_confirmation(&pending.action_id, true)
+            .expect("confirm custom-gated open_url");
+
+        let dl_exec = std::time::Instant::now() + Duration::from_secs(2);
+        while !outbound.lock().unwrap().iter().any(|m| matches!(
+            m,
+            IpcOutbound::OsToolResponse(res) if res.request_id == "kw-req-1"
+        )) && std::time::Instant::now() < dl_exec
+        {
+            std::thread::yield_now();
+        }
+        assert!(matches!(
+            outbound.lock().unwrap().iter().find_map(|m| match m {
+                IpcOutbound::OsToolResponse(r) if r.request_id == "kw-req-1" => Some(r),
+                _ => None,
+            }),
+            Some(r) if r.status == OsToolStatus::Executed
+        ));
+        assert_eq!(executor.0.lock().unwrap().len(), 1);
+
+        // Lock computer_use_sensitive -> same open_url with custom keyword deterministically CategoryLocked
+        settings
+            .update_safety_settings(SafetySettingsSnapshot {
+                category_locks: CategoryLocks {
+                    computer_use_sensitive: true,
+                    ..CategoryLocks::default()
+                },
+                custom_sensitive_keywords: vec!["production deploy".to_string()],
+                ..SafetySettingsSnapshot::default()
+            })
+            .unwrap();
+
+        inbound_tx
+            .send(Ok(Some(IpcInbound::OsToolRequest(OsToolRequest {
+                request_id: "kw-req-2".to_string(),
+                tool_name: "open_url".to_string(),
+                operation: None,
+                action_label: "Open Production Deploy console".to_string(),
+                element_label: None,
+                element_role: None,
+                key: None,
+                modifiers: vec![],
+                text_input_focused: false,
+                text: None,
+                arguments: Some(serde_json::json!({"url": "https://dash.example.com"})),
+                language: None,
+            }))))
+            .unwrap();
+        let dl_lock = std::time::Instant::now() + Duration::from_secs(2);
+        while !outbound.lock().unwrap().iter().any(|m| matches!(
+            m,
+            IpcOutbound::OsToolResponse(res) if res.request_id == "kw-req-2"
+        )) && std::time::Instant::now() < dl_lock
+        {
+            std::thread::yield_now();
+        }
+        assert!(matches!(
+            outbound.lock().unwrap().iter().find_map(|m| match m {
+                IpcOutbound::OsToolResponse(r) if r.request_id == "kw-req-2" => Some(r),
+                _ => None,
+            }),
+            Some(r) if r.status == OsToolStatus::CategoryLocked
+                && r.category == Some(CategoryLock::ComputerUseSensitive)
+        ));
+
+        inbound_tx
+            .send(Ok(Some(IpcInbound::UiStateUpdate(UiStateUpdate::new(
+                UltronState::Standby,
+                "",
+                "",
+            )))))
+            .unwrap();
+        inbound_tx
+            .send(Ok(Some(IpcInbound::CommandResult(CommandResult {
+                id: cmd_id,
+                handled_by: "router".to_string(),
+                action: "tool_call".to_string(),
+                language: "en".to_string(),
+                reply: "Done.".to_string(),
+                aborted: false,
+                tool_name: None,
+                tool_arguments: None,
+                tool_tier: None,
+                slot_used: None,
+                error_code: None,
+                transcript: None,
+                tts_engine: None,
+                tts_fallback_used: None,
+                needs_follow_up: false,
+                chosen_target: None,
+            }))))
+            .unwrap();
+        let _ = handle.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&cfg_dir);
     }
 }

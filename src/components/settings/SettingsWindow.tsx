@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 import {
   createDefaultSafetySettingsSnapshot,
@@ -12,6 +13,7 @@ import {
   getSupportedTtsProviders,
   isProviderKeyConfigured,
   validateDualSlots,
+  validateSafetySettingsConfig,
   validateSpeechConfig,
   type ApiKeyProviderId,
   type ByokSettingsSnapshot,
@@ -135,10 +137,63 @@ export function SettingsWindow() {
   const [safetySettings, setSafetySettings] = useState<SafetySettingsSnapshot>(
     createDefaultSafetySettingsSnapshot
   );
+  const [keywordsDraft, setKeywordsDraft] = useState("");
+  const [standardThresholdDraft, setStandardThresholdDraft] = useState(
+    safetySettings.standard_threshold
+  );
+  const [strictThresholdDraft, setStrictThresholdDraft] = useState(
+    safetySettings.strict_threshold
+  );
+  const [killSwitchHotkeyDraft, setKillSwitchHotkeyDraft] = useState(
+    safetySettings.kill_switch_hotkey
+  );
   const [enrolling, setEnrolling] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const auditLogRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const scrollToAuditLog = () => {
+      auditLogRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "start",
+      });
+    };
+
+    const win = window as Window & {
+      __ULTRON_INITIAL_SETTINGS_SECTION__?: string;
+    };
+    const requestedInitial =
+      win.__ULTRON_INITIAL_SETTINGS_SECTION__ ??
+      (window.location.hash === "#audit-log" ||
+      new URLSearchParams(window.location.search).get("section") === "audit-log"
+        ? "audit-log"
+        : null);
+    if (requestedInitial === "audit-log") {
+      delete win.__ULTRON_INITIAL_SETTINGS_SECTION__;
+      requestAnimationFrame(scrollToAuditLog);
+    }
+
+    let unlisten: (() => void) | undefined;
+    void listen<string>("settings:navigate", (event) => {
+      if (event.payload === "audit-log") {
+        scrollToAuditLog();
+      }
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {
+        // Ignore in non-Tauri browser preview contexts
+      });
+
+    return () => {
+      if (unlisten) {
+        unlisten();
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -163,6 +218,10 @@ export function SettingsWindow() {
         setTtsDraft(loaded.tts);
         setVoiceprint(loadedVp);
         setSafetySettings(loadedSafety);
+        setKeywordsDraft(loadedSafety.custom_sensitive_keywords.join(", "));
+        setStandardThresholdDraft(loadedSafety.standard_threshold);
+        setStrictThresholdDraft(loadedSafety.strict_threshold);
+        setKillSwitchHotkeyDraft(loadedSafety.kill_switch_hotkey);
       } catch (err) {
         if (active) {
           setErrorMessage(
@@ -218,16 +277,53 @@ export function SettingsWindow() {
       setStatusMessage(feedback);
     });
 
+  const syncSafetyDrafts = (next: SafetySettingsSnapshot) => {
+    setSafetySettings(next);
+    setKeywordsDraft(next.custom_sensitive_keywords.join(", "));
+    setStandardThresholdDraft(next.standard_threshold);
+    setStrictThresholdDraft(next.strict_threshold);
+    setKillSwitchHotkeyDraft(next.kill_switch_hotkey);
+  };
+
   const saveSafetySettings = (
     nextSafety: SafetySettingsSnapshot,
     feedback: string
-  ) =>
+  ) => {
+    const check = validateSafetySettingsConfig(nextSafety);
+    if (!check.valid || !check.normalized) {
+      setStatusMessage(null);
+      setErrorMessage(check.error ?? "Invalid safety settings configuration.");
+      return;
+    }
+    const normalized = check.normalized;
     void runBusyAction(async () => {
-      const saved = await client.updateSafetySettings(nextSafety);
-      setSafetySettings(saved);
+      const saved = await client.updateSafetySettings(normalized);
+      syncSafetyDrafts(saved);
+      const updatedVp = await client.getVoiceprintStatus().catch(() => null);
+      if (updatedVp) {
+        setVoiceprint(updatedVp);
+      }
       setStatusMessage(feedback);
       setErrorMessage(null);
     });
+  };
+
+  const handleSaveSafetyCustomization = () => {
+    const keywords = keywordsDraft
+      .split(/[\n,]/)
+      .map((kw) => kw.trim())
+      .filter(Boolean);
+    saveSafetySettings(
+      {
+        ...safetySettings,
+        custom_sensitive_keywords: keywords,
+        standard_threshold: standardThresholdDraft,
+        strict_threshold: strictThresholdDraft,
+        kill_switch_hotkey: killSwitchHotkeyDraft,
+      },
+      "Saved custom sensitive keywords, Voiceprint thresholds, and Kill Switch hotkey."
+    );
+  };
 
   const handleSaveSlots = async () => {
     const check = validateDualSlots(fastSlot, visionSlot);
@@ -822,18 +918,109 @@ export function SettingsWindow() {
                 );
               })}
             </div>
+
+            <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3 text-xs">
+              <div className="font-medium text-zinc-100">
+                Custom Sensitive Keywords, Voiceprint Strictness &amp; Kill
+                Switch
+              </div>
+
+              <label className="flex flex-col gap-1 text-zinc-300">
+                <span>
+                  Custom Sensitive Keywords (comma or newline separated — always
+                  gated at Confirmation Gate)
+                </span>
+                <textarea
+                  rows={2}
+                  disabled={busy}
+                  value={keywordsDraft}
+                  onChange={(event) => setKeywordsDraft(event.target.value)}
+                  placeholder="wire transfer, production deploy, terminate"
+                  className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-400"
+                />
+              </label>
+
+              <div className="grid gap-3 sm:grid-cols-3">
+                <label className="flex flex-col gap-1 text-zinc-300">
+                  <span>
+                    Standard Threshold ({standardThresholdDraft.toFixed(2)})
+                  </span>
+                  <input
+                    type="number"
+                    min={0.4}
+                    max={0.95}
+                    step={0.05}
+                    disabled={busy}
+                    value={standardThresholdDraft}
+                    onChange={(event) =>
+                      setStandardThresholdDraft(Number(event.target.value))
+                    }
+                    className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-400"
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1 text-zinc-300">
+                  <span>
+                    Strict Threshold ({strictThresholdDraft.toFixed(2)})
+                  </span>
+                  <input
+                    type="number"
+                    min={0.4}
+                    max={0.95}
+                    step={0.05}
+                    disabled={busy}
+                    value={strictThresholdDraft}
+                    onChange={(event) =>
+                      setStrictThresholdDraft(Number(event.target.value))
+                    }
+                    className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-400"
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1 text-zinc-300">
+                  <span>Kill Switch Hotkey</span>
+                  <input
+                    type="text"
+                    disabled={busy}
+                    value={killSwitchHotkeyDraft}
+                    onChange={(event) =>
+                      setKillSwitchHotkeyDraft(event.target.value)
+                    }
+                    placeholder="Cmd+Shift+Escape"
+                    className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-400"
+                  />
+                </label>
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-zinc-400">
+                  Thresholds must satisfy 0.40 &le; Standard &le; Strict &le;
+                  0.95.
+                </span>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleSaveSafetyCustomization}
+                  className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-medium text-zinc-950 hover:bg-emerald-400 disabled:opacity-50"
+                >
+                  Save Safety Rules
+                </button>
+              </div>
+            </div>
           </div>
         </section>
 
-        <AuditLogSection
-          client={client}
-          busy={busy}
-          onBusyAction={runBusyAction}
-          onFeedback={(nextStatus, nextError) => {
-            setStatusMessage(nextStatus);
-            setErrorMessage(nextError);
-          }}
-        />
+        <div id="audit-log" ref={auditLogRef}>
+          <AuditLogSection
+            client={client}
+            busy={busy}
+            onBusyAction={runBusyAction}
+            onFeedback={(nextStatus, nextError) => {
+              setStatusMessage(nextStatus);
+              setErrorMessage(nextError);
+            }}
+          />
+        </div>
       </div>
     </main>
   );

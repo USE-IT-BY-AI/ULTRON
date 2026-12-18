@@ -76,12 +76,13 @@ impl ConfirmationAnnouncer for SystemVoiceConfirmationAnnouncer {
 }
 
 struct SafetyRuntimeGuards {
-    _kill_switch_watcher: Option<GlobalHotkeyWatcher>,
+    kill_switch_watcher: Option<Arc<Mutex<GlobalHotkeyWatcher>>>,
     #[cfg(target_os = "macos")]
     _cgevent_tap: Option<MacOsCgEventTapHandle>,
 }
 
 struct SharedHostState {
+    app_handle: tauri::AppHandle,
     host: Arc<UltronHost>,
     settings: Arc<ByokSettingsManager>,
     voice: Mutex<Option<Arc<VoicePipeline>>>,
@@ -211,9 +212,48 @@ fn update_safety_settings(
     state: tauri::State<'_, SharedHostState>,
     safety: SafetySettingsSnapshot,
 ) -> Result<SafetySettingsSnapshot, String> {
+    let normalized = state
+        .settings
+        .validate_safety_settings(safety)
+        .map_err(String::from)?;
+
+    let watcher_arc = state
+        .safety
+        .lock()
+        .map_err(|_| "safety runtime lock poisoned".to_string())?
+        .as_ref()
+        .and_then(|g| g.kill_switch_watcher.clone());
+
+    if let Some(watcher) = watcher_arc {
+        let hotkey = normalized.kill_switch_hotkey.clone();
+        let runner = Some(Arc::new(TauriMainThreadRunner(state.app_handle.clone()))
+            as Arc<dyn MainThreadRunner>);
+        let rebind_res = crate::os_tools::run_on_main_thread_sync(runner.as_ref(), move || {
+            match watcher.lock() {
+                Ok(mut w) => w.rebind_on_main_thread(&hotkey).map_err(|e| e.to_string()),
+                Err(_) => Err("Kill Switch watcher lock poisoned".to_string()),
+            }
+        })
+        .ok_or_else(|| "failed to dispatch Kill Switch rebind to main thread".to_string())?;
+        rebind_res?;
+    }
+
+    if let Some(gate) = state.host.voiceprint_gate() {
+        gate.set_thresholds(normalized.standard_threshold, normalized.strict_threshold)
+            .map_err(|e| e.to_string())?;
+    }
+    if let Ok(guard) = state.voice.lock() {
+        if let Some(ref pipeline) = *guard {
+            let _ = pipeline.set_voiceprint_thresholds(
+                normalized.standard_threshold,
+                normalized.strict_threshold,
+            );
+        }
+    }
+
     state
         .settings
-        .update_safety_settings(safety)
+        .update_safety_settings(normalized)
         .map_err(String::from)
 }
 
@@ -367,12 +407,17 @@ pub fn run() {
                     let _ = abort_host.abort_with_reason(AbortReason::KillSwitch);
                 });
             });
+            let initial_safety = settings.get_safety_settings().unwrap_or_default();
             let coalesce_window = Duration::from_millis(250);
             let (kill_switch_watcher, kill_switch_monitor) =
-                match GlobalHotkeyWatcher::start_on_main_thread(ks_callback.clone()) {
-                    Ok((watcher, monitor)) => {
-                        (Some(watcher), monitor.with_coalesce_window(coalesce_window))
-                    }
+                match GlobalHotkeyWatcher::start_with_hotkey_on_main_thread(
+                    &initial_safety.kill_switch_hotkey,
+                    ks_callback.clone(),
+                ) {
+                    Ok((watcher, monitor)) => (
+                        Some(Arc::new(Mutex::new(watcher))),
+                        monitor.with_coalesce_window(coalesce_window),
+                    ),
                     Err(err) => {
                         eprintln!("ULTRON Kill Switch Carbon hotkey registration failed: {err}");
                         (
@@ -388,24 +433,27 @@ pub fn run() {
                 let tap_monitor = override_monitor.clone();
                 let tap_host = host.clone();
                 let tap_ks = kill_switch_monitor.clone();
-                match MacOsCgEventTapHandle::start(Arc::new(move |ev| {
-                    match tap_monitor.evaluate_tap_event(ev) {
-                        OverrideDecision::TriggerOverride(_) => {
-                            let abort_host = tap_host.clone();
-                            tauri::async_runtime::spawn_blocking(move || {
-                                let _ = abort_host
-                                    .abort_with_reason(AbortReason::PhysicalInputOverride);
-                            });
+                match MacOsCgEventTapHandle::start_with_kill_switch(
+                    Some(kill_switch_monitor.clone()),
+                    Arc::new(move |ev| {
+                        match tap_monitor.evaluate_tap_event(ev) {
+                            OverrideDecision::TriggerOverride(_) => {
+                                let abort_host = tap_host.clone();
+                                tauri::async_runtime::spawn_blocking(move || {
+                                    let _ = abort_host
+                                        .abort_with_reason(AbortReason::PhysicalInputOverride);
+                                });
+                            }
+                            OverrideDecision::TriggerKillSwitch => {
+                                tap_ks.trigger(KillSwitchSource::CgEventTapMirror);
+                            }
+                            OverrideDecision::IgnoredSelfSimulated
+                            | OverrideDecision::IgnoredInactive
+                            | OverrideDecision::IgnoredNonPhysical
+                            | OverrideDecision::BelowThreshold { .. } => {}
                         }
-                        OverrideDecision::TriggerKillSwitch => {
-                            tap_ks.trigger(KillSwitchSource::CgEventTapMirror);
-                        }
-                        OverrideDecision::IgnoredSelfSimulated
-                        | OverrideDecision::IgnoredInactive
-                        | OverrideDecision::IgnoredNonPhysical
-                        | OverrideDecision::BelowThreshold { .. } => {}
-                    }
-                })) {
+                    }),
+                ) {
                     Ok(handle) => Some(handle),
                     Err(err) => {
                         eprintln!("ULTRON Physical Input Override CGEventTap inactive: {err}");
@@ -421,7 +469,13 @@ pub fn run() {
                 resource_dir.as_deref(),
                 Some(kill_switch_monitor),
             ) {
-                Ok(pipeline) => Some(Arc::new(pipeline)),
+                Ok(pipeline) => {
+                    let _ = pipeline.set_voiceprint_thresholds(
+                        initial_safety.standard_threshold,
+                        initial_safety.strict_threshold,
+                    );
+                    Some(Arc::new(pipeline))
+                }
                 Err(err) => {
                     eprintln!("ULTRON voice pipeline unavailable at launch: {err}");
                     None
@@ -429,11 +483,12 @@ pub fn run() {
             };
 
             app.manage(SharedHostState {
+                app_handle: app.handle().clone(),
                 host: host.clone(),
                 settings,
                 voice: Mutex::new(voice_pipeline),
                 safety: Mutex::new(Some(SafetyRuntimeGuards {
-                    _kill_switch_watcher: kill_switch_watcher,
+                    kill_switch_watcher,
                     #[cfg(target_os = "macos")]
                     _cgevent_tap: cgevent_tap,
                 })),

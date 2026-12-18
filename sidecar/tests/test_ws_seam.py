@@ -2849,6 +2849,27 @@ def test_tier1_tool_registry_schemas_and_safe_rankable_guards() -> None:
     assert reg.is_safe_rankable("manage_files", {"operation": "move", "source_path": "/a", "dest_path": "/b"}) is False
     assert reg.is_safe_rankable("trash_file", {"path": "/a", "empty_trash": True}) is False
     assert reg.is_safe_rankable("clipboard_action", {"operation": "run_shortcut", "value": "Work space"}) is False
+    assert (
+        reg.is_safe_rankable(
+            "manage_contacts",
+            {"operation": "create_contact", "name": "Alice", "phone": "+15550100"},
+        )
+        is True
+    )
+    assert (
+        reg.is_safe_rankable(
+            "manage_contacts",
+            {"operation": "create", "name": "Alice", "phone": "+15550100"},
+        )
+        is True
+    )
+    assert (
+        reg.is_safe_rankable(
+            "manage_contacts",
+            {"operation": "delete_contact", "name": "Alice"},
+        )
+        is False
+    )
 
 
 def test_ws_tier1_domains_language_strict_voice_clipboard_redaction_and_errors(

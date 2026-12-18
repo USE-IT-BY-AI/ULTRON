@@ -12,6 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const WESPEAKER_EMBEDDING_DIM: usize = 512;
 pub const ENROLLMENT_PHRASE_COUNT: usize = 3;
+pub const MIN_VOICEPRINT_THRESHOLD: f32 = 0.40;
+pub const MAX_VOICEPRINT_THRESHOLD: f32 = 0.95;
 pub const DEFAULT_STANDARD_THRESHOLD: f32 = 0.60;
 pub const DEFAULT_STRICT_THRESHOLD: f32 = 0.75;
 pub const DEFAULT_CONSECUTIVE_FAILURE_LIMIT: u32 = 3;
@@ -261,6 +263,23 @@ impl VoiceprintProfileStore {
         }
     }
 
+    pub fn set_thresholds(&self, standard: f32, strict: f32) -> Result<(), AudioError> {
+        if !standard.is_finite()
+            || !strict.is_finite()
+            || !(MIN_VOICEPRINT_THRESHOLD..=MAX_VOICEPRINT_THRESHOLD).contains(&standard)
+            || !(MIN_VOICEPRINT_THRESHOLD..=MAX_VOICEPRINT_THRESHOLD).contains(&strict)
+            || standard > strict
+        {
+            return Err(AudioError::InvalidPcm(format!(
+                "Voiceprint thresholds must satisfy {MIN_VOICEPRINT_THRESHOLD:.2} <= standard <= strict <= {MAX_VOICEPRINT_THRESHOLD:.2}"
+            )));
+        }
+        let mut guard = self.state.lock().map_err(|_| AudioError::LockPoisoned)?;
+        guard.standard_threshold = standard;
+        guard.strict_threshold = strict;
+        Ok(())
+    }
+
     pub fn enroll_embeddings(
         &self,
         embeddings: &[Vec<f32>],
@@ -499,6 +518,10 @@ impl VoiceprintGate {
 
     pub fn snapshot(&self) -> VoiceprintSnapshot {
         self.profile.snapshot(self.verifier.model_available())
+    }
+
+    pub fn set_thresholds(&self, standard: f32, strict: f32) -> Result<(), AudioError> {
+        self.profile.set_thresholds(standard, strict)
     }
 
     pub fn is_model_available(&self) -> bool {
@@ -763,6 +786,42 @@ mod tests {
 
         // No automatic voiceprint adaptation occurred
         assert_eq!(store.enrolled_centroid().unwrap(), centroid_before);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn voiceprint_gate_updates_live_thresholds_with_range_and_ordering_validation() {
+        let path = temp_voiceprint_path("gate-thresholds");
+        let store = Arc::new(VoiceprintProfileStore::load_or_default(&path).unwrap());
+        let mut base = vec![0.0f32; WESPEAKER_EMBEDDING_DIM];
+        base[0] = 1.0;
+        let _ = store.enroll_embeddings(&[base.clone(), base.clone(), base], true).unwrap();
+
+        // Borderline cosine ~0.68 passes 0.60, fails 0.75 initially
+        let borderline = unit_vec(0, 5, 1.07);
+        let factory = Arc::new(CountingFactory::new(borderline));
+        let gate = VoiceprintGate::new(
+            store,
+            Arc::new(LazyVoiceprintVerifier::new(factory)),
+            3,
+        );
+        let pcm = vec![1000i16; 16_000];
+        assert!(gate.verify_command(&pcm, VerificationTier::Standard).unwrap().passed);
+        assert!(!gate.verify_command(&pcm, VerificationTier::Strict).unwrap().passed);
+
+        // Lower strict threshold to 0.65 and raise standard to 0.55 live
+        gate.set_thresholds(0.55, 0.65).unwrap();
+        let snap = gate.snapshot();
+        assert!((snap.standard_threshold - 0.55).abs() < 1e-5);
+        assert!((snap.strict_threshold - 0.65).abs() < 1e-5);
+        assert!(gate.verify_command(&pcm, VerificationTier::Strict).unwrap().passed);
+
+        // Invalid thresholds must be rejected without clobbering active thresholds
+        assert!(gate.set_thresholds(0.35, 0.75).is_err());
+        assert!(gate.set_thresholds(0.80, 0.70).is_err());
+        assert!(gate.set_thresholds(0.60, 0.99).is_err());
+        assert!((gate.snapshot().strict_threshold - 0.65).abs() < 1e-5);
 
         let _ = std::fs::remove_file(&path);
     }

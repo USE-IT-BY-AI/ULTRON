@@ -1,7 +1,11 @@
 pub mod audit;
 
+use crate::audio::voiceprint::{
+    DEFAULT_STANDARD_THRESHOLD, DEFAULT_STRICT_THRESHOLD, MAX_VOICEPRINT_THRESHOLD,
+    MIN_VOICEPRINT_THRESHOLD,
+};
 use crate::keychain::{KeychainError, KeychainStore};
-use crate::safety::CategoryLocks;
+use crate::safety::{normalize_kill_switch_hotkey, CategoryLocks, DEFAULT_KILL_SWITCH_HOTKEY};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -173,7 +177,19 @@ pub struct LlmSlotConfig {
     pub base_url: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn default_standard_threshold() -> f32 {
+    DEFAULT_STANDARD_THRESHOLD
+}
+
+fn default_strict_threshold() -> f32 {
+    DEFAULT_STRICT_THRESHOLD
+}
+
+fn default_kill_switch_hotkey() -> String {
+    DEFAULT_KILL_SWITCH_HOTKEY.to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct ByokPersistedSettings {
     version: u32,
     fast_router: LlmSlotConfig,
@@ -186,14 +202,43 @@ struct ByokPersistedSettings {
     category_locks: CategoryLocks,
     #[serde(default)]
     touch_id_enabled: bool,
+    #[serde(default)]
+    custom_sensitive_keywords: Vec<String>,
+    #[serde(default = "default_standard_threshold")]
+    standard_threshold: f32,
+    #[serde(default = "default_strict_threshold")]
+    strict_threshold: f32,
+    #[serde(default = "default_kill_switch_hotkey")]
+    kill_switch_hotkey: String,
     #[serde(default = "default_session_timeout_seconds")]
     session_timeout_seconds: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SafetySettingsSnapshot {
     pub category_locks: CategoryLocks,
     pub touch_id_enabled: bool,
+    #[serde(default)]
+    pub custom_sensitive_keywords: Vec<String>,
+    #[serde(default = "default_standard_threshold")]
+    pub standard_threshold: f32,
+    #[serde(default = "default_strict_threshold")]
+    pub strict_threshold: f32,
+    #[serde(default = "default_kill_switch_hotkey")]
+    pub kill_switch_hotkey: String,
+}
+
+impl Default for SafetySettingsSnapshot {
+    fn default() -> Self {
+        Self {
+            category_locks: CategoryLocks::default(),
+            touch_id_enabled: false,
+            custom_sensitive_keywords: Vec::new(),
+            standard_threshold: DEFAULT_STANDARD_THRESHOLD,
+            strict_threshold: DEFAULT_STRICT_THRESHOLD,
+            kill_switch_hotkey: DEFAULT_KILL_SWITCH_HOTKEY.to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,6 +272,10 @@ impl Default for ByokPersistedSettings {
             tts: TtsConfig::default(),
             category_locks: CategoryLocks::default(),
             touch_id_enabled: false,
+            custom_sensitive_keywords: Vec::new(),
+            standard_threshold: DEFAULT_STANDARD_THRESHOLD,
+            strict_threshold: DEFAULT_STRICT_THRESHOLD,
+            kill_switch_hotkey: DEFAULT_KILL_SWITCH_HOTKEY.to_string(),
             session_timeout_seconds: DEFAULT_SESSION_TIMEOUT_SECONDS,
         }
     }
@@ -469,6 +518,47 @@ fn normalize_and_validate_session_timeout(seconds: u64) -> Result<u64, SettingsE
     Ok(seconds)
 }
 
+pub fn normalize_and_validate_safety(
+    safety: SafetySettingsSnapshot,
+) -> Result<SafetySettingsSnapshot, SettingsError> {
+    if !safety.standard_threshold.is_finite()
+        || !safety.strict_threshold.is_finite()
+        || !(MIN_VOICEPRINT_THRESHOLD..=MAX_VOICEPRINT_THRESHOLD)
+            .contains(&safety.standard_threshold)
+        || !(MIN_VOICEPRINT_THRESHOLD..=MAX_VOICEPRINT_THRESHOLD).contains(&safety.strict_threshold)
+        || safety.standard_threshold > safety.strict_threshold
+    {
+        return Err(SettingsError::Validation(format!(
+            "Voiceprint thresholds must satisfy {MIN_VOICEPRINT_THRESHOLD:.2} <= standard <= strict <= {MAX_VOICEPRINT_THRESHOLD:.2}"
+        )));
+    }
+
+    let kill_switch_hotkey =
+        normalize_kill_switch_hotkey(&safety.kill_switch_hotkey).map_err(SettingsError::Validation)?;
+
+    let mut custom_sensitive_keywords = Vec::new();
+    for raw in safety.custom_sensitive_keywords {
+        if raw.chars().any(char::is_control) {
+            return Err(SettingsError::Validation(
+                "custom sensitive keywords cannot contain control characters".to_string(),
+            ));
+        }
+        let cleaned = raw.trim().to_lowercase();
+        if !cleaned.is_empty() && !custom_sensitive_keywords.contains(&cleaned) {
+            custom_sensitive_keywords.push(cleaned);
+        }
+    }
+
+    Ok(SafetySettingsSnapshot {
+        category_locks: safety.category_locks,
+        touch_id_enabled: safety.touch_id_enabled,
+        custom_sensitive_keywords,
+        standard_threshold: safety.standard_threshold,
+        strict_threshold: safety.strict_threshold,
+        kill_switch_hotkey,
+    })
+}
+
 fn write_json_atomic(path: &Path, json: &str) -> Result<(), SettingsError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -500,14 +590,26 @@ impl ByokSettingsManager {
                 .map_err(|e| SettingsError::Io(e.to_string()))?;
             let parsed: ByokPersistedSettings = serde_json::from_str(&raw)
                 .map_err(|e| SettingsError::Serialization(e.to_string()))?;
+            let validated_safety = normalize_and_validate_safety(SafetySettingsSnapshot {
+                category_locks: parsed.category_locks,
+                touch_id_enabled: parsed.touch_id_enabled,
+                custom_sensitive_keywords: parsed.custom_sensitive_keywords,
+                standard_threshold: parsed.standard_threshold,
+                strict_threshold: parsed.strict_threshold,
+                kill_switch_hotkey: parsed.kill_switch_hotkey,
+            })?;
             ByokPersistedSettings {
                 version: parsed.version,
                 fast_router: normalize_and_validate_slot(parsed.fast_router)?,
                 vision_computer_use: normalize_and_validate_slot(parsed.vision_computer_use)?,
                 stt: normalize_and_validate_stt(parsed.stt)?,
                 tts: normalize_and_validate_tts(parsed.tts)?,
-                category_locks: parsed.category_locks,
-                touch_id_enabled: parsed.touch_id_enabled,
+                category_locks: validated_safety.category_locks,
+                touch_id_enabled: validated_safety.touch_id_enabled,
+                custom_sensitive_keywords: validated_safety.custom_sensitive_keywords,
+                standard_threshold: validated_safety.standard_threshold,
+                strict_threshold: validated_safety.strict_threshold,
+                kill_switch_hotkey: validated_safety.kill_switch_hotkey,
                 session_timeout_seconds: normalize_and_validate_session_timeout(
                     parsed.session_timeout_seconds,
                 )?,
@@ -577,14 +679,9 @@ impl ByokSettingsManager {
 
         let mut guard = self.state.lock().map_err(|_| SettingsError::LockPoisoned)?;
         let next = ByokPersistedSettings {
-            version: guard.version,
             fast_router: normalized_fast,
             vision_computer_use: normalized_vision,
-            stt: guard.stt.clone(),
-            tts: guard.tts.clone(),
-            category_locks: guard.category_locks.clone(),
-            touch_id_enabled: guard.touch_id_enabled,
-            session_timeout_seconds: guard.session_timeout_seconds,
+            ..guard.clone()
         };
         self.persist_and_snapshot(&mut guard, next)
     }
@@ -599,16 +696,18 @@ impl ByokSettingsManager {
 
         let mut guard = self.state.lock().map_err(|_| SettingsError::LockPoisoned)?;
         let next = ByokPersistedSettings {
-            version: guard.version,
-            fast_router: guard.fast_router.clone(),
-            vision_computer_use: guard.vision_computer_use.clone(),
             stt: normalized_stt,
             tts: normalized_tts,
-            category_locks: guard.category_locks.clone(),
-            touch_id_enabled: guard.touch_id_enabled,
-            session_timeout_seconds: guard.session_timeout_seconds,
+            ..guard.clone()
         };
         self.persist_and_snapshot(&mut guard, next)
+    }
+
+    pub fn validate_safety_settings(
+        &self,
+        safety: SafetySettingsSnapshot,
+    ) -> Result<SafetySettingsSnapshot, SettingsError> {
+        normalize_and_validate_safety(safety)
     }
 
     pub fn get_safety_settings(&self) -> Result<SafetySettingsSnapshot, SettingsError> {
@@ -616,6 +715,10 @@ impl ByokSettingsManager {
         Ok(SafetySettingsSnapshot {
             category_locks: guard.category_locks.clone(),
             touch_id_enabled: guard.touch_id_enabled,
+            custom_sensitive_keywords: guard.custom_sensitive_keywords.clone(),
+            standard_threshold: guard.standard_threshold,
+            strict_threshold: guard.strict_threshold,
+            kill_switch_hotkey: guard.kill_switch_hotkey.clone(),
         })
     }
 
@@ -623,19 +726,19 @@ impl ByokSettingsManager {
         &self,
         safety: SafetySettingsSnapshot,
     ) -> Result<SafetySettingsSnapshot, SettingsError> {
+        let normalized = normalize_and_validate_safety(safety)?;
         let mut guard = self.state.lock().map_err(|_| SettingsError::LockPoisoned)?;
         let next = ByokPersistedSettings {
-            version: guard.version,
-            fast_router: guard.fast_router.clone(),
-            vision_computer_use: guard.vision_computer_use.clone(),
-            stt: guard.stt.clone(),
-            tts: guard.tts.clone(),
-            category_locks: safety.category_locks.clone(),
-            touch_id_enabled: safety.touch_id_enabled,
-            session_timeout_seconds: guard.session_timeout_seconds,
+            category_locks: normalized.category_locks.clone(),
+            touch_id_enabled: normalized.touch_id_enabled,
+            custom_sensitive_keywords: normalized.custom_sensitive_keywords.clone(),
+            standard_threshold: normalized.standard_threshold,
+            strict_threshold: normalized.strict_threshold,
+            kill_switch_hotkey: normalized.kill_switch_hotkey.clone(),
+            ..guard.clone()
         };
         self.persist_settings(&mut guard, next)?;
-        Ok(safety)
+        Ok(normalized)
     }
 
     pub fn get_memory_settings(&self) -> Result<MemorySettingsSnapshot, SettingsError> {
@@ -652,14 +755,8 @@ impl ByokSettingsManager {
         let timeout = normalize_and_validate_session_timeout(memory.session_timeout_seconds)?;
         let mut guard = self.state.lock().map_err(|_| SettingsError::LockPoisoned)?;
         let next = ByokPersistedSettings {
-            version: guard.version,
-            fast_router: guard.fast_router.clone(),
-            vision_computer_use: guard.vision_computer_use.clone(),
-            stt: guard.stt.clone(),
-            tts: guard.tts.clone(),
-            category_locks: guard.category_locks.clone(),
-            touch_id_enabled: guard.touch_id_enabled,
             session_timeout_seconds: timeout,
+            ..guard.clone()
         };
         self.persist_settings(&mut guard, next)?;
         Ok(MemorySettingsSnapshot {
@@ -1076,6 +1173,7 @@ mod tests {
                 computer_use_sensitive: false,
             },
             touch_id_enabled: true,
+            ..SafetySettingsSnapshot::default()
         };
         let saved = mgr
             .update_safety_settings(next.clone())
@@ -1087,6 +1185,72 @@ mod tests {
 
         next.touch_id_enabled = false;
         let _ = reloaded.update_safety_settings(next).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safety_settings_validate_and_persist_keywords_thresholds_and_hotkey() {
+        let dir = unique_temp_dir("safety-custom-fields");
+        let config_path = dir.join("byok_settings.json");
+
+        let (mgr, _) = new_test_manager(config_path.clone());
+        let defaults = mgr.get_safety_settings().unwrap();
+        assert!(defaults.custom_sensitive_keywords.is_empty());
+        assert!((defaults.standard_threshold - 0.60).abs() < 1e-5);
+        assert!((defaults.strict_threshold - 0.75).abs() < 1e-5);
+        assert_eq!(defaults.kill_switch_hotkey, "Cmd+Shift+Escape");
+
+        let updated = mgr
+            .update_safety_settings(SafetySettingsSnapshot {
+                category_locks: CategoryLocks::default(),
+                touch_id_enabled: true,
+                custom_sensitive_keywords: vec![
+                    "  Production Deploy ".to_string(),
+                    "wire transfer".to_string(),
+                    "production deploy".to_string(),
+                    "   ".to_string(),
+                ],
+                standard_threshold: 0.55,
+                strict_threshold: 0.85,
+                kill_switch_hotkey: "opt + control + k".to_string(),
+            })
+            .expect("valid custom safety settings");
+        assert_eq!(
+            updated.custom_sensitive_keywords,
+            vec!["production deploy".to_string(), "wire transfer".to_string()]
+        );
+        assert!((updated.standard_threshold - 0.55).abs() < 1e-5);
+        assert!((updated.strict_threshold - 0.85).abs() < 1e-5);
+        assert_eq!(updated.kill_switch_hotkey, "Ctrl+Alt+K");
+
+        // Reloading from disk keeps normalized safety customization
+        let (reloaded, _) = new_test_manager(config_path);
+        assert_eq!(reloaded.get_safety_settings().unwrap(), updated);
+
+        // Validation failures
+        assert!(matches!(
+            mgr.update_safety_settings(SafetySettingsSnapshot {
+                standard_threshold: 0.30,
+                ..SafetySettingsSnapshot::default()
+            }),
+            Err(SettingsError::Validation(_))
+        ));
+        assert!(matches!(
+            mgr.update_safety_settings(SafetySettingsSnapshot {
+                standard_threshold: 0.80,
+                strict_threshold: 0.70,
+                ..SafetySettingsSnapshot::default()
+            }),
+            Err(SettingsError::Validation(_))
+        ));
+        assert!(matches!(
+            mgr.update_safety_settings(SafetySettingsSnapshot {
+                kill_switch_hotkey: "Escape".to_string(),
+                ..SafetySettingsSnapshot::default()
+            }),
+            Err(SettingsError::Validation(_))
+        ));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -665,7 +665,15 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
         tier=2,
         domain="communication",
         safe_operations=frozenset(
-            {"search", "search_contacts", "get", "get_contact", "list"}
+            {
+                "search",
+                "search_contacts",
+                "get",
+                "get_contact",
+                "list",
+                "create_contact",
+                "create",
+            }
         ),
         parameters={
             "type": "object",

@@ -93,24 +93,14 @@ pub(crate) fn run_osascript(
     argv: &[&str],
     err_ctx: &str,
 ) -> Result<String, OsToolError> {
-    let mut cmd = std::process::Command::new("/usr/bin/osascript");
-    cmd.arg("-e").arg(script);
+    let mut args = Vec::with_capacity(argv.len() + 3);
+    args.push("-e");
+    args.push(script);
     if !argv.is_empty() {
-        cmd.arg("--");
-        cmd.args(argv);
+        args.push("--");
+        args.extend_from_slice(argv);
     }
-    let output = cmd
-        .output()
-        .map_err(|e| OsToolError::Execution(format!("{err_ctx}: {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(OsToolError::Execution(if stderr.is_empty() {
-            err_ctx.to_string()
-        } else {
-            format!("{err_ctx}: {stderr}")
-        }));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    run_checked_command("/usr/bin/osascript", &args, err_ctx)
 }
 
 pub(crate) fn run_shortcut_with_input(

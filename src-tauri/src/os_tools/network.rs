@@ -66,12 +66,26 @@ impl BluetoothHooks for LiveBluetoothHooks {
             .ok_or_else(|| {
                 OsToolError::Execution("Bluetooth power control symbol unavailable".to_string())
             })?;
-            let func: unsafe extern "C" fn(i32) -> i32 = unsafe { std::mem::transmute(sym) };
-            let rc = unsafe { func(i32::from(enabled)) };
-            if rc != 0 {
-                return Err(OsToolError::Execution(format!(
-                    "Bluetooth power state change failed ({rc})"
-                )));
+            let set_fn: unsafe extern "C" fn(i32) = unsafe { std::mem::transmute(sym) };
+            let desired = i32::from(enabled);
+            unsafe { set_fn(desired) };
+
+            if let Some(get_sym) = dlopen_sym(
+                c"/System/Library/Frameworks/IOBluetooth.framework/IOBluetooth",
+                c"IOBluetoothPreferenceGetControllerPowerState",
+            ) {
+                let get_fn: unsafe extern "C" fn() -> i32 = unsafe { std::mem::transmute(get_sym) };
+                for attempt in 0..5 {
+                    if unsafe { get_fn() } == desired {
+                        return Ok(enabled);
+                    }
+                    if attempt < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+                return Err(OsToolError::Execution(
+                    "Bluetooth power state did not update via private API".to_string(),
+                ));
             }
             Ok(enabled)
         }

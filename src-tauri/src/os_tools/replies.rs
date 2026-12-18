@@ -833,9 +833,6 @@ pub fn audio_device_switched(ar: bool, name: &str) -> String {
     )
 }
 
-pub fn media_done(ar: bool, en_summary: &str, ar_summary: &str) -> String {
-    msg(ar, en_summary.to_string(), ar_summary.to_string())
-}
 
 pub fn spoke_text(ar: bool) -> String {
     msg(
@@ -927,9 +924,6 @@ pub fn reminder_created(ar: bool, item: &ReminderInfo) -> String {
     )
 }
 
-pub fn item_deleted_or_completed(ar: bool, en: String, ar_text: String) -> String {
-    msg(ar, en, ar_text)
-}
 
 pub fn notes_listed(ar: bool, notes: &[NoteSummary]) -> String {
     if notes.is_empty() {

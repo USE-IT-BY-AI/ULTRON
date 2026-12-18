@@ -254,7 +254,13 @@ class _WsSession:
         *,
         language: str = "en",
     ) -> dict[str, object]:
-        raw_op = args.get("operation") or args.get("action") or args.get("setting")
+        normalized_tool = tool_name.strip().lower()
+        if normalized_tool == "set_system_setting":
+            raw_op = args.get("setting") or args.get("operation")
+        elif normalized_tool == "media_control":
+            raw_op = args.get("action") or args.get("operation")
+        else:
+            raw_op = args.get("operation") or args.get("action") or args.get("setting")
         operation = str(raw_op) if raw_op is not None else None
         payload: dict[str, object] = {
             "type": "os.tool_request",

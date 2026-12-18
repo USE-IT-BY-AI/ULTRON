@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from app.main import app
+from app.tools.registry import ToolRegistry
 
 
 def test_ws_rejects_missing_or_mismatched_ipc_token(
@@ -3207,6 +3208,91 @@ def test_domains_4_to_8_registry_classification_ws_routing_and_wifi_password_red
             assert res_d8["error_code"] == "confirmation_rejected"
     finally:
         llm_stub.close()
+
+
+def test_domains_4_to_8_media_subcommand_and_send_message_registry_safety(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = ToolRegistry()
+    assert (
+        registry.is_safe_rankable(
+            "media_control",
+            {"action": "music", "subcommand": "play_playlist", "query": "Chill"},
+        )
+        is True
+    )
+    assert (
+        registry.is_safe_rankable(
+            "media_control",
+            {"action": "record_screen", "subcommand": "start"},
+        )
+        is False
+    )
+    assert registry.is_safe_rankable("send_message", {}) is False
+    assert (
+        registry.is_safe_rankable(
+            "set_system_setting",
+            {"setting": "restart", "operation": "dark_mode"},
+        )
+        is False
+    )
+
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+    llm_stub = _StubLlmServer()
+    llm_stub.queue_response(
+        200,
+        _chat_tool_call_response(
+            "media_control",
+            {"action": "music", "subcommand": "play_playlist", "query": "Chill"},
+        ),
+    )
+    client = TestClient(app)
+    try:
+        with client.websocket_connect(
+            "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+        ) as ws:
+            ws.send_json(
+                {
+                    "type": "config.sync",
+                    "capabilities": {"os_tool_bridge": True},
+                    "fast_router": {
+                        "provider": "custom",
+                        "model": "router-fast-v1",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-router-secret-123",
+                    },
+                    "vision_computer_use": {
+                        "provider": "custom",
+                        "model": "vision-v1",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-vision-secret-456",
+                    },
+                }
+            )
+            assert ws.receive_json() == {"type": "config.synced"}
+            ws.send_json(
+                {"type": "command.execute", "id": "d6-sub", "text": "Play Chill playlist"}
+            )
+            assert ws.receive_json()["state"] == "listening"
+            assert ws.receive_json()["state"] == "thinking"
+            req_d6 = ws.receive_json()
+            assert req_d6["type"] == "os.tool_request"
+            assert req_d6["tool_name"] == "media_control"
+            assert req_d6["operation"] == "music"
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": req_d6["request_id"],
+                    "status": "executed",
+                    "summary": "Played playlist Chill in Music.",
+                }
+            )
+            msgs_d6 = [ws.receive_json() for _ in range(3)]
+            res_d6 = next(m for m in msgs_d6 if m["type"] == "command.result")
+            assert res_d6["reply"] == "Played playlist Chill in Music."
+    finally:
+        llm_stub.close()
+
 
 
 

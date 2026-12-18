@@ -349,6 +349,44 @@ fn parse_mail_tab_rows(raw: &str) -> Vec<EmailSummary> {
         .collect()
 }
 
+fn compose_mail(input: &EmailDraftInput, send_immediately: bool) -> Result<String, OsToolError> {
+    let to = input.recipient.trim();
+    if to.is_empty() {
+        return Err(OsToolError::InvalidInput("email recipient is required".to_string()));
+    }
+    let cc = input.cc.as_deref().unwrap_or("").trim();
+    let bcc = input.bcc.as_deref().unwrap_or("").trim();
+    let mode = if send_immediately { "send" } else { "draft" };
+    let script = r#"on run argv
+set toAddr to item 1 of argv
+set subj to item 2 of argv
+set bodyText to item 3 of argv
+set ccAddr to item 4 of argv
+set bccAddr to item 5 of argv
+set mailMode to item 6 of argv
+tell application "Mail"
+    if mailMode is "draft" then activate
+    set newMsg to make new outgoing message with properties {subject: subj, content: bodyText & "\n\n", visible: (mailMode is "draft")}
+    tell newMsg
+        make new to recipient at end of to recipients with properties {address: toAddr}
+        if ccAddr is not "" then
+            make new cc recipient at end of cc recipients with properties {address: ccAddr}
+        end if
+        if bccAddr is not "" then
+            make new bcc recipient at end of bcc recipients with properties {address: bccAddr}
+        end if
+        if mailMode is "send" then send
+    end tell
+end tell
+end run"#;
+    run_osascript(
+        script,
+        &[to, input.subject.trim(), input.body.trim(), cc, bcc, mode],
+        if send_immediately { "send email" } else { "draft email" },
+    )?;
+    Ok(to.to_string())
+}
+
 #[derive(Default)]
 pub struct MacOsCommunicationAdapter;
 
@@ -477,73 +515,11 @@ end run"#;
     }
 
     fn draft_email(&self, input: &EmailDraftInput) -> Result<String, OsToolError> {
-        let to = input.recipient.trim();
-        if to.is_empty() {
-            return Err(OsToolError::InvalidInput("email recipient is required".to_string()));
-        }
-        let cc = input.cc.as_deref().unwrap_or("").trim();
-        let bcc = input.bcc.as_deref().unwrap_or("").trim();
-        let script = r#"on run argv
-set toAddr to item 1 of argv
-set subj to item 2 of argv
-set bodyText to item 3 of argv
-set ccAddr to item 4 of argv
-set bccAddr to item 5 of argv
-tell application "Mail"
-    activate
-    set newMsg to make new outgoing message with properties {subject: subj, content: bodyText & "\n\n", visible: true}
-    tell newMsg
-        make new to recipient at end of to recipients with properties {address: toAddr}
-        if ccAddr is not "" then
-            make new cc recipient at end of cc recipients with properties {address: ccAddr}
-        end if
-        if bccAddr is not "" then
-            make new bcc recipient at end of bcc recipients with properties {address: bccAddr}
-        end if
-    end tell
-end tell
-end run"#;
-        run_osascript(
-            script,
-            &[to, input.subject.trim(), input.body.trim(), cc, bcc],
-            "draft email",
-        )?;
-        Ok(to.to_string())
+        compose_mail(input, false)
     }
 
     fn send_email(&self, input: &EmailDraftInput) -> Result<String, OsToolError> {
-        let to = input.recipient.trim();
-        if to.is_empty() {
-            return Err(OsToolError::InvalidInput("email recipient is required".to_string()));
-        }
-        let cc = input.cc.as_deref().unwrap_or("").trim();
-        let bcc = input.bcc.as_deref().unwrap_or("").trim();
-        let script = r#"on run argv
-set toAddr to item 1 of argv
-set subj to item 2 of argv
-set bodyText to item 3 of argv
-set ccAddr to item 4 of argv
-set bccAddr to item 5 of argv
-tell application "Mail"
-    set newMsg to make new outgoing message with properties {subject: subj, content: bodyText & "\n\n", visible: false}
-    tell newMsg
-        make new to recipient at end of to recipients with properties {address: toAddr}
-        if ccAddr is not "" then
-            make new cc recipient at end of cc recipients with properties {address: ccAddr}
-        end if
-        if bccAddr is not "" then
-            make new bcc recipient at end of bcc recipients with properties {address: bccAddr}
-        end if
-        send
-    end tell
-end tell
-end run"#;
-        run_osascript(
-            script,
-            &[to, input.subject.trim(), input.body.trim(), cc, bcc],
-            "send email",
-        )?;
-        Ok(to.to_string())
+        compose_mail(input, true)
     }
 
     fn flag_or_mark_email(

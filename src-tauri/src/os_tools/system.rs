@@ -318,22 +318,7 @@ end run"#;
     }
 
     fn public_night_shift_fallback(&self, enabled: bool) -> Result<ToggleOutcome, OsToolError> {
-        let mode = if enabled { "on" } else { "off" };
-        if run_shortcut_with_input("ULTRON Night Shift", mode).is_ok() {
-            return Ok(ToggleOutcome {
-                enabled,
-                opened_settings_only: false,
-            });
-        }
-        run_checked_command(
-            "/usr/bin/open",
-            &["--", "x-apple.systempreferences:com.apple.Displays-Settings.extension"],
-            "open Displays settings for Night Shift fallback",
-        )?;
-        Ok(ToggleOutcome {
-            enabled,
-            opened_settings_only: true,
-        })
+        displays_shortcut_or_settings_fallback("ULTRON Night Shift", enabled)
     }
 
     fn private_set_true_tone(&self, enabled: bool) -> Result<ToggleOutcome, OsToolError> {
@@ -354,23 +339,30 @@ end run"#;
     }
 
     fn public_true_tone_fallback(&self, enabled: bool) -> Result<ToggleOutcome, OsToolError> {
-        let mode = if enabled { "on" } else { "off" };
-        if run_shortcut_with_input("ULTRON True Tone", mode).is_ok() {
-            return Ok(ToggleOutcome {
-                enabled,
-                opened_settings_only: false,
-            });
-        }
-        run_checked_command(
-            "/usr/bin/open",
-            &["--", "x-apple.systempreferences:com.apple.Displays-Settings.extension"],
-            "open Displays settings for True Tone fallback",
-        )?;
-        Ok(ToggleOutcome {
-            enabled,
-            opened_settings_only: true,
-        })
+        displays_shortcut_or_settings_fallback("ULTRON True Tone", enabled)
     }
+}
+
+fn displays_shortcut_or_settings_fallback(
+    shortcut_name: &str,
+    enabled: bool,
+) -> Result<ToggleOutcome, OsToolError> {
+    let mode = if enabled { "on" } else { "off" };
+    if run_shortcut_with_input(shortcut_name, mode).is_ok() {
+        return Ok(ToggleOutcome {
+            enabled,
+            opened_settings_only: false,
+        });
+    }
+    run_checked_command(
+        "/usr/bin/open",
+        &["--", "x-apple.systempreferences:com.apple.Displays-Settings.extension"],
+        "open Displays settings fallback",
+    )?;
+    Ok(ToggleOutcome {
+        enabled,
+        opened_settings_only: true,
+    })
 }
 
 pub fn settings_pane_url(pane: &str) -> Result<&'static str, OsToolError> {

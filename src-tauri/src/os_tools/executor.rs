@@ -244,28 +244,33 @@ impl Tier1ToolExecutor {
         }
     }
 
+    fn ensure_secure_input_clear(
+        &self,
+        ar: bool,
+        paused_target_en: &str,
+        paused_target_ar: &str,
+    ) -> Result<(), OsToolError> {
+        match self.secure_input.check() {
+            SecureInputState::Clear => Ok(()),
+            SecureInputState::SecureEventInputActive => Err(OsToolError::PermissionDenied(replies::msg(
+                ar,
+                format!("Secure Event Input is currently active (for example in a password field or Terminal Secure Keyboard Entry); {paused_target_en} are paused."),
+                format!("إدخال الأحداث الآمن نشط حاليًا؛ تم إيقاف {paused_target_ar} مؤقتًا."),
+            ))),
+            SecureInputState::SecureTextFieldFocused => Err(OsToolError::PermissionDenied(replies::msg(
+                ar,
+                format!("A secure password field is focused; {paused_target_en} are paused."),
+                format!("يوجد حقل كلمة مرور آمن قيد التركيز؛ تم إيقاف {paused_target_ar} مؤقتًا."),
+            ))),
+        }
+    }
+
     fn execute_keystroke_via_os_executor(
         &self,
         req: &OsToolRequest,
         ar: bool,
     ) -> Result<String, OsToolError> {
-        match self.secure_input.check() {
-            SecureInputState::Clear => {}
-            SecureInputState::SecureEventInputActive => {
-                return Err(OsToolError::PermissionDenied(replies::msg(
-                    ar,
-                    "Secure Event Input is currently active (for example in a password field or Terminal Secure Keyboard Entry); synthetic keystrokes are paused.".to_string(),
-                    "إدخال الأحداث الآمن نشط حاليًا؛ تم إيقاف إرسال ضغطات المفاتيح مؤقتًا.".to_string(),
-                )));
-            }
-            SecureInputState::SecureTextFieldFocused => {
-                return Err(OsToolError::PermissionDenied(replies::msg(
-                    ar,
-                    "A secure password field is focused; synthetic keystrokes are paused.".to_string(),
-                    "يوجد حقل كلمة مرور آمن قيد التركيز؛ تم إيقاف إرسال ضغطات المفاتيح مؤقتًا.".to_string(),
-                )));
-            }
-        }
+        self.ensure_secure_input_clear(ar, "synthetic keystrokes", "إرسال ضغطات المفاتيح")?;
         let executor = self.os_executor.as_ref().ok_or_else(|| {
             OsToolError::Execution("OS input executor is unavailable".to_string())
         })?;
@@ -1034,6 +1039,24 @@ impl Tier1ToolExecutor {
         }
     }
 
+    fn media_playback_ar_msg(
+        cmd: MediaPlaybackCommand,
+        value: &str,
+        include_now_playing_value: bool,
+    ) -> String {
+        match cmd {
+            MediaPlaybackCommand::Play => "تم تشغيل الوسائط.".to_string(),
+            MediaPlaybackCommand::Pause => "تم إيقاف التشغيل مؤقتًا.".to_string(),
+            MediaPlaybackCommand::NextTrack => "تم الانتقال إلى المقطع التالي.".to_string(),
+            MediaPlaybackCommand::PreviousTrack => "تمت العودة إلى المقطع السابق.".to_string(),
+            MediaPlaybackCommand::NowPlaying if include_now_playing_value => {
+                format!("المقطع الحالي: {value}")
+            }
+            MediaPlaybackCommand::NowPlaying => "تم التحقق من المقطع الحالي.".to_string(),
+            MediaPlaybackCommand::PlayPause => "تم تبديل حالة التشغيل.".to_string(),
+        }
+    }
+
     fn handle_media_control(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
         let args = req.arguments.as_ref();
         let op = req.effective_operation().unwrap_or_default().to_lowercase();
@@ -1101,24 +1124,10 @@ impl Tier1ToolExecutor {
             }
             "play_pause" | "play" | "pause" | "next" | "next_track" | "previous"
             | "previous_track" | "now_playing" => {
-                let cmd = match op.as_str() {
-                    "play" => MediaPlaybackCommand::Play,
-                    "pause" => MediaPlaybackCommand::Pause,
-                    "next" | "next_track" => MediaPlaybackCommand::NextTrack,
-                    "previous" | "previous_track" => MediaPlaybackCommand::PreviousTrack,
-                    "now_playing" => MediaPlaybackCommand::NowPlaying,
-                    _ => MediaPlaybackCommand::PlayPause,
-                };
+                let cmd = normalize_media_playback_verb(&op);
                 let outcome = self.media.media_playback(cmd)?;
-                let ar_msg = match cmd {
-                    MediaPlaybackCommand::Play => "تم تشغيل الوسائط.".to_string(),
-                    MediaPlaybackCommand::Pause => "تم إيقاف التشغيل مؤقتًا.".to_string(),
-                    MediaPlaybackCommand::NextTrack => "تم الانتقال إلى المقطع التالي.".to_string(),
-                    MediaPlaybackCommand::PreviousTrack => "تمت العودة إلى المقطع السابق.".to_string(),
-                    MediaPlaybackCommand::NowPlaying => format!("المقطع الحالي: {}", outcome.value),
-                    MediaPlaybackCommand::PlayPause => "تم تبديل حالة التشغيل.".to_string(),
-                };
-                Ok(replies::media_done(ar, &outcome.value, &ar_msg))
+                let ar_msg = Self::media_playback_ar_msg(cmd, &outcome.value, true);
+                Ok(replies::msg(ar, outcome.value, ar_msg))
             }
             "music" | "spotify" | "apple_tv" | "tv" => {
                 let app = match op.as_str() {
@@ -1126,21 +1135,15 @@ impl Tier1ToolExecutor {
                     "apple_tv" | "tv" => MediaApp::Tv,
                     _ => MediaApp::Music,
                 };
-                let sub = Self::arg_str(args, "value")
+                let sub = Self::arg_str(args, "subcommand")
+                    .or_else(|| Self::arg_str(args, "value"))
                     .or_else(|| Self::arg_str(args, "operation"))
                     .unwrap_or("playpause");
                 let query = Self::arg_str(args, "query");
                 let res = self.media.control_media_app(app, sub, query)?;
                 let cmd_norm = normalize_media_playback_verb(sub);
-                let ar_msg = match cmd_norm {
-                    MediaPlaybackCommand::Play => "تم تشغيل الوسائط.",
-                    MediaPlaybackCommand::Pause => "تم إيقاف التشغيل مؤقتًا.",
-                    MediaPlaybackCommand::NextTrack => "تم الانتقال إلى المقطع التالي.",
-                    MediaPlaybackCommand::PreviousTrack => "تمت العودة إلى المقطع السابق.",
-                    MediaPlaybackCommand::NowPlaying => "تم التحقق من المقطع الحالي.",
-                    MediaPlaybackCommand::PlayPause => "تم تبديل حالة التشغيل.",
-                };
-                Ok(replies::media_done(ar, &res, ar_msg))
+                let ar_msg = Self::media_playback_ar_msg(cmd_norm, &res, false);
+                Ok(replies::msg(ar, res, ar_msg))
             }
             "say" | "speak" => {
                 let text = Self::arg_str(args, "text")
@@ -1161,6 +1164,7 @@ impl Tier1ToolExecutor {
                 Ok(replies::played_sound(ar, &played))
             }
             "screenshot" => {
+                self.ensure_secure_input_clear(ar, "screenshots", "التقاط الشاشة")?;
                 let opts = ScreenshotOptions {
                     output_path: Self::arg_str(args, "output_path")
                         .or_else(|| Self::arg_str(args, "path"))
@@ -1185,6 +1189,9 @@ impl Tier1ToolExecutor {
                         _ => RecordingKind::Screen,
                     },
                 };
+                if matches!(kind, RecordingKind::Screen) {
+                    self.ensure_secure_input_clear(ar, "screen recordings", "تسجيل الشاشة")?;
+                }
                 let out = Self::arg_str(args, "output_path");
                 let started = self.media.start_recording(kind, out)?;
                 Ok(replies::msg(
@@ -1304,7 +1311,7 @@ impl Tier1ToolExecutor {
                         OsToolError::InvalidInput("title is required for delete_event".to_string())
                     })?;
                 let removed = self.calendar.delete_event(target, Self::arg_str(args, "when"))?;
-                Ok(replies::item_deleted_or_completed(
+                Ok(replies::msg(
                     ar,
                     format!("Deleted event '{removed}'."),
                     format!("تم حذف الموعد '{removed}'."),
@@ -1337,7 +1344,7 @@ impl Tier1ToolExecutor {
                 let done = self
                     .calendar
                     .complete_reminder(target, Self::arg_str(args, "list_name"))?;
-                Ok(replies::item_deleted_or_completed(
+                Ok(replies::msg(
                     ar,
                     format!("Completed reminder '{done}'."),
                     format!("تم إكمال التذكير '{done}'."),
@@ -1352,7 +1359,7 @@ impl Tier1ToolExecutor {
                 let removed = self
                     .calendar
                     .delete_reminder(target, Self::arg_str(args, "list_name"))?;
-                Ok(replies::item_deleted_or_completed(
+                Ok(replies::msg(
                     ar,
                     format!("Deleted reminder '{removed}'."),
                     format!("تم حذف التذكير '{removed}'."),
@@ -1432,7 +1439,7 @@ impl Tier1ToolExecutor {
                     OsToolError::InvalidInput("title is required to delete a note".to_string())
                 })?;
                 let deleted = self.calendar.delete_note(title, Self::arg_str(args, "folder"))?;
-                Ok(replies::item_deleted_or_completed(
+                Ok(replies::msg(
                     ar,
                     format!("Deleted note '{deleted}'."),
                     format!("تم حذف الملاحظة '{deleted}'."),
@@ -1465,8 +1472,23 @@ impl Tier1ToolExecutor {
 
     fn handle_send_message(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
         let args = req.arguments.as_ref();
-        let op = req.effective_operation().unwrap_or_default().to_lowercase();
         let recipient = Self::arg_str(args, "recipient");
+        let op_raw = req.effective_operation().unwrap_or_default().to_lowercase();
+        let op = if op_raw.is_empty() && recipient.is_some() {
+            match Self::arg_str(args, "channel")
+                .map(str::to_lowercase)
+                .as_deref()
+            {
+                Some("email" | "mail" | "mailto") => "send_email".to_string(),
+                Some("facetime" | "facetime_audio" | "facetime_video" | "facetime-audio") => {
+                    "facetime_call".to_string()
+                }
+                Some("phone" | "tel" | "call") => "phone_call".to_string(),
+                _ => "send".to_string(),
+            }
+        } else {
+            op_raw
+        };
         let body = Self::arg_str(args, "body")
             .or_else(|| Self::arg_str(args, "text"))
             .unwrap_or("");
@@ -1595,7 +1617,7 @@ impl Tier1ToolExecutor {
                         OsToolError::InvalidInput("query or subject is required to delete email".to_string())
                     })?;
                 let deleted = self.communication.delete_email(needle)?;
-                Ok(replies::item_deleted_or_completed(
+                Ok(replies::msg(
                     ar,
                     format!("Deleted email '{deleted}'."),
                     format!("تم حذف رسالة البريد '{deleted}'."),
@@ -1664,7 +1686,7 @@ impl Tier1ToolExecutor {
                         OsToolError::InvalidInput("query is required for delete_contact".to_string())
                     })?;
                 let removed = self.communication.delete_contact(q)?;
-                Ok(replies::item_deleted_or_completed(
+                Ok(replies::msg(
                     ar,
                     format!("Deleted contact '{removed}'."),
                     format!("تم حذف جهة الاتصال '{removed}'."),
@@ -2833,5 +2855,101 @@ mod tests {
             })
             .unwrap_err();
         assert!(err.contains("يلزم منح الإذن المطلوب"));
+    }
+
+    #[test]
+    fn secure_input_blocks_screen_capture_and_media_subcommand_routes_cleanly() {
+        let build_exec = |state: SecureInputState| {
+            Tier1ToolExecutor::new(
+                Arc::new(MockApps::default()),
+                Arc::new(MockWindows::default()),
+                Arc::new(MockFiles::default()),
+                Arc::new(MockUtilities::default()),
+                None,
+                Arc::new(StaticSecureInput(state)),
+            )
+            .with_system(Arc::new(MockSystem::default()))
+            .with_network(Arc::new(MockNetwork::default()))
+            .with_media(Arc::new(MockMedia))
+            .with_calendar(Arc::new(MockCalendar::default()))
+            .with_communication(Arc::new(MockCommunication))
+        };
+
+        for state in [
+            SecureInputState::SecureEventInputActive,
+            SecureInputState::SecureTextFieldFocused,
+        ] {
+            let blocked_exec = build_exec(state);
+            let shot_err = blocked_exec
+                .execute(&OsToolRequest {
+                    request_id: "shot-blocked".into(),
+                    tool_name: "media_control".into(),
+                    arguments: Some(json!({"action": "screenshot"})),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert!(
+                shot_err.contains("screenshots are paused"),
+                "expected screenshots pause error, got: {shot_err}"
+            );
+
+            let rec_err = blocked_exec
+                .execute(&OsToolRequest {
+                    request_id: "rec-blocked".into(),
+                    tool_name: "media_control".into(),
+                    arguments: Some(json!({"action": "record_screen"})),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert!(
+                rec_err.contains("screen recordings are paused"),
+                "expected screen recordings pause error, got: {rec_err}"
+            );
+
+            let audio_ok = blocked_exec
+                .execute(&OsToolRequest {
+                    request_id: "rec-audio-ok".into(),
+                    tool_name: "media_control".into(),
+                    arguments: Some(json!({"action": "record_audio"})),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(audio_ok.contains("Started"));
+        }
+
+        let exec = build_exec(SecureInputState::Clear);
+        let playlist_res = exec
+            .execute(&OsToolRequest {
+                request_id: "med-sub".into(),
+                tool_name: "media_control".into(),
+                arguments: Some(json!({
+                    "action": "music",
+                    "subcommand": "play_playlist",
+                    "query": "Chill"
+                })),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(playlist_res, "play_playlist");
+
+        let vol_res = exec
+            .execute(&OsToolRequest {
+                request_id: "med-vol".into(),
+                tool_name: "media_control".into(),
+                arguments: Some(json!({"action": "get_volume"})),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(vol_res.contains("65%"));
+
+        let send_bare = exec
+            .execute(&OsToolRequest {
+                request_id: "msg-bare".into(),
+                tool_name: "send_message".into(),
+                arguments: Some(json!({"recipient": "alice", "body": "Hi"})),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(send_bare, "Sent message to alice.");
     }
 }

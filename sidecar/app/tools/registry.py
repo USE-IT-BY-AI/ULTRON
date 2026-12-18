@@ -15,6 +15,7 @@ class ToolDefinition:
     sensitive_nonempty_keys: frozenset[str] = frozenset()
     require_distinct_output_ops: frozenset[str] = frozenset()
     forbid_same_output_ops: frozenset[str] = frozenset()
+    primary_op_keys: tuple[str, ...] = ("operation", "action", "setting")
 
     def is_safe_rankable(
         self, arguments: dict[str, object] | None = None
@@ -33,12 +34,11 @@ class ToolDefinition:
                     str(item).strip() for item in val
                 ):
                     return False
-            op = str(
-                arguments.get("operation")
-                or arguments.get("action")
-                or arguments.get("setting")
-                or ""
-            ).strip().lower()
+            for key in self.primary_op_keys:
+                raw_op = arguments.get(key)
+                if raw_op is not None and str(raw_op).strip():
+                    op = str(raw_op).strip().lower()
+                    break
             if op in self.require_distinct_output_ops or op in self.forbid_same_output_ops:
                 in_p = str(
                     arguments.get("input_path")
@@ -343,6 +343,7 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
         ),
         tier=1,
         domain="system_settings",
+        primary_op_keys=("setting", "operation", "action"),
         safe_operations=frozenset(
             {
                 "lock_screen",
@@ -390,7 +391,6 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                         "check_updates, time_machine_status, start_backup, stop_backup."
                     ),
                 },
-                "operation": {"type": "string"},
                 "value": {"type": "string"},
                 "enabled": {"type": "boolean"},
                 "level": {"type": "number"},
@@ -463,6 +463,7 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
         ),
         tier=1,
         domain="media_capture",
+        primary_op_keys=("action", "operation", "setting"),
         safe_operations=frozenset(
             {
                 "get_volume",
@@ -510,7 +511,13 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                         "stop_recording."
                     ),
                 },
-                "operation": {"type": "string"},
+                "subcommand": {
+                    "type": "string",
+                    "description": (
+                        "Optional app subcommand (play, pause, next_track, previous_track, "
+                        "now_playing, play_playlist) when action is music, spotify, or apple_tv."
+                    ),
+                },
                 "value": {"type": "string"},
                 "level": {"type": "number"},
                 "delta": {"type": "number"},
@@ -640,6 +647,7 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                 "read": {"type": "boolean"},
                 "limit": {"type": "integer"},
             },
+            "required": ["operation"],
         },
     ),
     ToolDefinition(

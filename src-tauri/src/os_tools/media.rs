@@ -288,6 +288,71 @@ mod coreaudio_imp {
         Ok(matched.name)
     }
 
+    pub fn get_device_scalar_volume(is_input: bool) -> Result<u8, OsToolError> {
+        let dev = default_device(if is_input {
+            kAudioHardwarePropertyDefaultInputDevice
+        } else {
+            kAudioHardwarePropertyDefaultOutputDevice
+        })?;
+        let scope = if is_input {
+            kAudioObjectPropertyScopeInput
+        } else {
+            kAudioObjectPropertyScopeOutput
+        };
+        for element in [kAudioObjectPropertyElementMain, 1, 2] {
+            let addr = AudioObjectPropertyAddress {
+                mSelector: kAudioDevicePropertyVolumeScalar,
+                mScope: scope,
+                mElement: element,
+            };
+            let mut scalar: f32 = 0.0;
+            let mut size = size_of::<f32>() as u32;
+            let status = unsafe {
+                AudioObjectGetPropertyData(
+                    dev,
+                    NonNull::from(&addr),
+                    0,
+                    null(),
+                    NonNull::from(&mut size),
+                    NonNull::from(&mut scalar).cast(),
+                )
+            };
+            if status == 0 {
+                return Ok((scalar.clamp(0.0, 1.0) * 100.0).round() as u8);
+            }
+        }
+        Err(OsToolError::Execution(
+            "CoreAudio device does not expose scalar volume".to_string(),
+        ))
+    }
+
+    pub fn get_device_mute() -> Result<bool, OsToolError> {
+        let dev = default_device(kAudioHardwarePropertyDefaultOutputDevice)?;
+        let addr = AudioObjectPropertyAddress {
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain,
+        };
+        let mut muted: u32 = 0;
+        let mut size = size_of::<u32>() as u32;
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                dev,
+                NonNull::from(&addr),
+                0,
+                null(),
+                NonNull::from(&mut size),
+                NonNull::from(&mut muted).cast(),
+            )
+        };
+        if status != 0 {
+            return Err(OsToolError::Execution(format!(
+                "CoreAudio mute query failed ({status})"
+            )));
+        }
+        Ok(muted != 0)
+    }
+
     pub fn set_device_scalar_volume(is_input: bool, percent: u8) -> Result<u8, OsToolError> {
         let clamped = percent.min(100);
         let dev = default_device(if is_input {
@@ -443,18 +508,31 @@ mod media_priv {
                     publish_err("no display returned by ScreenCaptureKit".to_string());
                     return;
                 };
-                let empty_windows = objc2_foundation::NSArray::new();
+                let all_windows = unsafe { content_ref.windows() };
+                let excluded_windows: Vec<_> = all_windows
+                    .iter()
+                    .filter(|win| {
+                        unsafe { win.owningApplication() }
+                            .map(|app| {
+                                let bid = unsafe { app.bundleIdentifier().to_string() };
+                                is_password_manager_bundle(&bid)
+                            })
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                let excluded_arr = objc2_foundation::NSArray::from_retained_slice(&excluded_windows);
                 let filter = unsafe {
                     SCContentFilter::initWithDisplay_excludingWindows(
                         SCContentFilter::alloc(),
                         &display,
-                        &empty_windows,
+                        &excluded_arr,
                     )
                 };
+                let scale = f64::from(unsafe { filter.pointPixelScale() }).max(1.0);
                 let config = unsafe { SCStreamConfiguration::new() };
                 unsafe {
-                    config.setWidth((display.width() as usize).saturating_mul(2));
-                    config.setHeight((display.height() as usize).saturating_mul(2));
+                    config.setWidth(((display.width() as f64) * scale).round() as usize);
+                    config.setHeight(((display.height() as f64) * scale).round() as usize);
                 }
                 let img_cb_slot = sc_slot.clone();
                 let img_block = RcBlock::new(move |cg_ptr: *mut CGImage, img_err: *mut NSError| {
@@ -525,22 +603,90 @@ pub fn default_screenshot_path() -> PathBuf {
     }
 }
 
+const PASSWORD_MANAGER_BUNDLE_IDS: &[&str] = &[
+    "com.1password.1password",
+    "com.agilebits.onepassword7",
+    "com.bitwarden.desktop",
+    "com.apple.keychainaccess",
+    "com.apple.passwords",
+    "org.keepassxc.keepassxc",
+    "com.dashlane.dashlane",
+    "com.lastpass.lastpass",
+];
+
+pub fn is_password_manager_bundle(bundle_id: &str) -> bool {
+    let lower = bundle_id.trim().to_lowercase();
+    PASSWORD_MANAGER_BUNDLE_IDS
+        .iter()
+        .any(|known| lower == *known || lower.starts_with(&format!("{known}.")))
+}
+
+pub fn hid_media_key_type(cmd: MediaPlaybackCommand) -> Option<u32> {
+    match cmd {
+        MediaPlaybackCommand::PlayPause
+        | MediaPlaybackCommand::Play
+        | MediaPlaybackCommand::Pause => Some(16), // NX_KEYTYPE_PLAY
+        MediaPlaybackCommand::NextTrack => Some(17), // NX_KEYTYPE_NEXT
+        MediaPlaybackCommand::PreviousTrack => Some(18), // NX_KEYTYPE_PREVIOUS
+        MediaPlaybackCommand::NowPlaying => None,
+    }
+}
+
+fn send_hid_media_key_jxa(key_type: u32) -> Result<(), OsToolError> {
+    let script = r#"ObjC.import("AppKit");
+ObjC.import("CoreGraphics");
+function run(argv) {
+    var keyType = parseInt(argv[0], 10);
+    [0x0a00, 0x0b00].forEach(function(flags) {
+        var ev = $.NSEvent.otherEventWithTypeLocationModifierFlagsTimestampWindowNumberContextSubtypeData1Data2(
+            14,
+            {x: 0, y: 0},
+            flags,
+            0,
+            0,
+            null,
+            8,
+            (keyType << 16) | flags,
+            -1
+        );
+        $.CGEventPost(0, ev.CGEvent);
+    });
+}"#;
+    let key_arg = key_type.to_string();
+    run_checked_command(
+        "/usr/bin/osascript",
+        &["-l", "JavaScript", "-e", script, "--", &key_arg],
+        "post HID media key",
+    )?;
+    Ok(())
+}
+
+fn is_media_app_running(app_name: &str) -> bool {
+    let script = r#"on run argv
+return application (item 1 of argv) is running
+end run"#;
+    run_osascript(script, &[app_name], "check running player")
+        .map(|s| s.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 fn dispatch_player_applescript(
     app_name: &str,
     cmd: MediaPlaybackCommand,
 ) -> Result<String, OsToolError> {
+    let static_app = match app_name {
+        "Spotify" => "Spotify",
+        "TV" => "TV",
+        _ => "Music",
+    };
     if matches!(cmd, MediaPlaybackCommand::NowPlaying) {
-        let script = r#"on run argv
-set appName to item 1 of argv
-if appName is "Spotify" then
-    tell application "Spotify" to return (name of current track) & " — " & (artist of current track)
-else if appName is "TV" then
-    tell application "TV" to return name of current track
-else
-    tell application "Music" to return (name of current track) & " — " & (artist of current track)
-end if
-end run"#;
-        return run_osascript(script, &[app_name], "read current track");
+        let expr = if static_app == "TV" {
+            "name of current track"
+        } else {
+            r#"(name of current track) & " — " & (artist of current track)"#
+        };
+        let script = format!(r#"tell application "{static_app}" to return {expr}"#);
+        return run_osascript(&script, &[], "read current track");
     }
 
     let verb = match cmd {
@@ -551,55 +697,9 @@ end run"#;
         MediaPlaybackCommand::PlayPause => "playpause",
         MediaPlaybackCommand::NowPlaying => unreachable!(),
     };
-    let script = r#"on run argv
-set appName to item 1 of argv
-set cmdName to item 2 of argv
-if appName is "Spotify" then
-    tell application "Spotify"
-        if cmdName is "play" then
-            play
-        else if cmdName is "pause" then
-            pause
-        else if cmdName is "next track" then
-            next track
-        else if cmdName is "previous track" then
-            previous track
-        else
-            playpause
-        end if
-    end tell
-else if appName is "TV" then
-    tell application "TV"
-        if cmdName is "play" then
-            play
-        else if cmdName is "pause" then
-            pause
-        else if cmdName is "next track" then
-            next track
-        else if cmdName is "previous track" then
-            previous track
-        else
-            playpause
-        end if
-    end tell
-else
-    tell application "Music"
-        if cmdName is "play" then
-            play
-        else if cmdName is "pause" then
-            pause
-        else if cmdName is "next track" then
-            next track
-        else if cmdName is "previous track" then
-            previous track
-        else
-            playpause
-        end if
-    end tell
-end if
-end run"#;
-    run_osascript(script, &[app_name, verb], "control media player")?;
-    Ok(format!("{verb} ({app_name})"))
+    let script = format!("tell application \"{static_app}\" to {verb}");
+    run_osascript(&script, &[], "control media player")?;
+    Ok(format!("{verb} ({static_app})"))
 }
 
 pub fn normalize_media_playback_verb(raw: &str) -> MediaPlaybackCommand {
@@ -627,19 +727,21 @@ impl MediaPrivateHooks for LiveMediaHooks {
     }
 
     fn public_media_fallback(&self, cmd: MediaPlaybackCommand) -> Result<String, OsToolError> {
-        let running = ["Spotify", "Music", "TV"].into_iter().find(|app| {
-            let script = r#"on run argv
-return application (item 1 of argv) is running
-end run"#;
-            run_osascript(script, &[app], "check running player")
-                .map(|s| s.eq_ignore_ascii_case("true"))
-                .unwrap_or(false)
-        });
-        if matches!(cmd, MediaPlaybackCommand::NowPlaying) && running.is_none() {
+        if let Some(active_player) = ["Spotify", "Music", "TV"]
+            .into_iter()
+            .find(|app| is_media_app_running(app))
+        {
+            return dispatch_player_applescript(active_player, cmd);
+        }
+        if matches!(cmd, MediaPlaybackCommand::NowPlaying) {
             return Ok("No media player is currently running.".to_string());
         }
-        let active_player = running.unwrap_or("Music");
-        dispatch_player_applescript(active_player, cmd)
+        if let Some(key_type) = hid_media_key_type(cmd) {
+            if send_hid_media_key_jxa(key_type).is_ok() {
+                return Ok("Sent media key".to_string());
+            }
+        }
+        dispatch_player_applescript("Music", cmd)
     }
 
     fn native_screen_capture(&self, output_path: &str) -> Result<String, OsToolError> {
@@ -702,6 +804,17 @@ impl MacOsMediaAdapter {
 
 impl MediaAdapter for MacOsMediaAdapter {
     fn get_volume(&self) -> Result<AudioVolumeState, OsToolError> {
+        #[cfg(target_os = "macos")]
+        if let (Ok(output_volume), Ok(muted)) = (
+            coreaudio_imp::get_device_scalar_volume(false),
+            coreaudio_imp::get_device_mute(),
+        ) {
+            return Ok(AudioVolumeState {
+                output_volume,
+                muted,
+                input_volume: coreaudio_imp::get_device_scalar_volume(true).ok(),
+            });
+        }
         let out = run_osascript(
             "return (output volume of (get volume settings) as text) & \"|\" & (output muted of (get volume settings) as text) & \"|\" & (input volume of (get volume settings) as text)",
             &[],
@@ -840,8 +953,8 @@ end run"#;
             return Ok(format!("Playing playlist {q}"));
         }
         let cmd = normalize_media_playback_verb(&act);
-        if matches!(cmd, MediaPlaybackCommand::NowPlaying) {
-            return self.hooks.public_media_fallback(cmd);
+        if matches!(cmd, MediaPlaybackCommand::NowPlaying) && !is_media_app_running(app_name) {
+            return Ok(format!("{app_name} is not currently running."));
         }
         dispatch_player_applescript(app_name, cmd)
     }
@@ -1012,5 +1125,14 @@ mod tests {
         assert_eq!(clamp_volume_percent(-20), 0);
         assert_eq!(clamp_volume_percent(140), 100);
         assert_eq!(clamp_volume_percent(55), 55);
+
+        assert!(is_password_manager_bundle("com.1password.1password"));
+        assert!(is_password_manager_bundle("com.apple.Passwords"));
+        assert!(!is_password_manager_bundle("com.apple.Safari"));
+
+        assert_eq!(hid_media_key_type(MediaPlaybackCommand::PlayPause), Some(16));
+        assert_eq!(hid_media_key_type(MediaPlaybackCommand::NextTrack), Some(17));
+        assert_eq!(hid_media_key_type(MediaPlaybackCommand::PreviousTrack), Some(18));
+        assert_eq!(hid_media_key_type(MediaPlaybackCommand::NowPlaying), None);
     }
 }

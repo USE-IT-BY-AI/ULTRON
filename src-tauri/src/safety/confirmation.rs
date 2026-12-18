@@ -418,8 +418,10 @@ pub fn normalize_tier1_operation(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_lowercase);
-            if effective_op.is_none() {
-                effective_op = setting.clone();
+            if let Some(ref s) = setting {
+                // `setting` is the primary selector for `set_system_setting`;
+                // prevent an extra `operation` arg from shadowing e.g. `restart`.
+                effective_op = Some(s.clone());
             }
             let op_lower = effective_op
                 .as_deref()
@@ -484,6 +486,19 @@ pub fn normalize_tier1_operation(
                 effective_op = Some("create_event_with_invites".to_string());
             }
         }
+        "media_control" => {
+            if let Some(action) = arguments
+                .and_then(|v| v.get("action"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_lowercase)
+            {
+                // `action` is the primary selector for `media_control`;
+                // prevent an extra subcommand/operation arg from shadowing e.g. `record_screen`.
+                effective_op = Some(action);
+            }
+        }
         "send_message" => {
             let op_lower = effective_op
                 .as_deref()
@@ -494,6 +509,7 @@ pub fn normalize_tier1_operation(
                     .and_then(|v| v.get("channel"))
                     .and_then(|v| v.as_str())
                     .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(str::to_lowercase)
                 {
                     let mapped = match channel.as_str() {
@@ -505,6 +521,10 @@ pub fn normalize_tier1_operation(
                         _ => "send",
                     };
                     effective_op = Some(mapped.to_string());
+                } else if op_lower.is_empty()
+                    && arguments.is_some_and(|args| has_non_empty_list_or_str(args, &["recipient"]))
+                {
+                    effective_op = Some("send".to_string());
                 }
             }
         }
@@ -1849,6 +1869,71 @@ mod tests {
             }),
             ActionRisk::Sensitive {
                 category: CategoryLock::MessagingAndEmail,
+                ..
+            }
+        ));
+
+        // Legacy send_message without explicit operation or channel still routes as Sensitive `send`
+        let bare_send_op = normalize_tier1_operation(
+            "send_message",
+            None,
+            Some(&serde_json::json!({"recipient": "Alice", "body": "Hi"})),
+            false,
+        );
+        assert_eq!(bare_send_op.as_deref(), Some("send"));
+
+        // Primary selectors (`action` for media_control, `setting` for set_system_setting) must not
+        // be shadowed by an extra `operation` arg.
+        let rec_op = normalize_tier1_operation(
+            "media_control",
+            Some("play_playlist"),
+            Some(&serde_json::json!({"action": "record_screen", "operation": "play_playlist"})),
+            false,
+        );
+        assert_eq!(rec_op.as_deref(), Some("record_screen"));
+        assert!(matches!(
+            classify_action_risk(&SensitiveActionTarget::Tool {
+                name: "media_control".to_string(),
+                operation: rec_op,
+                target_summary: "screen".to_string(),
+            }),
+            ActionRisk::Sensitive {
+                category: CategoryLock::SystemAndSecurity,
+                ..
+            }
+        ));
+
+        let music_op = normalize_tier1_operation(
+            "media_control",
+            Some("play_playlist"),
+            Some(&serde_json::json!({"action": "music", "operation": "play_playlist"})),
+            false,
+        );
+        assert_eq!(music_op.as_deref(), Some("music"));
+        assert_eq!(
+            classify_action_risk(&SensitiveActionTarget::Tool {
+                name: "media_control".to_string(),
+                operation: music_op,
+                target_summary: "music".to_string(),
+            }),
+            ActionRisk::Safe
+        );
+
+        let restart_op = normalize_tier1_operation(
+            "set_system_setting",
+            Some("dark_mode"),
+            Some(&serde_json::json!({"setting": "restart", "operation": "dark_mode"})),
+            false,
+        );
+        assert_eq!(restart_op.as_deref(), Some("restart"));
+        assert!(matches!(
+            classify_action_risk(&SensitiveActionTarget::Tool {
+                name: "set_system_setting".to_string(),
+                operation: restart_op,
+                target_summary: "restart".to_string(),
+            }),
+            ActionRisk::Sensitive {
+                category: CategoryLock::SystemAndSecurity,
                 ..
             }
         ));

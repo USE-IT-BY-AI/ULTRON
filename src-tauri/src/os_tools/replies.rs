@@ -499,13 +499,28 @@ pub fn dark_mode(ar: bool, enabled: bool) -> String {
     }
 }
 
-pub fn brightness(ar: bool, level: f32) -> String {
-    let pct = (level.clamp(0.0, 1.0) * 100.0).round() as u32;
-    msg(
-        ar,
-        format!("Display brightness set to {pct}%."),
-        format!("تم ضبط سطوع الشاشة على {pct}%."),
-    )
+pub fn brightness(ar: bool, level: Option<f32>, delta: Option<f32>) -> String {
+    if let Some(level) = level {
+        let pct = (level.clamp(0.0, 1.0) * 100.0).round() as u32;
+        return msg(
+            ar,
+            format!("Display brightness set to {pct}%."),
+            format!("تم ضبط سطوع الشاشة على {pct}%."),
+        );
+    }
+    if delta.unwrap_or(0.1) >= 0.0 {
+        msg(
+            ar,
+            "Increased display brightness.".to_string(),
+            "تم رفع سطوع الشاشة.".to_string(),
+        )
+    } else {
+        msg(
+            ar,
+            "Decreased display brightness.".to_string(),
+            "تم خفض سطوع الشاشة.".to_string(),
+        )
+    }
 }
 
 pub fn feature_toggled(ar: bool, name_en: &str, name_ar: &str, enabled: bool) -> String {

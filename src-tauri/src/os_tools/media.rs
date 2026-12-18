@@ -942,15 +942,44 @@ end run"#,
         };
         let act = action.trim().to_lowercase();
         let q = query.map(str::trim).unwrap_or("");
-        if act == "play_playlist" && !q.is_empty() && matches!(app, MediaApp::Music) {
-            let script = r#"on run argv
+        if act == "play_playlist" {
+            if q.is_empty() {
+                return Err(OsToolError::InvalidInput(
+                    "query is required for play_playlist".to_string(),
+                ));
+            }
+            return match app {
+                MediaApp::Music => {
+                    let script = r#"on run argv
 set plName to item 1 of argv
 tell application "Music"
     play playlist plName
 end tell
 end run"#;
-            run_osascript(script, &[q], "play Music playlist")?;
-            return Ok(format!("Playing playlist {q}"));
+                    run_osascript(script, &[q], "play Music playlist")?;
+                    Ok(format!("Playing playlist {q}"))
+                }
+                MediaApp::Spotify => {
+                    if !(q.starts_with("spotify:") || q.starts_with("https://open.spotify.com/"))
+                    {
+                        return Err(OsToolError::InvalidInput(
+                            "Spotify play_playlist requires a spotify: URI or open.spotify.com URL"
+                                .to_string(),
+                        ));
+                    }
+                    let script = r#"on run argv
+set uriVal to item 1 of argv
+tell application "Spotify"
+    play track uriVal
+end tell
+end run"#;
+                    run_osascript(script, &[q], "play Spotify playlist URI")?;
+                    Ok(format!("Playing {q} in Spotify"))
+                }
+                MediaApp::Tv => Err(OsToolError::InvalidInput(
+                    "play_playlist is not supported for Apple TV".to_string(),
+                )),
+            };
         }
         let cmd = normalize_media_playback_verb(&act);
         if matches!(cmd, MediaPlaybackCommand::NowPlaying) && !is_media_app_running(app_name) {
@@ -1134,5 +1163,19 @@ mod tests {
         assert_eq!(hid_media_key_type(MediaPlaybackCommand::NextTrack), Some(17));
         assert_eq!(hid_media_key_type(MediaPlaybackCommand::PreviousTrack), Some(18));
         assert_eq!(hid_media_key_type(MediaPlaybackCommand::NowPlaying), None);
+
+        let adapter = MacOsMediaAdapter::default();
+        assert!(matches!(
+            adapter.control_media_app(MediaApp::Music, "play_playlist", None),
+            Err(OsToolError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            adapter.control_media_app(MediaApp::Spotify, "play_playlist", Some("Chill Mix")),
+            Err(OsToolError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            adapter.control_media_app(MediaApp::Tv, "play_playlist", Some("Favorites")),
+            Err(OsToolError::InvalidInput(_))
+        ));
     }
 }

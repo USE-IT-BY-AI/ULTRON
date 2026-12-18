@@ -390,6 +390,27 @@ end run"#;
 #[derive(Default)]
 pub struct MacOsCommunicationAdapter;
 
+pub(crate) const MESSAGES_SEND_SCRIPT: &str = r#"on run argv
+set targetHandle to item 1 of argv
+set msgBody to item 2 of argv
+set svcHint to item 3 of argv
+tell application "Messages"
+    if svcHint is "SMS" then
+        set targetAccount to 1st account whose service type = SMS
+    else if svcHint is "iMessage" then
+        set targetAccount to 1st account whose service type = iMessage
+    else
+        try
+            set targetAccount to 1st account whose service type = iMessage
+        on error
+            set targetAccount to 1st account whose service type = SMS
+        end try
+    end if
+    set targetParticipant to participant targetHandle of targetAccount
+    send msgBody to targetParticipant
+end tell
+end run"#;
+
 impl CommunicationAdapter for MacOsCommunicationAdapter {
     fn search_contacts(&self, query: &str, limit: usize) -> Result<Vec<ContactInfo>, OsToolError> {
         #[cfg(target_os = "macos")]
@@ -445,23 +466,7 @@ impl CommunicationAdapter for MacOsCommunicationAdapter {
             MessageService::Sms => "SMS",
             MessageService::Auto => "auto",
         };
-        let script = r#"on run argv
-set targetHandle to item 1 of argv
-set msgBody to item 2 of argv
-set svcHint to item 3 of argv
-tell application "Messages"
-    if svcHint is "SMS" then
-        set targetService to first service whose service type = SMS
-    else if svcHint is "iMessage" then
-        set targetService to first service whose service type = iMessage
-    else
-        set targetService to 1st account whose service type = iMessage
-    end if
-    set targetParticipant to participant targetHandle of targetService
-    send msgBody to targetParticipant
-end tell
-end run"#;
-        run_osascript(script, &[to, text, svc_hint], "send message via Messages.app")?;
+        run_osascript(MESSAGES_SEND_SCRIPT, &[to, text, svc_hint], "send message via Messages.app")?;
         Ok(to.to_string())
     }
 
@@ -617,5 +622,12 @@ mod tests {
             check_contacts_auth_state(ContactsAuthState::DeniedOrRestricted),
             Err(OsToolError::PermissionDenied(_))
         ));
+    }
+
+    #[test]
+    fn messages_applescript_uses_account_not_legacy_service_object() {
+        assert!(MESSAGES_SEND_SCRIPT.contains("1st account whose service type = SMS"));
+        assert!(MESSAGES_SEND_SCRIPT.contains("1st account whose service type = iMessage"));
+        assert!(!MESSAGES_SEND_SCRIPT.contains("first service whose"));
     }
 }

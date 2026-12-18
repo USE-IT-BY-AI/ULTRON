@@ -48,7 +48,7 @@ pub trait SystemSettingsAdapter: Send + Sync {
         &self,
         level: Option<f32>,
         delta: Option<f32>,
-    ) -> Result<FallbackOutcome<f32>, OsToolError>;
+    ) -> Result<FallbackOutcome<Option<f32>>, OsToolError>;
     fn set_night_shift(&self, enabled: bool) -> Result<FallbackOutcome<ToggleOutcome>, OsToolError>;
     fn set_true_tone(&self, enabled: bool) -> Result<FallbackOutcome<ToggleOutcome>, OsToolError>;
     fn set_wallpaper(&self, path: &str) -> Result<String, OsToolError>;
@@ -69,8 +69,16 @@ pub trait SystemSettingsAdapter: Send + Sync {
 pub(crate) trait SystemPrivateHooks: Send + Sync {
     fn private_lock_screen(&self) -> Result<(), OsToolError>;
     fn public_lock_screen_fallback(&self) -> Result<(), OsToolError>;
-    fn private_set_brightness(&self, level: Option<f32>, delta: Option<f32>) -> Result<f32, OsToolError>;
-    fn public_brightness_fallback(&self, level: Option<f32>, delta: Option<f32>) -> Result<f32, OsToolError>;
+    fn private_set_brightness(
+        &self,
+        level: Option<f32>,
+        delta: Option<f32>,
+    ) -> Result<Option<f32>, OsToolError>;
+    fn public_brightness_fallback(
+        &self,
+        level: Option<f32>,
+        delta: Option<f32>,
+    ) -> Result<Option<f32>, OsToolError>;
     fn private_set_night_shift(&self, enabled: bool) -> Result<ToggleOutcome, OsToolError>;
     fn public_night_shift_fallback(&self, enabled: bool) -> Result<ToggleOutcome, OsToolError>;
     fn private_set_true_tone(&self, enabled: bool) -> Result<ToggleOutcome, OsToolError>;
@@ -238,10 +246,10 @@ impl SystemPrivateHooks for LiveSystemPrivateHooks {
         &self,
         level: Option<f32>,
         delta: Option<f32>,
-    ) -> Result<f32, OsToolError> {
+    ) -> Result<Option<f32>, OsToolError> {
         #[cfg(target_os = "macos")]
         {
-            macos_priv::display_services_brightness(level, delta)
+            macos_priv::display_services_brightness(level, delta).map(Some)
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -254,12 +262,12 @@ impl SystemPrivateHooks for LiveSystemPrivateHooks {
         &self,
         level: Option<f32>,
         delta: Option<f32>,
-    ) -> Result<f32, OsToolError> {
+    ) -> Result<Option<f32>, OsToolError> {
         if let Some(target) = level {
             let clamped = target.clamp(0.0, 1.0);
             let input = format!("{:.2}", clamped);
             if run_shortcut_with_input("ULTRON Brightness", &input).is_ok() {
-                return Ok(clamped);
+                return Ok(Some(clamped));
             }
             let steps = ((clamped * 16.0).round() as i32).clamp(1, 16);
             let script = r#"on run argv
@@ -278,9 +286,13 @@ end run"#;
                 &[&steps.to_string()],
                 "AppleScript brightness fallback",
             )?;
-            return Ok(clamped);
+            return Ok(Some(clamped));
         }
         let d = delta.unwrap_or(0.1);
+        let input = format!("{:+.2}", d);
+        if run_shortcut_with_input("ULTRON Brightness", &input).is_ok() {
+            return Ok(None);
+        }
         let code = if d >= 0.0 { "144" } else { "145" };
         let steps = ((d.abs() * 16.0).round() as i32).clamp(1, 16);
         let script = r#"on run argv
@@ -297,7 +309,7 @@ end run"#;
             &[code, &steps.to_string()],
             "AppleScript brightness step fallback",
         )?;
-        Ok((0.5 + d).clamp(0.0, 1.0))
+        Ok(None)
     }
 
     fn private_set_night_shift(&self, enabled: bool) -> Result<ToggleOutcome, OsToolError> {
@@ -556,7 +568,7 @@ end run"#;
         &self,
         level: Option<f32>,
         delta: Option<f32>,
-    ) -> Result<FallbackOutcome<f32>, OsToolError> {
+    ) -> Result<FallbackOutcome<Option<f32>>, OsToolError> {
         try_private_with_fallback(
             || self.hooks.private_set_brightness(level, delta),
             || self.hooks.public_brightness_fallback(level, delta),
@@ -787,12 +799,12 @@ mod tests {
             &self,
             level: Option<f32>,
             _delta: Option<f32>,
-        ) -> Result<f32, OsToolError> {
+        ) -> Result<Option<f32>, OsToolError> {
             self.calls.lock().unwrap().push("priv_bright".to_string());
             if self.fail_private.load(Ordering::SeqCst) {
                 Err(OsToolError::Execution("DisplayServices unavailable".to_string()))
             } else {
-                Ok(level.unwrap_or(0.6).clamp(0.0, 1.0))
+                Ok(Some(level.unwrap_or(0.6).clamp(0.0, 1.0)))
             }
         }
 
@@ -800,9 +812,9 @@ mod tests {
             &self,
             level: Option<f32>,
             _delta: Option<f32>,
-        ) -> Result<f32, OsToolError> {
+        ) -> Result<Option<f32>, OsToolError> {
             self.calls.lock().unwrap().push("pub_bright".to_string());
-            Ok(level.unwrap_or(0.6).clamp(0.0, 1.0))
+            Ok(level.map(|v| v.clamp(0.0, 1.0)))
         }
 
         fn private_set_night_shift(&self, enabled: bool) -> Result<ToggleOutcome, OsToolError> {
@@ -855,7 +867,7 @@ mod tests {
 
         let bright_ok = ok_adapter.set_brightness(Some(0.75), None).unwrap();
         assert_eq!(bright_ok.path, ExecutionPath::PrivateApi);
-        assert!((bright_ok.value - 0.75).abs() < f32::EPSILON);
+        assert!((bright_ok.value.unwrap() - 0.75).abs() < f32::EPSILON);
 
         let ns_ok = ok_adapter.set_night_shift(true).unwrap();
         assert_eq!(ns_ok.path, ExecutionPath::PrivateApi);
@@ -875,6 +887,13 @@ mod tests {
         let bright_fb = fb_adapter.set_brightness(Some(0.4), None).unwrap();
         assert_eq!(bright_fb.path, ExecutionPath::PublicFallback);
         assert!(bright_fb.used_fallback);
+        assert_eq!(bright_fb.value, Some(0.4));
+
+        // Relative delta fallback must not fabricate an absolute scalar when key-step fallback runs.
+        let bright_delta_fb = fb_adapter.set_brightness(None, Some(-0.2)).unwrap();
+        assert_eq!(bright_delta_fb.path, ExecutionPath::PublicFallback);
+        assert!(bright_delta_fb.used_fallback);
+        assert_eq!(bright_delta_fb.value, None);
 
         let ns_fb = fb_adapter.set_night_shift(true).unwrap();
         assert_eq!(ns_fb.path, ExecutionPath::PublicFallback);

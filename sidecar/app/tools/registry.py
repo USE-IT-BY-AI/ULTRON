@@ -515,7 +515,8 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                     "type": "string",
                     "description": (
                         "Optional app subcommand (play, pause, next_track, previous_track, "
-                        "now_playing, play_playlist) when action is music, spotify, or apple_tv."
+                        "now_playing, play_playlist [Music playlist name or Spotify URI]) "
+                        "when action is music, spotify, or apple_tv."
                     ),
                 },
                 "value": {"type": "string"},

@@ -265,6 +265,29 @@ impl Tier1ToolExecutor {
         }
     }
 
+    fn ensure_screen_capture_safe(
+        &self,
+        ar: bool,
+        paused_target_en: &str,
+        paused_target_ar: &str,
+    ) -> Result<(), OsToolError> {
+        self.ensure_secure_input_clear(ar, paused_target_en, paused_target_ar)?;
+        if let Ok(Some(front)) = self.apps.frontmost_app() {
+            if front
+                .bundle_id
+                .as_deref()
+                .is_some_and(super::media::is_password_manager_bundle)
+            {
+                return Err(OsToolError::PermissionDenied(replies::msg(
+                    ar,
+                    format!("A password manager is currently frontmost; {paused_target_en} are paused."),
+                    format!("يوجد مدير كلمات مرور نشط في المقدمة حاليًا؛ تم إيقاف {paused_target_ar} مؤقتًا."),
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn execute_keystroke_via_os_executor(
         &self,
         req: &OsToolRequest,
@@ -763,7 +786,7 @@ impl Tier1ToolExecutor {
                 let level = Self::parse_brightness_scalar(args, &["level", "value"]);
                 let delta = Self::parse_brightness_scalar(args, &["delta"]);
                 let outcome = self.system.set_brightness(level, delta)?;
-                Ok(replies::brightness(ar, outcome.value))
+                Ok(replies::brightness(ar, outcome.value, delta))
             }
             "night_shift" => {
                 let enabled = Self::parse_opt_bool(args, &["enabled", "value"]).unwrap_or(true);
@@ -1164,7 +1187,7 @@ impl Tier1ToolExecutor {
                 Ok(replies::played_sound(ar, &played))
             }
             "screenshot" => {
-                self.ensure_secure_input_clear(ar, "screenshots", "التقاط الشاشة")?;
+                self.ensure_screen_capture_safe(ar, "screenshots", "التقاط الشاشة")?;
                 let opts = ScreenshotOptions {
                     output_path: Self::arg_str(args, "output_path")
                         .or_else(|| Self::arg_str(args, "path"))
@@ -1190,7 +1213,7 @@ impl Tier1ToolExecutor {
                     },
                 };
                 if matches!(kind, RecordingKind::Screen) {
-                    self.ensure_secure_input_clear(ar, "screen recordings", "تسجيل الشاشة")?;
+                    self.ensure_screen_capture_safe(ar, "screen recordings", "تسجيل الشاشة")?;
                 }
                 let out = Self::arg_str(args, "output_path");
                 let started = self.media.start_recording(kind, out)?;
@@ -1760,6 +1783,7 @@ mod tests {
     #[derive(Default)]
     struct MockApps {
         calls: Mutex<Vec<String>>,
+        frontmost_bundle_id: Option<String>,
     }
 
     impl AppManagerAdapter for MockApps {
@@ -1807,7 +1831,7 @@ mod tests {
         fn frontmost_app(&self) -> Result<Option<RunningAppInfo>, OsToolError> {
             Ok(Some(RunningAppInfo {
                 name: "Xcode".to_string(),
-                bundle_id: None,
+                bundle_id: self.frontmost_bundle_id.clone(),
                 pid: 99,
                 is_frontmost: true,
             }))
@@ -2314,8 +2338,8 @@ mod tests {
             &self,
             level: Option<f32>,
             _delta: Option<f32>,
-        ) -> Result<super::super::FallbackOutcome<f32>, OsToolError> {
-            Ok(super::super::FallbackOutcome::private_api(level.unwrap_or(0.5)))
+        ) -> Result<super::super::FallbackOutcome<Option<f32>>, OsToolError> {
+            Ok(super::super::FallbackOutcome::private_api(level))
         }
         fn set_night_shift(&self, enabled: bool) -> Result<super::super::FallbackOutcome<super::super::system::ToggleOutcome>, OsToolError> {
             Ok(super::super::FallbackOutcome::public_fallback(
@@ -2951,5 +2975,55 @@ mod tests {
             })
             .unwrap();
         assert_eq!(send_bare, "Sent message to alice.");
+
+        let rel_bright = exec
+            .execute(&OsToolRequest {
+                request_id: "bright-rel".into(),
+                tool_name: "set_system_setting".into(),
+                arguments: Some(json!({"setting": "brightness", "delta": -0.2})),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rel_bright, "Decreased display brightness.");
+
+        let pm_exec = Tier1ToolExecutor::new(
+            Arc::new(MockApps {
+                frontmost_bundle_id: Some("com.1password.1password".to_string()),
+                ..Default::default()
+            }),
+            Arc::new(MockWindows::default()),
+            Arc::new(MockFiles::default()),
+            Arc::new(MockUtilities::default()),
+            None,
+            Arc::new(StaticSecureInput(SecureInputState::Clear)),
+        )
+        .with_media(Arc::new(MockMedia));
+        let pm_shot = pm_exec
+            .execute(&OsToolRequest {
+                request_id: "pm-shot".into(),
+                tool_name: "media_control".into(),
+                arguments: Some(json!({"action": "screenshot"})),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(pm_shot.contains("password manager is currently frontmost"));
+        let pm_rec = pm_exec
+            .execute(&OsToolRequest {
+                request_id: "pm-rec".into(),
+                tool_name: "media_control".into(),
+                arguments: Some(json!({"action": "record_screen"})),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(pm_rec.contains("password manager is currently frontmost"));
+        let pm_audio = pm_exec
+            .execute(&OsToolRequest {
+                request_id: "pm-aud".into(),
+                tool_name: "media_control".into(),
+                arguments: Some(json!({"action": "record_audio"})),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(pm_audio.contains("Started"));
     }
 }

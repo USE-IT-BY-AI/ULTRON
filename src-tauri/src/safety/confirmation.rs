@@ -926,25 +926,74 @@ pub enum SpokenConfirmationIntent {
 /// Classifies spoken EN/AR confirmation phrases so explicit rejections ("no", "cancel",
 /// "لا", "إلغاء") cancel the Confirmation Gate even when voiceprint matches Strict Threshold.
 pub fn classify_spoken_confirmation_intent(transcript: &str) -> SpokenConfirmationIntent {
-    let norm = transcript.trim().to_lowercase();
+    let normalized_tokens: Vec<String> = transcript
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            let normalized = if c == '’' { '\'' } else { c };
+            if normalized.is_alphanumeric() || normalized == '\'' {
+                normalized
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    if normalized_tokens.is_empty() {
+        return SpokenConfirmationIntent::Ambiguous;
+    }
+    let padded = format!(" {} ", normalized_tokens.join(" "));
+    let contains_term = |term: &str| padded.contains(&format!(" {term} "));
+
     let reject_terms = [
-        "no", "cancel", "stop", "abort", "reject", "deny", "don't", "dont", "never mind",
-        "لا", "إلغاء", "الغاء", "الغي", "قف", "توقف", "رفض", "ارفض",
+        "no",
+        "not",
+        "never",
+        "cancel",
+        "stop",
+        "abort",
+        "reject",
+        "deny",
+        "don't",
+        "dont",
+        "do not",
+        "never mind",
+        "لا",
+        "مش",
+        "إلغاء",
+        "الغاء",
+        "الغي",
+        "قف",
+        "توقف",
+        "رفض",
+        "ارفض",
     ];
-    if reject_terms
-        .iter()
-        .any(|t| norm == *t || norm.split_whitespace().any(|w| w == *t))
-    {
+    if reject_terms.iter().any(|t| contains_term(t)) {
         return SpokenConfirmationIntent::Reject;
     }
     let confirm_terms = [
-        "yes", "confirm", "approve", "proceed", "go ahead", "ok", "okay", "do it",
-        "نعم", "تأكيد", "تاكيد", "موافق", "نفذ", "أيوه", "ايوه", "اه",
+        "yes",
+        "confirm",
+        "approve",
+        "proceed",
+        "go ahead",
+        "ok",
+        "okay",
+        "do it",
+        "just do it",
+        "نعم",
+        "تأكيد",
+        "تاكيد",
+        "موافق",
+        "نفذ",
+        "أيوه",
+        "ايوه",
+        "اه",
     ];
-    if confirm_terms
-        .iter()
-        .any(|t| norm == *t || norm.split_whitespace().any(|w| w == *t))
-    {
+    if confirm_terms.iter().any(|t| contains_term(t)) {
         return SpokenConfirmationIntent::Confirm;
     }
     SpokenConfirmationIntent::Ambiguous
@@ -1112,6 +1161,7 @@ enum PendingResolution {
 
 struct PendingWaitSlot {
     info: PendingConfirmation,
+    deadline: Instant,
     resolution: Option<PendingResolution>,
 }
 
@@ -1145,6 +1195,22 @@ impl ConfirmationGateEngine {
             .and_then(|g| g.as_ref().map(|slot| slot.info.clone()))
     }
 
+    pub fn active_pending_with_remaining(&self) -> Option<(PendingConfirmation, Duration)> {
+        self.pending.lock().ok().and_then(|g| {
+            g.as_ref().and_then(|slot| {
+                if slot.resolution.is_some() {
+                    return None;
+                }
+                let remaining = slot.deadline.checked_duration_since(Instant::now())?;
+                if remaining.is_zero() {
+                    None
+                } else {
+                    Some((slot.info.clone(), remaining))
+                }
+            })
+        })
+    }
+
     pub fn evaluate_and_wait(
         &self,
         target: &SensitiveActionTarget,
@@ -1175,6 +1241,7 @@ impl ConfirmationGateEngine {
             timeout_ms: self.timeout.as_millis().min(u128::from(u64::MAX)) as u64,
         };
 
+        let deadline = Instant::now() + self.timeout;
         {
             let Ok(mut guard) = self.pending.lock() else {
                 return GateOutcome::Rejected {
@@ -1190,6 +1257,7 @@ impl ConfirmationGateEngine {
             }
             *guard = Some(PendingWaitSlot {
                 info: info.clone(),
+                deadline,
                 resolution: None,
             });
         }
@@ -1203,7 +1271,6 @@ impl ConfirmationGateEngine {
                     reason: "confirmation gate lock poisoned".to_string(),
                 };
             };
-            let deadline = Instant::now() + self.timeout;
             loop {
                 match guard.as_ref() {
                     Some(slot) if slot.info.action_id == action_id => {
@@ -1623,8 +1690,40 @@ mod tests {
             SpokenConfirmationIntent::Reject
         );
         assert_eq!(
+            classify_spoken_confirmation_intent("No, cancel."),
+            SpokenConfirmationIntent::Reject
+        );
+        assert_eq!(
+            classify_spoken_confirmation_intent("Do not do it."),
+            SpokenConfirmationIntent::Reject
+        );
+        assert_eq!(
+            classify_spoken_confirmation_intent("Don’t do it."),
+            SpokenConfirmationIntent::Reject
+        );
+        assert_eq!(
+            classify_spoken_confirmation_intent("لا، إلغاء."),
+            SpokenConfirmationIntent::Reject
+        );
+        assert_eq!(
             classify_spoken_confirmation_intent("نعم تأكيد"),
             SpokenConfirmationIntent::Confirm
+        );
+        assert_eq!(
+            classify_spoken_confirmation_intent("Yes, confirm."),
+            SpokenConfirmationIntent::Confirm
+        );
+        assert_eq!(
+            classify_spoken_confirmation_intent("It's me, just do it."),
+            SpokenConfirmationIntent::Confirm
+        );
+        assert_eq!(
+            classify_spoken_confirmation_intent("نعم، تأكيد."),
+            SpokenConfirmationIntent::Confirm
+        );
+        assert_eq!(
+            classify_spoken_confirmation_intent("what time is it?"),
+            SpokenConfirmationIntent::Ambiguous
         );
     }
 

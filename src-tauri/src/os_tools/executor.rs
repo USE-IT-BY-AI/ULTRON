@@ -4,8 +4,8 @@ use super::calendar::{
     MacOsCalendarNotesAdapter,
 };
 use super::communication::{
-    CallKind, CommunicationAdapter, CreateContactInput, EmailDraftInput,
-    MacOsCommunicationAdapter, MessageService,
+    CallKind, CommunicationAdapter, ContactInfo, CreateContactInput, EmailDraftInput,
+    EmailSummary, MacOsCommunicationAdapter, MessageService,
 };
 use super::files::{FileManagerAdapter, ImageConvertOptions, MacOsFileManager};
 use super::media::{
@@ -21,10 +21,15 @@ use super::system::{
 use super::utilities::{MacOsUtilityAdapter, NotificationRequest, UtilityAdapter};
 use super::windows::{MacOsWindowManager, ScreenRect, SnapPreset, SpacesView, WindowManagerAdapter, WindowTarget};
 use super::{MainThreadRunner, ModifierKey, OsAction, OsExecutor, OsToolError, SimulatedKey};
-use crate::host::ToolExecutor;
-use crate::ipc::OsToolRequest;
-use serde_json::Value;
+use crate::host::{
+    AmbiguousToolPayload, PreparedSensitiveTarget, ToolExecutionOutcome, ToolExecutor,
+};
+use crate::ipc::{OsToolCandidate, OsToolRequest};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 pub struct Tier1ToolExecutor {
     apps: Arc<dyn AppManagerAdapter>,
@@ -441,8 +446,29 @@ impl Tier1ToolExecutor {
         }
     }
 
-    fn handle_search_files(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
+    fn handle_search_files(&self, req: &OsToolRequest, ar: bool) -> Result<ToolExecutionOutcome, OsToolError> {
         let args = req.arguments.as_ref();
+        if let Some(selected_path) = Self::arg_str(args, "path")
+            .or_else(|| Self::arg_str(args, "selected_path"))
+        {
+            if Self::arg_bool(args, "reveal").unwrap_or(false) {
+                let revealed = self.files.reveal_in_finder(selected_path)?;
+                return Ok(ToolExecutionOutcome::Executed(replies::revealed_path(
+                    ar, &revealed,
+                )));
+            }
+            if Self::arg_bool(args, "open_after_find").unwrap_or(false) {
+                let opened = self.files.open_path(selected_path, None)?;
+                return Ok(ToolExecutionOutcome::Executed(replies::opened_path(
+                    ar, &opened,
+                )));
+            }
+            return Ok(ToolExecutionOutcome::Executed(replies::search_matches(
+                ar,
+                &[selected_path.to_string()],
+            )));
+        }
+
         let query = Self::arg_str(args, "query")
             .or_else(|| Self::arg_str(args, "filename"))
             .ok_or_else(|| {
@@ -457,17 +483,35 @@ impl Tier1ToolExecutor {
             .files
             .search_files(query, scope_dir, file_type, by_name, limit)?;
         if matches.is_empty() {
-            return Ok(replies::search_no_match(ar, query));
+            return Ok(ToolExecutionOutcome::Executed(replies::search_no_match(
+                ar, query,
+            )));
+        }
+        if matches.len() > 1 {
+            let candidates = score_file_candidates(&matches, query);
+            return Ok(ToolExecutionOutcome::Ambiguous(AmbiguousToolPayload {
+                summary: replies::search_matches(ar, &matches),
+                is_safe: true,
+                rankable: true,
+                candidates,
+                question: None,
+            }));
         }
         if Self::arg_bool(args, "reveal").unwrap_or(false) {
             let revealed = self.files.reveal_in_finder(&matches[0])?;
-            return Ok(replies::revealed_path(ar, &revealed));
+            return Ok(ToolExecutionOutcome::Executed(replies::revealed_path(
+                ar, &revealed,
+            )));
         }
         if Self::arg_bool(args, "open_after_find").unwrap_or(false) {
             let opened = self.files.open_path(&matches[0], None)?;
-            return Ok(replies::opened_path(ar, &opened));
+            return Ok(ToolExecutionOutcome::Executed(replies::opened_path(
+                ar, &opened,
+            )));
         }
-        Ok(replies::search_matches(ar, &matches))
+        Ok(ToolExecutionOutcome::Executed(replies::search_matches(
+            ar, &matches,
+        )))
     }
 
     fn handle_manage_files(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
@@ -1632,20 +1676,6 @@ impl Tier1ToolExecutor {
                     format!("تم تحديث حالة رسالة البريد '{subj}'."),
                 ))
             }
-            "delete_email" => {
-                let needle = Self::arg_str(args, "query")
-                    .or_else(|| Self::arg_str(args, "subject"))
-                    .or(recipient)
-                    .ok_or_else(|| {
-                        OsToolError::InvalidInput("query or subject is required to delete email".to_string())
-                    })?;
-                let deleted = self.communication.delete_email(needle)?;
-                Ok(replies::msg(
-                    ar,
-                    format!("Deleted email '{deleted}'."),
-                    format!("تم حذف رسالة البريد '{deleted}'."),
-                ))
-            }
             "facetime_call" | "phone_call" | "call" => {
                 let to = recipient.ok_or_else(|| {
                     OsToolError::InvalidInput("recipient is required to place a call".to_string())
@@ -1702,59 +1732,455 @@ impl Tier1ToolExecutor {
                     format!("تم إنشاء جهة الاتصال '{}'.", created.full_name),
                 ))
             }
-            "delete_contact" => {
-                let q = Self::arg_str(args, "query")
-                    .or_else(|| Self::arg_str(args, "given_name"))
-                    .ok_or_else(|| {
-                        OsToolError::InvalidInput("query is required for delete_contact".to_string())
-                    })?;
-                let removed = self.communication.delete_contact(q)?;
-                Ok(replies::msg(
-                    ar,
-                    format!("Deleted contact '{removed}'."),
-                    format!("تم حذف جهة الاتصال '{removed}'."),
-                ))
-            }
             other => Err(OsToolError::InvalidInput(format!(
                 "unsupported manage_contacts operation '{other}'"
             ))),
         }
     }
+
+    fn handle_send_message_outcome(
+        &self,
+        req: &OsToolRequest,
+        ar: bool,
+    ) -> Result<ToolExecutionOutcome, OsToolError> {
+        let op = req.effective_operation().unwrap_or_default().to_lowercase();
+        if op == "delete_email" {
+            return match self.resolve_delete_email_target(req, ar)? {
+                Err(ambiguous) => Ok(ToolExecutionOutcome::Ambiguous(ambiguous)),
+                Ok((email, needle)) => {
+                    let deleted = if let Some(ref msg_id) = email.message_id {
+                        self.communication.delete_email_by_id(msg_id)?
+                    } else {
+                        self.communication.delete_email(&needle)?
+                    };
+                    Ok(ToolExecutionOutcome::Executed(replies::msg(
+                        ar,
+                        format!("Deleted email '{deleted}'."),
+                        format!("تم حذف رسالة البريد '{deleted}'."),
+                    )))
+                }
+            };
+        }
+        self.handle_send_message(req, ar)
+            .map(ToolExecutionOutcome::Executed)
+    }
+
+    fn handle_manage_contacts_outcome(
+        &self,
+        req: &OsToolRequest,
+        ar: bool,
+    ) -> Result<ToolExecutionOutcome, OsToolError> {
+        let op = req.effective_operation().unwrap_or_default().to_lowercase();
+        if op == "delete_contact" {
+            return match self.resolve_delete_contact_target(req, ar)? {
+                Err(ambiguous) => Ok(ToolExecutionOutcome::Ambiguous(ambiguous)),
+                Ok((contact, explicit_id, query_used)) => {
+                    let removed = if explicit_id || !contact.identifier.trim().is_empty() {
+                        self.communication.delete_contact_by_id(&contact.identifier)?
+                    } else {
+                        self.communication.delete_contact(&query_used)?
+                    };
+                    Ok(ToolExecutionOutcome::Executed(replies::msg(
+                        ar,
+                        format!("Deleted contact '{removed}'."),
+                        format!("تم حذف جهة الاتصال '{removed}'."),
+                    )))
+                }
+            };
+        }
+        self.handle_manage_contacts(req, ar)
+            .map(ToolExecutionOutcome::Executed)
+    }
+
+    fn resolve_delete_contact_target(
+        &self,
+        req: &OsToolRequest,
+        ar: bool,
+    ) -> Result<Result<(ContactInfo, bool, String), AmbiguousToolPayload>, OsToolError> {
+        let args = req.arguments.as_ref();
+        if let Some(contact_id) = Self::arg_str(args, "contact_id") {
+            let contact = self
+                .communication
+                .find_contact_by_id(contact_id)?
+                .ok_or_else(|| {
+                    OsToolError::Execution(format!("no contact matched contact_id '{contact_id}'"))
+                })?;
+            return Ok(Ok((contact, true, contact_id.to_string())));
+        }
+
+        let q = Self::arg_str(args, "query")
+            .or_else(|| Self::arg_str(args, "given_name"))
+            .ok_or_else(|| {
+                OsToolError::InvalidInput("query is required for delete_contact".to_string())
+            })?;
+        let matches = self.communication.search_contacts(q, 10)?;
+        if matches.is_empty() {
+            return Err(OsToolError::Execution(format!("no contact matched '{q}'")));
+        }
+        if matches.len() == 1 {
+            return Ok(Ok((
+                matches.into_iter().next().unwrap(),
+                false,
+                q.to_string(),
+            )));
+        }
+
+        let candidates: Vec<OsToolCandidate> = matches
+            .iter()
+            .take(5)
+            .map(|c| OsToolCandidate {
+                label: contact_candidate_label(c),
+                score: None,
+                arguments: Some(json!({
+                    "operation": "delete_contact",
+                    "contact_id": c.identifier,
+                    "query": c.full_name,
+                })),
+            })
+            .collect();
+        let choice_labels: Vec<String> = candidates.iter().take(3).map(|c| c.label.clone()).collect();
+        let question = if ar {
+            format!(
+                "تم العثور على عدة جهات اتصال مطابقة لـ '{q}'. أيّها تريد حذفه: {}؟",
+                choice_labels.join("، ")
+            )
+        } else {
+            format!(
+                "Multiple contacts matched '{q}'. Which one should I delete: {}?",
+                choice_labels.join(", ")
+            )
+        };
+        let summary = if ar {
+            format!("تم العثور على {} جهات اتصال مطابقة لـ '{q}'.", matches.len())
+        } else {
+            format!("Multiple contacts ({}) matched '{q}'.", matches.len())
+        };
+        Ok(Err(AmbiguousToolPayload {
+            summary,
+            is_safe: false,
+            rankable: false,
+            candidates,
+            question: Some(question),
+        }))
+    }
+
+    fn resolve_delete_email_target(
+        &self,
+        req: &OsToolRequest,
+        ar: bool,
+    ) -> Result<Result<(EmailSummary, String), AmbiguousToolPayload>, OsToolError> {
+        let args = req.arguments.as_ref();
+        if let Some(message_id) = Self::arg_str(args, "message_id") {
+            let email = self
+                .communication
+                .find_email_by_id(message_id)?
+                .ok_or_else(|| {
+                    OsToolError::Execution(format!("no email matched message_id '{message_id}'"))
+                })?;
+            return Ok(Ok((email, message_id.to_string())));
+        }
+
+        let recipient = Self::arg_str(args, "recipient");
+        let needle = Self::arg_str(args, "query")
+            .or_else(|| Self::arg_str(args, "subject"))
+            .or(recipient)
+            .ok_or_else(|| {
+                OsToolError::InvalidInput(
+                    "query or subject is required to delete email".to_string(),
+                )
+            })?;
+        let matches = self.communication.search_emails(needle, 10)?;
+        if matches.is_empty() {
+            return Err(OsToolError::Execution(format!(
+                "no email matched '{needle}'"
+            )));
+        }
+        if matches.len() == 1 {
+            return Ok(Ok((
+                matches.into_iter().next().unwrap(),
+                needle.to_string(),
+            )));
+        }
+
+        let candidates: Vec<OsToolCandidate> = matches
+            .iter()
+            .take(5)
+            .map(|e| {
+                let mut arg_map = serde_json::Map::new();
+                arg_map.insert("operation".to_string(), json!("delete_email"));
+                arg_map.insert("subject".to_string(), json!(e.subject));
+                arg_map.insert("query".to_string(), json!(needle));
+                if let Some(ref id) = e.message_id {
+                    arg_map.insert("message_id".to_string(), json!(id));
+                }
+                OsToolCandidate {
+                    label: email_candidate_label(e),
+                    score: None,
+                    arguments: Some(Value::Object(arg_map)),
+                }
+            })
+            .collect();
+        let choice_labels: Vec<String> = candidates.iter().take(3).map(|c| c.label.clone()).collect();
+        let question = if ar {
+            format!(
+                "تم العثور على عدة رسائل بريد مطابقة لـ '{needle}'. أيّها تريد حذفه: {}؟",
+                choice_labels.join("، ")
+            )
+        } else {
+            format!(
+                "Multiple emails matched '{needle}'. Which one should I delete: {}?",
+                choice_labels.join(", ")
+            )
+        };
+        let summary = if ar {
+            format!(
+                "تم العثور على {} رسائل بريد مطابقة لـ '{needle}'.",
+                matches.len()
+            )
+        } else {
+            format!("Multiple emails ({}) matched '{needle}'.", matches.len())
+        };
+        Ok(Err(AmbiguousToolPayload {
+            summary,
+            is_safe: false,
+            rankable: false,
+            candidates,
+            question: Some(question),
+        }))
+    }
+}
+
+fn contact_candidate_label(c: &ContactInfo) -> String {
+    let mut details = Vec::new();
+    if let Some(phone) = c.phones.first().filter(|s| !s.trim().is_empty()) {
+        details.push(phone.trim().to_string());
+    }
+    if let Some(email) = c.emails.first().filter(|s| !s.trim().is_empty()) {
+        details.push(email.trim().to_string());
+    }
+    if details.is_empty() {
+        if let Some(org) = c.organization.as_deref().filter(|s| !s.trim().is_empty()) {
+            details.push(org.trim().to_string());
+        } else {
+            let short_id: String = c.identifier.chars().take(8).collect();
+            details.push(format!("id:{short_id}"));
+        }
+    }
+    format!("{} ({})", c.full_name, details.join(", "))
+}
+
+fn email_candidate_label(e: &EmailSummary) -> String {
+    match e.date_received.as_deref().filter(|d| !d.trim().is_empty()) {
+        Some(date) => format!("'{}' from {} ({})", e.subject, e.sender, date.trim()),
+        None => format!("'{}' from {}", e.subject, e.sender),
+    }
+}
+
+fn score_file_candidates(matches: &[String], query: &str) -> Vec<OsToolCandidate> {
+    let q_lower = query.trim().to_lowercase();
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    for p in matches {
+        let fname = Path::new(p)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(p.as_str())
+            .to_string();
+        *name_counts.entry(fname).or_insert(0) += 1;
+    }
+
+    let mtimes: Vec<Option<u64>> = matches
+        .iter()
+        .map(|p| {
+            std::fs::metadata(p)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+        })
+        .collect();
+    let min_mtime = mtimes.iter().flatten().copied().min();
+    let max_mtime = mtimes.iter().flatten().copied().max();
+    let total = matches.len().max(1) as f64;
+
+    let mut scored: Vec<OsToolCandidate> = matches
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let path = Path::new(p);
+            let fname = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(p.as_str());
+            let stem = path
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .unwrap_or(fname);
+            let fname_low = fname.to_lowercase();
+            let stem_low = stem.to_lowercase();
+
+            let match_score = if fname_low == q_lower || stem_low == q_lower {
+                0.60
+            } else if fname_low.starts_with(&q_lower) {
+                0.45
+            } else if fname_low.contains(&q_lower) {
+                0.35
+            } else {
+                0.20
+            };
+
+            let recency_score = match (mtimes[idx], min_mtime, max_mtime) {
+                (Some(mt), Some(lo), Some(hi)) if hi > lo => {
+                    0.30 * ((mt - lo) as f64 / (hi - lo) as f64)
+                }
+                (Some(_), _, _) => 0.15,
+                _ => 0.0,
+            };
+
+            let order_score = 0.08 * (1.0 - (idx as f64 / total));
+            let score = ((match_score + recency_score + order_score).clamp(0.0, 1.0) * 1000.0)
+                .round()
+                / 1000.0;
+
+            let label = if name_counts.get(fname).copied().unwrap_or(0) > 1 {
+                if let Some(parent) = path
+                    .parent()
+                    .and_then(|par| par.file_name())
+                    .and_then(|n| n.to_str())
+                {
+                    format!("{fname} ({parent})")
+                } else {
+                    p.clone()
+                }
+            } else {
+                fname.to_string()
+            };
+
+            OsToolCandidate {
+                label,
+                score: Some(score),
+                arguments: Some(json!({ "path": p })),
+            }
+        })
+        .collect();
+
+    scored.sort_by(|a, b| {
+        b.score
+            .unwrap_or(0.0)
+            .partial_cmp(&a.score.unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    scored
 }
 
 impl ToolExecutor for Tier1ToolExecutor {
-    fn execute(&self, request: &OsToolRequest) -> Result<String, String> {
+    fn prepare_sensitive_target(
+        &self,
+        request: &OsToolRequest,
+    ) -> Result<Option<PreparedSensitiveTarget>, String> {
+        let ar = request.is_arabic();
+        let tool_lower = request.tool_name.trim().to_lowercase();
+        let op = request.effective_operation().unwrap_or_default().to_lowercase();
+        match (tool_lower.as_str(), op.as_str()) {
+            ("manage_contacts", "delete_contact") => {
+                match self
+                    .resolve_delete_contact_target(request, ar)
+                    .map_err(|e| replies::format_error(ar, e))?
+                {
+                    Err(ambiguous) => Ok(Some(PreparedSensitiveTarget::Ambiguous(ambiguous))),
+                    Ok((contact, _, _)) => {
+                        let label = contact_candidate_label(&contact);
+                        let confirmation_label = if ar {
+                            format!("حذف جهة الاتصال {label}")
+                        } else {
+                            format!("Delete contact {label}")
+                        };
+                        Ok(Some(PreparedSensitiveTarget::Ready { confirmation_label }))
+                    }
+                }
+            }
+            ("send_message", "delete_email") => {
+                match self
+                    .resolve_delete_email_target(request, ar)
+                    .map_err(|e| replies::format_error(ar, e))?
+                {
+                    Err(ambiguous) => Ok(Some(PreparedSensitiveTarget::Ambiguous(ambiguous))),
+                    Ok((email, _)) => {
+                        let label = email_candidate_label(&email);
+                        let confirmation_label = if ar {
+                            format!("حذف رسالة البريد {label}")
+                        } else {
+                            format!("Delete email {label}")
+                        };
+                        Ok(Some(PreparedSensitiveTarget::Ready { confirmation_label }))
+                    }
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn execute_outcome(&self, request: &OsToolRequest) -> Result<ToolExecutionOutcome, String> {
         let ar = request.is_arabic();
         let result = match request.tool_name.trim().to_lowercase().as_str() {
-            "open_application" => self.handle_open_application(request, ar),
-            "quit_application" => self.handle_quit_application(request, ar),
-            "manage_applications" => self.handle_manage_applications(request, ar),
-            "manage_window" => self.handle_manage_window(request, ar),
+            "open_application" => self
+                .handle_open_application(request, ar)
+                .map(ToolExecutionOutcome::Executed),
+            "quit_application" => self
+                .handle_quit_application(request, ar)
+                .map(ToolExecutionOutcome::Executed),
+            "manage_applications" => self
+                .handle_manage_applications(request, ar)
+                .map(ToolExecutionOutcome::Executed),
+            "manage_window" => self
+                .handle_manage_window(request, ar)
+                .map(ToolExecutionOutcome::Executed),
             "search_files" => self.handle_search_files(request, ar),
-            "manage_files" => self.handle_manage_files(request, ar),
+            "manage_files" => self
+                .handle_manage_files(request, ar)
+                .map(ToolExecutionOutcome::Executed),
             "trash_file" => {
                 if request
                     .effective_operation()
                     .as_deref()
                     .is_some_and(|op| op.eq_ignore_ascii_case("empty_trash"))
                 {
-                    self.files.empty_trash().map(|_| replies::emptied_trash(ar))
+                    self.files
+                        .empty_trash()
+                        .map(|_| ToolExecutionOutcome::Executed(replies::emptied_trash(ar)))
                 } else {
                     self.handle_trash_paths(request.arguments.as_ref(), ar)
+                        .map(ToolExecutionOutcome::Executed)
                 }
             }
-            "clipboard_action" => self.handle_clipboard_action(request, ar),
-            "set_system_setting" => self.handle_set_system_setting(request, ar),
-            "manage_network" => self.handle_manage_network(request, ar),
-            "media_control" => self.handle_media_control(request, ar),
-            "calendar_and_reminders" => self.handle_calendar_and_reminders(request, ar),
-            "send_message" => self.handle_send_message(request, ar),
-            "manage_contacts" => self.handle_manage_contacts(request, ar),
+            "clipboard_action" => self
+                .handle_clipboard_action(request, ar)
+                .map(ToolExecutionOutcome::Executed),
+            "set_system_setting" => self
+                .handle_set_system_setting(request, ar)
+                .map(ToolExecutionOutcome::Executed),
+            "manage_network" => self
+                .handle_manage_network(request, ar)
+                .map(ToolExecutionOutcome::Executed),
+            "media_control" => self
+                .handle_media_control(request, ar)
+                .map(ToolExecutionOutcome::Executed),
+            "calendar_and_reminders" => self
+                .handle_calendar_and_reminders(request, ar)
+                .map(ToolExecutionOutcome::Executed),
+            "send_message" => self.handle_send_message_outcome(request, ar),
+            "manage_contacts" => self.handle_manage_contacts_outcome(request, ar),
             other => Err(OsToolError::InvalidInput(format!(
                 "tool '{other}' is not handled by native OS executor"
             ))),
         };
         result.map_err(|e| replies::format_error(ar, e))
+    }
+
+    fn execute(&self, request: &OsToolRequest) -> Result<String, String> {
+        match self.execute_outcome(request)? {
+            ToolExecutionOutcome::Executed(summary) => Ok(summary),
+            ToolExecutionOutcome::Ambiguous(ambiguous) => Err(ambiguous.summary),
+        }
     }
 }
 
@@ -2701,8 +3127,10 @@ mod tests {
         }
         fn list_unread_emails(&self, _limit: usize) -> Result<Vec<super::super::communication::EmailSummary>, OsToolError> {
             Ok(vec![super::super::communication::EmailSummary {
+                message_id: Some("101".to_string()),
                 sender: "alice@example.com".to_string(),
                 subject: "Quarterly report".to_string(),
+                date_received: Some("2026-12-18".to_string()),
             }])
         }
         fn search_emails(&self, _query: &str, _limit: usize) -> Result<Vec<super::super::communication::EmailSummary>, OsToolError> {
@@ -3025,5 +3453,355 @@ mod tests {
             })
             .unwrap();
         assert!(pm_audio.contains("Started"));
+    }
+
+    #[test]
+    fn disambiguation_for_delete_contact_delete_email_and_search_files() {
+        use std::sync::Mutex;
+
+        struct MultiComm {
+            deleted_contacts: Mutex<Vec<String>>,
+            deleted_emails: Mutex<Vec<String>>,
+        }
+
+        impl CommunicationAdapter for MultiComm {
+            fn search_contacts(
+                &self,
+                query: &str,
+                _limit: usize,
+            ) -> Result<Vec<ContactInfo>, OsToolError> {
+                if query.eq_ignore_ascii_case("Ahmed") {
+                    Ok(vec![
+                        ContactInfo {
+                            identifier: "cid-1".to_string(),
+                            full_name: "Ahmed Ali".to_string(),
+                            phones: vec!["+20100111222".to_string()],
+                            emails: vec![],
+                            organization: None,
+                        },
+                        ContactInfo {
+                            identifier: "cid-2".to_string(),
+                            full_name: "Ahmed Hassan".to_string(),
+                            phones: vec![],
+                            emails: vec!["ahmed.h@example.com".to_string()],
+                            organization: None,
+                        },
+                    ])
+                } else {
+                    Ok(vec![])
+                }
+            }
+            fn find_contact_by_id(
+                &self,
+                contact_id: &str,
+            ) -> Result<Option<ContactInfo>, OsToolError> {
+                Ok(match contact_id {
+                    "cid-2" => Some(ContactInfo {
+                        identifier: "cid-2".to_string(),
+                        full_name: "Ahmed Hassan".to_string(),
+                        phones: vec![],
+                        emails: vec!["ahmed.h@example.com".to_string()],
+                        organization: None,
+                    }),
+                    _ => None,
+                })
+            }
+            fn create_contact(&self, _input: &CreateContactInput) -> Result<ContactInfo, OsToolError> {
+                unreachable!()
+            }
+            fn delete_contact(&self, query: &str) -> Result<String, OsToolError> {
+                self.deleted_contacts.lock().unwrap().push(format!("query:{query}"));
+                Ok(query.to_string())
+            }
+            fn delete_contact_by_id(&self, contact_id: &str) -> Result<String, OsToolError> {
+                self.deleted_contacts.lock().unwrap().push(contact_id.to_string());
+                Ok("Ahmed Hassan".to_string())
+            }
+            fn send_message(&self, r: &str, _: &str, _: MessageService) -> Result<String, OsToolError> {
+                Ok(r.to_string())
+            }
+            fn open_chat(&self, r: &str, _: Option<&str>) -> Result<String, OsToolError> {
+                Ok(r.to_string())
+            }
+            fn list_unread_emails(&self, _: usize) -> Result<Vec<EmailSummary>, OsToolError> {
+                Ok(vec![])
+            }
+            fn search_emails(&self, query: &str, _limit: usize) -> Result<Vec<EmailSummary>, OsToolError> {
+                if query.eq_ignore_ascii_case("Invoice") {
+                    Ok(vec![
+                        EmailSummary {
+                            message_id: Some("9001".to_string()),
+                            sender: "billing@acme.com".to_string(),
+                            subject: "Q3 Invoice".to_string(),
+                            date_received: Some("Dec 1, 2026".to_string()),
+                        },
+                        EmailSummary {
+                            message_id: Some("9002".to_string()),
+                            sender: "finance@globex.com".to_string(),
+                            subject: "Q4 Invoice".to_string(),
+                            date_received: Some("Dec 15, 2026".to_string()),
+                        },
+                    ])
+                } else {
+                    Ok(vec![])
+                }
+            }
+            fn find_email_by_id(&self, message_id: &str) -> Result<Option<EmailSummary>, OsToolError> {
+                Ok(match message_id {
+                    "9002" => Some(EmailSummary {
+                        message_id: Some("9002".to_string()),
+                        sender: "finance@globex.com".to_string(),
+                        subject: "Q4 Invoice".to_string(),
+                        date_received: Some("Dec 15, 2026".to_string()),
+                    }),
+                    _ => None,
+                })
+            }
+            fn draft_email(&self, input: &EmailDraftInput) -> Result<String, OsToolError> {
+                Ok(input.recipient.clone())
+            }
+            fn send_email(&self, input: &EmailDraftInput) -> Result<String, OsToolError> {
+                Ok(input.recipient.clone())
+            }
+            fn flag_or_mark_email(&self, s: &str, _: Option<bool>, _: Option<bool>) -> Result<String, OsToolError> {
+                Ok(s.to_string())
+            }
+            fn delete_email(&self, s: &str) -> Result<String, OsToolError> {
+                self.deleted_emails.lock().unwrap().push(format!("query:{s}"));
+                Ok(s.to_string())
+            }
+            fn delete_email_by_id(&self, message_id: &str) -> Result<String, OsToolError> {
+                self.deleted_emails.lock().unwrap().push(message_id.to_string());
+                Ok("Q4 Invoice".to_string())
+            }
+            fn place_call(&self, r: &str, _: CallKind) -> Result<String, OsToolError> {
+                Ok(r.to_string())
+            }
+        }
+
+        struct MultiFiles {
+            opened: Mutex<Vec<String>>,
+            paths: Vec<String>,
+        }
+        impl FileManagerAdapter for MultiFiles {
+            fn search_files(&self, _: &str, _: Option<&str>, _: Option<&str>, _: bool, _: usize) -> Result<Vec<String>, OsToolError> {
+                Ok(self.paths.clone())
+            }
+            fn file_metadata(&self, p: &str) -> Result<FileMetadataInfo, OsToolError> {
+                Ok(FileMetadataInfo { path: p.to_string(), is_dir: false, size_bytes: 10, modified_epoch_secs: None, kind: None })
+            }
+            fn open_path(&self, p: &str, _: Option<&str>) -> Result<String, OsToolError> {
+                self.opened.lock().unwrap().push(p.to_string());
+                Ok(p.to_string())
+            }
+            fn reveal_in_finder(&self, p: &str) -> Result<String, OsToolError> {
+                Ok(p.to_string())
+            }
+            fn create_folder(&self, _: Option<&str>, n: &str) -> Result<String, OsToolError> { Ok(n.to_string()) }
+            fn copy_path(&self, _: &str, d: &str, _: bool) -> Result<String, OsToolError> { Ok(d.to_string()) }
+            fn move_or_rename(&self, _: &str, d: &str) -> Result<String, OsToolError> { Ok(d.to_string()) }
+            fn trash_paths(&self, p: &[String]) -> Result<Vec<String>, OsToolError> { Ok(p.to_vec()) }
+            fn empty_trash(&self) -> Result<String, OsToolError> { Ok("emptied".to_string()) }
+            fn compress_paths(&self, _: &[String], o: &str, _: bool) -> Result<String, OsToolError> { Ok(o.to_string()) }
+            fn convert_image(&self, o: &ImageConvertOptions) -> Result<String, OsToolError> { Ok(o.output_path.clone()) }
+            fn convert_document(&self, _: &str, f: &str, _: Option<&str>, _: bool) -> Result<String, OsToolError> { Ok(f.to_string()) }
+        }
+
+        let comm = Arc::new(MultiComm {
+            deleted_contacts: Mutex::new(Vec::new()),
+            deleted_emails: Mutex::new(Vec::new()),
+        });
+        let files = Arc::new(MultiFiles {
+            opened: Mutex::new(Vec::new()),
+            paths: vec![
+                "/Users/owner/Documents/Draft report notes.txt".to_string(),
+                "/Users/owner/Documents/report.pdf".to_string(),
+            ],
+        });
+        let exec = Tier1ToolExecutor::new(
+            Arc::new(MockApps::default()),
+            Arc::new(MockWindows::default()),
+            files.clone(),
+            Arc::new(MockUtilities::default()),
+            None,
+            Arc::new(StaticSecureInput(SecureInputState::Clear)),
+        )
+        .with_communication(comm.clone());
+
+        // 1) delete_contact: 0 matches -> error; >1 matches -> Ambiguous (never deletes); targeted contact_id -> deletes exact ID
+        assert!(exec
+            .prepare_sensitive_target(&OsToolRequest {
+                request_id: "c-0".into(),
+                tool_name: "manage_contacts".into(),
+                operation: Some("delete_contact".into()),
+                arguments: Some(json!({"operation": "delete_contact", "query": "Nobody"})),
+                ..Default::default()
+            })
+            .is_err());
+
+        let c_ambig = exec
+            .prepare_sensitive_target(&OsToolRequest {
+                request_id: "c-ambig".into(),
+                tool_name: "manage_contacts".into(),
+                operation: Some("delete_contact".into()),
+                arguments: Some(json!({"operation": "delete_contact", "query": "Ahmed"})),
+                ..Default::default()
+            })
+            .unwrap()
+            .expect("ambiguous outcome");
+        match c_ambig {
+            PreparedSensitiveTarget::Ambiguous(AmbiguousToolPayload {
+                is_safe,
+                rankable,
+                candidates,
+                question,
+                ..
+            }) => {
+                assert!(!is_safe);
+                assert!(!rankable);
+                assert_eq!(candidates.len(), 2);
+                assert!(candidates[0].label.contains("Ahmed Ali"));
+                assert!(candidates[0].label.contains("+20100111222"));
+                assert_eq!(
+                    candidates[1].arguments.as_ref().unwrap()["contact_id"],
+                    json!("cid-2")
+                );
+                assert!(question.unwrap().contains("Ahmed Ali"));
+            }
+            other => panic!("expected Ambiguous, got {other:?}"),
+        }
+        assert!(comm.deleted_contacts.lock().unwrap().is_empty());
+
+        let c_target_req = OsToolRequest {
+            request_id: "c-res".into(),
+            tool_name: "manage_contacts".into(),
+            operation: Some("delete_contact".into()),
+            arguments: Some(json!({"operation": "delete_contact", "contact_id": "cid-2", "query": "Ahmed Hassan"})),
+            ..Default::default()
+        };
+        let label = exec.prepare_sensitive_target(&c_target_req).unwrap().unwrap();
+        assert!(matches!(
+            label,
+            PreparedSensitiveTarget::Ready { ref confirmation_label }
+                if confirmation_label.contains("Ahmed Hassan")
+                    && confirmation_label.contains("ahmed.h@example.com")
+        ));
+        let c_exec = exec.execute_outcome(&c_target_req).unwrap();
+        assert!(matches!(c_exec, ToolExecutionOutcome::Executed(ref s) if s.contains("Ahmed Hassan")));
+        assert_eq!(*comm.deleted_contacts.lock().unwrap(), vec!["cid-2"]);
+
+        // 2) delete_email: 0 matches -> error; >1 matches -> Ambiguous (AR & EN); targeted message_id -> deletes exact ID
+        assert!(exec
+            .prepare_sensitive_target(&OsToolRequest {
+                request_id: "e-0".into(),
+                tool_name: "send_message".into(),
+                operation: Some("delete_email".into()),
+                arguments: Some(json!({"operation": "delete_email", "query": "Nonexistent"})),
+                ..Default::default()
+            })
+            .is_err());
+
+        let e_ambig_ar = exec
+            .prepare_sensitive_target(&OsToolRequest {
+                request_id: "e-ambig-ar".into(),
+                tool_name: "send_message".into(),
+                language: Some("ar".into()),
+                operation: Some("delete_email".into()),
+                arguments: Some(json!({"operation": "delete_email", "query": "Invoice"})),
+                ..Default::default()
+            })
+            .unwrap()
+            .expect("ambiguous email outcome");
+        match e_ambig_ar {
+            PreparedSensitiveTarget::Ambiguous(AmbiguousToolPayload {
+                is_safe,
+                rankable,
+                candidates,
+                question,
+                ..
+            }) => {
+                assert!(!is_safe);
+                assert!(!rankable);
+                assert_eq!(candidates.len(), 2);
+                assert!(candidates[1].label.contains("Q4 Invoice"));
+                assert!(candidates[1].label.contains("finance@globex.com"));
+                assert!(candidates[1].label.contains("Dec 15, 2026"));
+                assert_eq!(
+                    candidates[1].arguments.as_ref().unwrap()["message_id"],
+                    json!("9002")
+                );
+                assert!(question.unwrap().contains("عدة رسائل بريد"));
+            }
+            other => panic!("expected Ambiguous, got {other:?}"),
+        }
+        assert!(comm.deleted_emails.lock().unwrap().is_empty());
+
+        let e_target_req = OsToolRequest {
+            request_id: "e-res".into(),
+            tool_name: "send_message".into(),
+            operation: Some("delete_email".into()),
+            arguments: Some(json!({"operation": "delete_email", "message_id": "9002"})),
+            ..Default::default()
+        };
+        let e_label = exec.prepare_sensitive_target(&e_target_req).unwrap().unwrap();
+        assert!(matches!(
+            e_label,
+            PreparedSensitiveTarget::Ready { ref confirmation_label }
+                if confirmation_label.contains("Q4 Invoice")
+                    && confirmation_label.contains("finance@globex.com")
+        ));
+        let e_exec = exec.execute_outcome(&e_target_req).unwrap();
+        assert!(matches!(e_exec, ToolExecutionOutcome::Executed(ref s) if s.contains("Q4 Invoice")));
+        assert_eq!(*comm.deleted_emails.lock().unwrap(), vec!["9002"]);
+
+        // 3) search_files: >1 matches -> Ambiguous (is_safe=true, rankable=true, scored); targeted path -> opens exact file
+        let f_ambig = exec
+            .execute_outcome(&OsToolRequest {
+                request_id: "f-ambig".into(),
+                tool_name: "search_files".into(),
+                arguments: Some(json!({"query": "report", "open_after_find": true})),
+                ..Default::default()
+            })
+            .unwrap();
+        match f_ambig {
+            ToolExecutionOutcome::Ambiguous(AmbiguousToolPayload {
+                is_safe,
+                rankable,
+                candidates,
+                question,
+                ..
+            }) => {
+                assert!(is_safe);
+                assert!(rankable);
+                assert!(question.is_none());
+                assert_eq!(candidates.len(), 2);
+                assert_eq!(candidates[0].label, "report.pdf");
+                assert!(candidates[0].score.unwrap() > candidates[1].score.unwrap());
+                assert_eq!(
+                    candidates[0].arguments.as_ref().unwrap()["path"],
+                    json!("/Users/owner/Documents/report.pdf")
+                );
+            }
+            other => panic!("expected Ambiguous, got {other:?}"),
+        }
+        assert!(files.opened.lock().unwrap().is_empty(), "must not blindly open matches[0]");
+
+        let f_exec = exec
+            .execute_outcome(&OsToolRequest {
+                request_id: "f-res".into(),
+                tool_name: "search_files".into(),
+                arguments: Some(json!({
+                    "query": "report",
+                    "open_after_find": true,
+                    "path": "/Users/owner/Documents/report.pdf"
+                })),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(matches!(f_exec, ToolExecutionOutcome::Executed(ref s) if s.contains("report.pdf")));
+        assert_eq!(
+            *files.opened.lock().unwrap(),
+            vec!["/Users/owner/Documents/report.pdf"]
+        );
     }
 }

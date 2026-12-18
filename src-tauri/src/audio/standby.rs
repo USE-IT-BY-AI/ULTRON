@@ -136,6 +136,7 @@ pub struct StandbyAudioMachine {
     wakeword_pending: Vec<f32>,
     vad_gate_active: bool,
     vad_hangover_remaining: usize,
+    confirmation_silence_frames_remaining: Option<usize>,
     capture: ActiveCommandCapture,
 }
 
@@ -162,6 +163,7 @@ impl StandbyAudioMachine {
             wakeword_pending: Vec::with_capacity(OWW_CHUNK_SAMPLES * 4),
             vad_gate_active: false,
             vad_hangover_remaining: 0,
+            confirmation_silence_frames_remaining: None,
             capture: ActiveCommandCapture::default(),
         }
     }
@@ -191,6 +193,7 @@ impl StandbyAudioMachine {
     }
 
     fn return_to_resting(&mut self) {
+        self.confirmation_silence_frames_remaining = None;
         self.reset_detectors();
         self.phase = CapturePhase::Inactive;
     }
@@ -256,12 +259,15 @@ impl StandbyAudioMachine {
                 "cannot open Follow-up Window while Paused or without Wake Word".to_string(),
             ));
         }
+        self.confirmation_silence_frames_remaining = None;
         self.reset_detectors();
         self.phase = CapturePhase::FollowUpWindow;
         Ok(())
     }
 
-    pub fn begin_confirmation_window(&mut self) {
+    pub fn begin_confirmation_window(&mut self, duration: Duration) {
+        let frames = ((duration.as_millis() as usize).max(32)).div_ceil(32);
+        self.confirmation_silence_frames_remaining = Some(frames);
         self.reset_detectors();
         self.phase = CapturePhase::FollowUpWindow;
     }
@@ -389,6 +395,12 @@ impl StandbyAudioMachine {
                     self.capture
                         .append_bounded(frame, self.config.max_command_samples);
                 }
+            } else if let Some(ref mut remaining) = self.confirmation_silence_frames_remaining {
+                *remaining = remaining.saturating_sub(1);
+                if *remaining == 0 {
+                    events.push(StandbyAudioEvent::FollowUpExpired);
+                    self.return_to_resting();
+                }
             } else {
                 self.capture.frames_before_speech += 1;
                 if self.capture.frames_before_speech >= self.config.follow_up_window_frames {
@@ -436,7 +448,13 @@ impl StandbyAudioMachine {
             self.return_to_resting();
         } else if reached_max || reached_eos {
             events.push(self.finalize_command(trigger));
-            self.return_to_resting();
+            if self.confirmation_silence_frames_remaining.is_some()
+                && trigger == CommandTrigger::FollowUp
+            {
+                self.reset_detectors();
+            } else {
+                self.return_to_resting();
+            }
         }
 
         Ok(())
@@ -490,6 +508,7 @@ struct RuntimeShared {
     machine: StandbyAudioMachine,
     active_stream: Option<ActiveAudioStream>,
     follow_up_deadline: Option<Instant>,
+    confirmation_deadline: Option<Instant>,
 }
 
 const RINGBUF_CAPACITY_SAMPLES: usize = 48_000 * 4;
@@ -519,6 +538,7 @@ impl StandbyAudioRuntime {
             machine,
             active_stream: stream,
             follow_up_deadline: None,
+            confirmation_deadline: None,
         }));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
@@ -611,14 +631,17 @@ impl StandbyAudioRuntime {
     }
 
     fn clear_follow_up_deadline_if_inactive(guard: &mut RuntimeShared) -> bool {
-        if guard.machine.mode() != StandbyListeningMode::FollowUpWindow
-            || guard.machine.is_follow_up_speech_seen()
-        {
+        if guard.machine.mode() != StandbyListeningMode::FollowUpWindow {
             guard.follow_up_deadline = None;
+            guard.confirmation_deadline = None;
             if guard.machine.is_paused() && guard.machine.mode() == StandbyListeningMode::Paused {
                 guard.active_stream = None;
             }
             return true;
+        }
+        if guard.machine.is_follow_up_speech_seen() {
+            guard.follow_up_deadline = None;
+            return guard.confirmation_deadline.is_none();
         }
         false
     }
@@ -627,10 +650,21 @@ impl StandbyAudioRuntime {
         guard: &mut RuntimeShared,
         now: Instant,
     ) -> Option<StandbyAudioEvent> {
-        let deadline = guard.follow_up_deadline?;
         if Self::clear_follow_up_deadline_if_inactive(guard) {
             return None;
         }
+        if let Some(deadline) = guard.confirmation_deadline {
+            if now >= deadline && !guard.machine.is_follow_up_speech_seen() {
+                guard.confirmation_deadline = None;
+                let event = guard.machine.expire_follow_up_window();
+                if guard.machine.is_paused() {
+                    guard.active_stream = None;
+                }
+                return event;
+            }
+            return None;
+        }
+        let deadline = guard.follow_up_deadline?;
         if now >= deadline {
             guard.follow_up_deadline = None;
             let event = guard.machine.expire_follow_up_window();
@@ -654,6 +688,7 @@ impl StandbyAudioRuntime {
         guard.machine.set_wake_word_enabled(enabled);
         if !enabled && guard.machine.mode() == StandbyListeningMode::Paused {
             guard.follow_up_deadline = None;
+            guard.confirmation_deadline = None;
             guard.active_stream = None;
         }
         Ok(())
@@ -663,6 +698,7 @@ impl StandbyAudioRuntime {
         let mut guard = self.shared.lock().map_err(|_| AudioError::LockPoisoned)?;
         if paused {
             guard.follow_up_deadline = None;
+            guard.confirmation_deadline = None;
             guard.machine.set_paused(true)?;
             // Drop the hardware input stream immediately to extinguish the macOS orange mic dot.
             guard.active_stream = None;
@@ -684,6 +720,7 @@ impl StandbyAudioRuntime {
         let events = {
             let mut guard = self.shared.lock().map_err(|_| AudioError::LockPoisoned)?;
             guard.follow_up_deadline = None;
+            guard.confirmation_deadline = None;
             if guard.active_stream.is_none() {
                 guard.active_stream = Some(Self::open_audio_stream(&*self.adapter)?);
             }
@@ -716,6 +753,7 @@ impl StandbyAudioRuntime {
     pub fn abort_active_capture(&self) {
         if let Ok(mut guard) = self.shared.lock() {
             guard.follow_up_deadline = None;
+            guard.confirmation_deadline = None;
             guard.machine.abort_active_capture();
             if guard.machine.is_paused() {
                 guard.active_stream = None;
@@ -725,6 +763,7 @@ impl StandbyAudioRuntime {
 
     pub fn begin_follow_up_window(&self) -> Result<(), AudioError> {
         let mut guard = self.shared.lock().map_err(|_| AudioError::LockPoisoned)?;
+        guard.confirmation_deadline = None;
         guard.machine.begin_follow_up_window()?;
         guard.follow_up_deadline = Some(Instant::now() + guard.machine.follow_up_duration());
         Ok(())
@@ -735,9 +774,25 @@ impl StandbyAudioRuntime {
         if guard.active_stream.is_none() {
             guard.active_stream = Some(Self::open_audio_stream(&*self.adapter)?);
         }
-        guard.machine.begin_confirmation_window();
-        guard.follow_up_deadline = Some(Instant::now() + duration);
+        guard.follow_up_deadline = None;
+        guard.machine.begin_confirmation_window(duration);
+        guard.confirmation_deadline = Some(Instant::now() + duration);
         Ok(())
+    }
+
+    pub fn ensure_confirmation_window(&self, duration: Duration) -> Result<(), AudioError> {
+        let mut guard = self.shared.lock().map_err(|_| AudioError::LockPoisoned)?;
+        if guard.machine.mode() == StandbyListeningMode::FollowUpWindow
+            && guard.machine.confirmation_silence_frames_remaining.is_some()
+        {
+            if guard.active_stream.is_none() {
+                guard.active_stream = Some(Self::open_audio_stream(&*self.adapter)?);
+            }
+            guard.confirmation_deadline = Some(Instant::now() + duration);
+            return Ok(());
+        }
+        drop(guard);
+        self.begin_confirmation_window(duration)
     }
 }
 
@@ -756,6 +811,10 @@ impl crate::host::AudioCaptureController for StandbyAudioRuntime {
 
     fn begin_confirmation_window(&self, duration: Duration) -> Result<(), AudioError> {
         StandbyAudioRuntime::begin_confirmation_window(self, duration)
+    }
+
+    fn ensure_confirmation_window(&self, duration: Duration) -> Result<(), AudioError> {
+        StandbyAudioRuntime::ensure_confirmation_window(self, duration)
     }
 }
 
@@ -1172,5 +1231,88 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("follow-up timer expiry");
         assert_eq!(ev, StandbyAudioEvent::FollowUpExpired);
+    }
+
+    #[test]
+    fn confirmation_window_remains_active_for_retries_across_phrases_and_full_duration() {
+        let wake_calls = Arc::new(AtomicUsize::new(0));
+        let mut machine = StandbyAudioMachine::new(
+            StandbyAudioConfig {
+                vad_threshold: 0.2,
+                command_onset_padding_samples: 512,
+                follow_up_window_frames: 2, // ~64ms: much shorter than confirmation window
+                end_of_speech_silence_frames: 2,
+                min_command_samples: 2_560,
+                ..Default::default()
+            },
+            Box::new(EnergyVad {
+                calls: Arc::new(AtomicUsize::new(0)),
+                threshold: 0.2,
+            }),
+            Box::new(CountingWakeWord {
+                calls: wake_calls.clone(),
+                seen_samples: Arc::new(Mutex::new(Vec::new())),
+                trigger_after_calls: 1,
+            }),
+        );
+
+        // Even while Paused, confirmation window opens FollowUpWindow
+        machine.set_paused(true).expect("pause");
+        machine.begin_confirmation_window(Duration::from_millis(320)); // 10 frames
+        assert_eq!(machine.mode(), StandbyListeningMode::FollowUpWindow);
+
+        // Silence past normal follow_up_window_frames (2 frames) must NOT expire confirmation window
+        let evs = machine.push_16khz_samples(&vec![0.0f32; 512 * 3]).unwrap();
+        assert!(!evs
+            .iter()
+            .any(|e| matches!(e, StandbyAudioEvent::FollowUpExpired)));
+        assert_eq!(machine.mode(), StandbyListeningMode::FollowUpWindow);
+
+        // Short cough (TooShort -> CaptureDiscarded) must NOT drop out of confirmation window
+        let mut cough_evs = Vec::new();
+        cough_evs.extend(machine.push_16khz_samples(&vec![0.5f32; 512]).unwrap());
+        cough_evs.extend(machine.push_16khz_samples(&vec![0.0f32; 1_024]).unwrap());
+        assert!(cough_evs.iter().any(|e| matches!(
+            e,
+            StandbyAudioEvent::CaptureDiscarded {
+                reason: DiscardReason::TooShort,
+                ..
+            }
+        )));
+        assert_eq!(machine.mode(), StandbyListeningMode::FollowUpWindow);
+
+        // Attempt 1 (e.g. ambiguous speech) -> CommandCaptured, stays in FollowUpWindow for retry!
+        let mut attempt1 = Vec::new();
+        attempt1.extend(machine.push_16khz_samples(&vec![0.5f32; 1_536]).unwrap());
+        attempt1.extend(machine.push_16khz_samples(&vec![0.0f32; 1_024]).unwrap());
+        assert!(attempt1.iter().any(|e| matches!(
+            e,
+            StandbyAudioEvent::CommandCaptured {
+                trigger: CommandTrigger::FollowUp,
+                ..
+            }
+        )));
+        assert_eq!(
+            machine.mode(),
+            StandbyListeningMode::FollowUpWindow,
+            "confirmation window must stay active for retries after first spoken phrase"
+        );
+
+        // Attempt 2 (retry without wake word) -> CommandCaptured again!
+        let mut attempt2 = Vec::new();
+        attempt2.extend(machine.push_16khz_samples(&vec![0.5f32; 1_536]).unwrap());
+        attempt2.extend(machine.push_16khz_samples(&vec![0.0f32; 1_024]).unwrap());
+        assert!(attempt2.iter().any(|e| matches!(
+            e,
+            StandbyAudioEvent::CommandCaptured {
+                trigger: CommandTrigger::FollowUp,
+                ..
+            }
+        )));
+        assert_eq!(wake_calls.load(Ordering::SeqCst), 0);
+
+        // Explicit abort ends confirmation window and returns to Paused
+        machine.abort_active_capture();
+        assert_eq!(machine.mode(), StandbyListeningMode::Paused);
     }
 }

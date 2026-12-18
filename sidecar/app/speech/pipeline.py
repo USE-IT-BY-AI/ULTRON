@@ -27,6 +27,36 @@ class SpeechPipeline:
         self._cloud_tts = cloud_tts or CloudTtsClient()
         self._piper = piper_tts or PiperLocalTts()
 
+    def decode_encoded_pcm16(
+        self,
+        audio_base64: str,
+        *,
+        encoding: str = "pcm_s16le",
+    ) -> bytes:
+        if encoding != "pcm_s16le":
+            raise SpeechError("stt_provider_error", f"Unsupported audio encoding: {encoding}")
+        try:
+            return base64.b64decode(audio_base64.encode("ascii"), validate=True)
+        except (UnicodeEncodeError, binascii.Error, ValueError) as exc:
+            raise SpeechError(
+                "stt_provider_error", f"Invalid base64 audio payload: {exc}"
+            ) from exc
+
+    async def transcribe_pcm16(
+        self,
+        pcm_bytes: bytes,
+        config: RuntimeSttConfig,
+        *,
+        sample_rate: int = EXPECTED_STT_SAMPLE_RATE,
+        channels: int = EXPECTED_STT_CHANNELS,
+    ) -> TranscriptResult:
+        return await self._stt.transcribe(
+            pcm_bytes,
+            config,
+            sample_rate=sample_rate,
+            channels=channels,
+        )
+
     async def transcribe_encoded_audio(
         self,
         audio_base64: str,
@@ -36,16 +66,8 @@ class SpeechPipeline:
         sample_rate: int = EXPECTED_STT_SAMPLE_RATE,
         channels: int = EXPECTED_STT_CHANNELS,
     ) -> TranscriptResult:
-        if encoding != "pcm_s16le":
-            raise SpeechError("stt_provider_error", f"Unsupported audio encoding: {encoding}")
-        try:
-            pcm_bytes = base64.b64decode(audio_base64.encode("ascii"), validate=True)
-        except (UnicodeEncodeError, binascii.Error, ValueError) as exc:
-            raise SpeechError(
-                "stt_provider_error", f"Invalid base64 audio payload: {exc}"
-            ) from exc
-
-        return await self._stt.transcribe(
+        pcm_bytes = self.decode_encoded_pcm16(audio_base64, encoding=encoding)
+        return await self.transcribe_pcm16(
             pcm_bytes,
             config,
             sample_rate=sample_rate,

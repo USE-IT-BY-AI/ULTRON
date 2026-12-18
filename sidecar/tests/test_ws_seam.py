@@ -3294,14 +3294,127 @@ def test_domains_4_to_8_media_subcommand_and_send_message_registry_safety(
         llm_stub.close()
 
 
+def test_ws_audio_transcribe_rpc_transcribes_without_router_while_tool_request_pending(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import base64
 
+    db_path = tmp_path / "audio_transcribe_ws.db"
+    monkeypatch.setenv("ULTRON_MEMORY_DB_PATH", str(db_path))
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
 
+    stt_stub = _StubSpeechHttpServer()
+    stt_stub.queue_json(200, {"text": "No, cancel.", "language": "english"})
+    stt_stub.queue_json(503, {"error": {"message": "upstream unavailable"}})
 
+    llm_stub = _StubLlmServer()
+    llm_stub.queue_response(
+        200,
+        _chat_tool_call_response(
+            "manage_contacts",
+            {"operation": "delete_contact", "query": "Ahmed", "contact_id": "cid-1"},
+        ),
+    )
 
+    pcm_b64 = base64.b64encode(_build_pcm16_samples(320)).decode("ascii")
+    client = TestClient(app)
+    try:
+        with client.websocket_connect(
+            "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+        ) as ws:
+            ws.send_json(
+                {
+                    "type": "config.sync",
+                    "capabilities": {"os_tool_bridge": True},
+                    "fast_router": {
+                        "provider": "custom",
+                        "model": "router-fast-v1",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-router-secret",
+                    },
+                    "vision_computer_use": {
+                        "provider": "custom",
+                        "model": "vision-v1",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-vision-secret",
+                    },
+                    "stt": {
+                        "provider": "openai",
+                        "model": "whisper-large-v3-turbo",
+                        "base_url": stt_stub.base_url,
+                        "api_key": "sk-stt-secret",
+                    },
+                    "tts": {"provider": "piper", "voice": "auto"},
+                }
+            )
+            assert ws.receive_json() == {"type": "config.synced"}
 
+            ws.send_json(
+                {
+                    "type": "command.execute",
+                    "id": "cmd-stt-rpc",
+                    "text": "Delete contact Ahmed",
+                }
+            )
+            assert ws.receive_json()["state"] == "listening"
+            assert ws.receive_json()["state"] == "thinking"
+            pending_req = ws.receive_json()
+            assert pending_req["type"] == "os.tool_request"
 
+            # While os.tool_request is pending at the Confirmation Gate, audio.transcribe
+            # must transcribe PCM via SpeechPipeline.transcribe_pcm16 without invoking LLM.
+            ws.send_json(
+                {
+                    "type": "audio.transcribe",
+                    "id": "stt-req-1",
+                    "audio_base64": pcm_b64,
+                    "encoding": "pcm_s16le",
+                    "sample_rate": 16000,
+                    "channels": 1,
+                }
+            )
+            stt_res = ws.receive_json()
+            assert stt_res == {
+                "type": "audio.transcribe_result",
+                "id": "stt-req-1",
+                "text": "No, cancel.",
+                "language": "en",
+                "error_code": None,
+                "error": None,
+            }
+            assert len(llm_stub.requests) == 1
 
+            # STT failure must return structured error_code without breaking the active session.
+            ws.send_json(
+                {
+                    "type": "audio.transcribe",
+                    "id": "stt-req-2",
+                    "audio_base64": pcm_b64,
+                    "encoding": "pcm_s16le",
+                    "sample_rate": 16000,
+                    "channels": 1,
+                }
+            )
+            stt_err = ws.receive_json()
+            assert stt_err["type"] == "audio.transcribe_result"
+            assert stt_err["id"] == "stt-req-2"
+            assert stt_err["text"] == ""
+            assert stt_err["error_code"] == "stt_network_error"
+            assert stt_err["error"]
 
-
-
+            # Complete the pending os.tool_request cleanly
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": pending_req["request_id"],
+                    "status": "rejected",
+                    "summary": "Cancelled delete_contact.",
+                }
+            )
+            msgs = [ws.receive_json() for _ in range(3)]
+            res = next(m for m in msgs if m["type"] == "command.result")
+            assert res["error_code"] == "confirmation_rejected"
+    finally:
+        stt_stub.close()
+        llm_stub.close()
 

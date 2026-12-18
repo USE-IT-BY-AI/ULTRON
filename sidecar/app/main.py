@@ -144,6 +144,7 @@ class _WsSession:
         self._send_lock = asyncio.Lock()
         self._active_task: asyncio.Task[None] | None = None
         self._expiry_task: asyncio.Task[None] | None = None
+        self._transcribe_tasks: set[asyncio.Task[None]] = set()
         self._current_command: _InFlightCommand | None = None
         self._pending_queue: deque[_TextCommandPayload | _AudioCommandPayload] = deque()
         self._pending_tool_requests: dict[str, asyncio.Future[dict[str, object]]] = {}
@@ -225,6 +226,10 @@ class _WsSession:
             if not fut.done():
                 fut.cancel()
         self._pending_tool_requests.clear()
+        for task in list(self._transcribe_tasks):
+            if not task.done():
+                task.cancel()
+        self._transcribe_tasks.clear()
         if self._active_task is not None and not self._active_task.done():
             self._active_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -577,6 +582,58 @@ class _WsSession:
         self._pending_queue.append(request)
         self._ensure_queue_worker()
         await asyncio.sleep(0)
+
+    def start_audio_transcribe(self, payload: dict[str, object]) -> None:
+        req_id = str(payload.get("id", ""))
+        audio_base64 = str(payload.get("audio_base64") or "")
+        sample_rate = _parse_int(payload.get("sample_rate"), 16_000)
+        channels = _parse_int(payload.get("channels"), 1)
+        encoding = str(payload.get("encoding") or "pcm_s16le").strip().lower()
+
+        async def _run() -> None:
+            result_payload: dict[str, object]
+            try:
+                pcm_bytes = _speech.decode_encoded_pcm16(audio_base64, encoding=encoding)
+                res = await _speech.transcribe_pcm16(
+                    pcm_bytes,
+                    self._speech_config.stt,
+                    sample_rate=sample_rate,
+                    channels=channels,
+                )
+                result_payload = {
+                    "type": "audio.transcribe_result",
+                    "id": req_id,
+                    "text": res.text,
+                    "language": res.language,
+                    "error_code": None,
+                    "error": None,
+                }
+            except asyncio.CancelledError:
+                raise
+            except SpeechError as err:
+                result_payload = {
+                    "type": "audio.transcribe_result",
+                    "id": req_id,
+                    "text": "",
+                    "language": None,
+                    "error_code": err.code,
+                    "error": err.detail,
+                }
+            except Exception as exc:
+                result_payload = {
+                    "type": "audio.transcribe_result",
+                    "id": req_id,
+                    "text": "",
+                    "language": None,
+                    "error_code": "stt_provider_error",
+                    "error": str(exc),
+                }
+            with suppress(WebSocketDisconnect, RuntimeError):
+                await self.send_json(result_payload)
+
+        task = asyncio.create_task(_run())
+        self._transcribe_tasks.add(task)
+        task.add_done_callback(self._transcribe_tasks.discard)
 
     @staticmethod
     def _derive_audit_outcome(outcome: CommandOutcome) -> str:
@@ -1026,6 +1083,10 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     ),
                 )
                 await session.start_audio_command(req)
+                continue
+
+            if msg_type == "audio.transcribe":
+                session.start_audio_transcribe(payload)
                 continue
 
             if msg_type == "os.tool_response":

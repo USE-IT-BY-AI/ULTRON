@@ -93,6 +93,15 @@ enum VoiceDispatchJob {
     Shutdown,
 }
 
+enum VoiceConfirmJob {
+    Evaluate {
+        action_id: String,
+        buffer: PostVadAudioBuffer,
+    },
+    EnsureWindow(Duration),
+    Shutdown,
+}
+
 fn listening_detail(trigger: CommandTrigger) -> &'static str {
     match trigger {
         CommandTrigger::WakeWord => "Listening...",
@@ -101,11 +110,27 @@ fn listening_detail(trigger: CommandTrigger) -> &'static str {
     }
 }
 
+fn process_confirmation_audio(
+    host: &UltronHost,
+    action_id: &str,
+    buffer: &PostVadAudioBuffer,
+) {
+    if let Ok(pcm) = buffer.to_i16_samples() {
+        let _ = host.evaluate_voice_confirmation(action_id, &pcm);
+    }
+    if let Some((_, remaining)) = host.confirmation_engine().active_pending_with_remaining() {
+        let _ = host.ensure_confirmation_window(remaining);
+    }
+}
+
 fn enqueue_capture_start(
     host: &UltronHost,
     tx: &mpsc::Sender<VoiceDispatchJob>,
     trigger: CommandTrigger,
 ) {
+    if host.confirmation_engine().active_pending().is_some() {
+        return;
+    }
     let _ = host.interrupt_if_command_active();
     let _ = tx.send(VoiceDispatchJob::BeginListeningAndPrewarm(trigger));
 }
@@ -221,6 +246,8 @@ pub struct VoicePipeline {
     ptt_monitor: Mutex<Option<PushToTalkMonitor>>,
     job_tx: Mutex<Option<mpsc::Sender<VoiceDispatchJob>>>,
     dispatch_worker: Mutex<Option<JoinHandle<()>>>,
+    confirm_tx: Mutex<Option<mpsc::Sender<VoiceConfirmJob>>>,
+    confirm_worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl VoicePipeline {
@@ -234,6 +261,28 @@ impl VoicePipeline {
         let wake_word_models_available = options.wake_word_models_available;
 
         let _ = host.set_voiceprint_gate(Some(voiceprint.clone()));
+
+        let (confirm_tx, confirm_rx) = mpsc::channel::<VoiceConfirmJob>();
+        let confirm_host = host.clone();
+        let confirm_worker = thread::Builder::new()
+            .name("ultron-voice-confirm".to_string())
+            .spawn(move || {
+                while let Ok(job) = confirm_rx.recv() {
+                    match job {
+                        VoiceConfirmJob::Evaluate {
+                            action_id,
+                            buffer,
+                        } => {
+                            process_confirmation_audio(&confirm_host, &action_id, &buffer);
+                        }
+                        VoiceConfirmJob::EnsureWindow(remaining) => {
+                            let _ = confirm_host.ensure_confirmation_window(remaining);
+                        }
+                        VoiceConfirmJob::Shutdown => break,
+                    }
+                }
+            })
+            .map_err(|e| AudioError::Capture(format!("failed to spawn voice confirm thread: {e}")))?;
 
         let (job_tx, job_rx) = mpsc::channel::<VoiceDispatchJob>();
         let dispatch_host = host.clone();
@@ -251,10 +300,11 @@ impl VoicePipeline {
                         VoiceDispatchJob::HandleCapturedCommand { mut buffer, trigger } => {
                             if let Some(pending) = dispatch_host.confirmation_engine().active_pending()
                             {
-                                if let Ok(pcm) = buffer.to_i16_samples() {
-                                    let _ = dispatch_host
-                                        .evaluate_voice_confirmation(&pending.action_id, &pcm);
-                                }
+                                process_confirmation_audio(
+                                    &dispatch_host,
+                                    &pending.action_id,
+                                    &buffer,
+                                );
                                 continue;
                             }
                             match trigger {
@@ -326,6 +376,13 @@ impl VoicePipeline {
                             }
                         }
                         VoiceDispatchJob::CancelListening => {
+                            if let Some((_, remaining)) = dispatch_host
+                                .confirmation_engine()
+                                .active_pending_with_remaining()
+                            {
+                                let _ = dispatch_host.ensure_confirmation_window(remaining);
+                                continue;
+                            }
                             dispatch_voiceprint.release_on_standby();
                             let _ = dispatch_host.cancel_voice_listening();
                         }
@@ -343,6 +400,7 @@ impl VoicePipeline {
 
         let event_host = host.clone();
         let event_tx = job_tx.clone();
+        let event_confirm_tx = confirm_tx.clone();
         let event_voiceprint = voiceprint.clone();
         let audio_runtime = Arc::new(StandbyAudioRuntime::start(
             audio_adapter.clone(),
@@ -356,14 +414,28 @@ impl VoicePipeline {
                     enqueue_capture_start(&event_host, &event_tx, CommandTrigger::PushToTalk);
                 }
                 StandbyAudioEvent::CommandCaptured { buffer, trigger } => {
-                    let _ = event_tx.send(VoiceDispatchJob::HandleCapturedCommand {
-                        buffer,
-                        trigger,
-                    });
+                    if let Some(pending) = event_host.confirmation_engine().active_pending() {
+                        let _ = event_confirm_tx.send(VoiceConfirmJob::Evaluate {
+                            action_id: pending.action_id,
+                            buffer,
+                        });
+                    } else {
+                        let _ = event_tx.send(VoiceDispatchJob::HandleCapturedCommand {
+                            buffer,
+                            trigger,
+                        });
+                    }
                 }
                 StandbyAudioEvent::CaptureDiscarded { .. }
                 | StandbyAudioEvent::FollowUpExpired => {
-                    let _ = event_tx.send(VoiceDispatchJob::CancelListening);
+                    if let Some((_, remaining)) = event_host
+                        .confirmation_engine()
+                        .active_pending_with_remaining()
+                    {
+                        let _ = event_confirm_tx.send(VoiceConfirmJob::EnsureWindow(remaining));
+                    } else {
+                        let _ = event_tx.send(VoiceDispatchJob::CancelListening);
+                    }
                 }
             },
         )?);
@@ -418,6 +490,8 @@ impl VoicePipeline {
             ptt_monitor: Mutex::new(ptt_monitor),
             job_tx: Mutex::new(Some(job_tx)),
             dispatch_worker: Mutex::new(Some(dispatch_worker)),
+            confirm_tx: Mutex::new(Some(confirm_tx)),
+            confirm_worker: Mutex::new(Some(confirm_worker)),
         })
     }
 
@@ -631,6 +705,16 @@ impl VoicePipeline {
             .set_audio_capture_controller(Arc::new(NoopAudioCaptureController));
         let _ = self.audio_runtime.set_paused(true);
         self.voiceprint.release_on_standby();
+        if let Ok(mut guard) = self.confirm_tx.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(VoiceConfirmJob::Shutdown);
+            }
+        }
+        if let Ok(mut guard) = self.confirm_worker.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
         if let Ok(mut guard) = self.job_tx.lock() {
             if let Some(tx) = guard.take() {
                 let _ = tx.send(VoiceDispatchJob::Shutdown);
@@ -853,7 +937,9 @@ mod tests {
                         UiStateUpdate::new(UltronState::Standby, "", ""),
                     ))));
                 }
-                IpcOutbound::CommandExecute { .. } | IpcOutbound::OsToolResponse(_) => {}
+                IpcOutbound::CommandExecute { .. }
+                | IpcOutbound::OsToolResponse(_)
+                | IpcOutbound::AudioTranscribe { .. } => {}
             }
             Ok(())
         }
@@ -1682,6 +1768,349 @@ mod tests {
             1,
             "Standby microphone stream must restore when re-enrollment phrase fails"
         );
+
+        let _ = std::fs::remove_file(&vp_path);
+    }
+
+    #[test]
+    fn voice_confirmation_enforces_strict_voiceprint_stt_intent_and_retries_in_window() {
+        use crate::host::ToolExecutor;
+        use crate::ipc::{AudioTranscribeResult, OsToolRequest, OsToolStatus};
+        use crate::safety::{
+            ConfirmationChannel, ConfirmationGateEngine, DeviceAuthError, DeviceAuthenticator,
+        };
+        use std::collections::VecDeque;
+
+        struct OkDeviceAuth;
+        impl DeviceAuthenticator for OkDeviceAuth {
+            fn authenticate_owner(&self, _: &str) -> Result<(), DeviceAuthError> {
+                Ok(())
+            }
+        }
+
+        struct RecordingSensitiveExecutor(Arc<Mutex<Vec<String>>>);
+        impl ToolExecutor for RecordingSensitiveExecutor {
+            fn execute(&self, request: &OsToolRequest) -> Result<String, String> {
+                self.0.lock().unwrap().push(request.action_label.clone());
+                Ok(format!("Executed {}", request.action_label))
+            }
+        }
+
+        struct ScriptedConfirmTransport {
+            outbound: Arc<Mutex<Vec<IpcOutbound>>>,
+            stt_results: Arc<Mutex<VecDeque<Result<String, String>>>>,
+            tool_responses: Arc<Mutex<Vec<crate::ipc::OsToolResponse>>>,
+        }
+
+        struct ScriptedConfirmSender {
+            outbound: Arc<Mutex<Vec<IpcOutbound>>>,
+            inbound_tx: mpsc::Sender<Result<Option<IpcInbound>, IpcError>>,
+            stt_results: Arc<Mutex<VecDeque<Result<String, String>>>>,
+            tool_responses: Arc<Mutex<Vec<crate::ipc::OsToolResponse>>>,
+            active_cmd_id: Arc<Mutex<Option<String>>>,
+        }
+
+        impl IpcSender for ScriptedConfirmSender {
+            fn send(&self, message: &IpcOutbound) -> Result<(), IpcError> {
+                self.outbound.lock().unwrap().push(message.clone());
+                match message {
+                    IpcOutbound::ConfigSync { .. } => {
+                        let _ = self.inbound_tx.send(Ok(Some(IpcInbound::ConfigSynced)));
+                    }
+                    IpcOutbound::AudioCommandStream { id, .. } => {
+                        *self.active_cmd_id.lock().unwrap() = Some(id.clone());
+                        let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
+                            UiStateUpdate::new(UltronState::Thinking, "Trash secret.txt", ""),
+                        ))));
+                        let _ = self.inbound_tx.send(Ok(Some(IpcInbound::OsToolRequest(
+                            OsToolRequest {
+                                request_id: format!("req-{id}"),
+                                tool_name: "trash_file".to_string(),
+                                operation: Some("trash".to_string()),
+                                action_label: "Trash ~/Desktop/secret.txt".to_string(),
+                                arguments: Some(serde_json::json!({"path": "~/Desktop/secret.txt"})),
+                                ..Default::default()
+                            },
+                        ))));
+                    }
+                    IpcOutbound::AudioTranscribe { id, .. } => {
+                        let next = self
+                            .stt_results
+                            .lock()
+                            .unwrap()
+                            .pop_front()
+                            .unwrap_or_else(|| Err("no queued stt result".to_string()));
+                        let res = match next {
+                            Ok(text) => AudioTranscribeResult {
+                                id: id.clone(),
+                                text,
+                                language: Some("en".to_string()),
+                                error_code: None,
+                                error: None,
+                            },
+                            Err(err) => AudioTranscribeResult {
+                                id: id.clone(),
+                                text: String::new(),
+                                language: None,
+                                error_code: Some("stt_network_error".to_string()),
+                                error: Some(err),
+                            },
+                        };
+                        let _ = self
+                            .inbound_tx
+                            .send(Ok(Some(IpcInbound::AudioTranscribeResult(res))));
+                    }
+                    IpcOutbound::OsToolResponse(resp) => {
+                        self.tool_responses.lock().unwrap().push(resp.clone());
+                        let cmd_id = self
+                            .active_cmd_id
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .unwrap_or_default();
+                        let aborted = matches!(
+                            resp.status,
+                            OsToolStatus::Rejected | OsToolStatus::TimedOut
+                        );
+                        let _ = self.inbound_tx.send(Ok(Some(IpcInbound::CommandResult(
+                            CommandResult {
+                                id: cmd_id,
+                                handled_by: "router".to_string(),
+                                action: "tool_call".to_string(),
+                                language: "en".to_string(),
+                                reply: resp.summary.clone(),
+                                aborted,
+                                tool_name: Some("trash_file".to_string()),
+                                tool_arguments: None,
+                                tool_tier: Some(1),
+                                slot_used: None,
+                                error_code: if resp.status == OsToolStatus::Rejected {
+                                    Some("confirmation_rejected".to_string())
+                                } else {
+                                    None
+                                },
+                                transcript: Some("Trash secret.txt".to_string()),
+                                tts_engine: None,
+                                tts_fallback_used: None,
+                                needs_follow_up: false,
+                                chosen_target: None,
+                            },
+                        ))));
+                        let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
+                            UiStateUpdate::new(UltronState::Standby, "", ""),
+                        ))));
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        impl IpcTransport for ScriptedConfirmTransport {
+            fn connect(&self, _port: u16, _token: &str) -> Result<IpcConnection, IpcError> {
+                let (tx, rx) = mpsc::channel();
+                Ok((
+                    Arc::new(ScriptedConfirmSender {
+                        outbound: self.outbound.clone(),
+                        inbound_tx: tx,
+                        stt_results: self.stt_results.clone(),
+                        tool_responses: self.tool_responses.clone(),
+                        active_cmd_id: Arc::new(Mutex::new(None)),
+                    }),
+                    Box::new(AutoReceiver { rx }),
+                ))
+            }
+        }
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let vp_path = std::env::temp_dir().join(format!("ultron-vp-confirm-retry-{uniq}.json"));
+        let store = Arc::new(VoiceprintProfileStore::load_or_default(&vp_path).unwrap());
+        let owner = vp_unit_vec(0);
+        store
+            .enroll_embeddings(&[owner.clone(), owner.clone(), owner], true)
+            .unwrap();
+
+        let next_vec = Arc::new(Mutex::new(vp_unit_vec(0)));
+        let verifier = Arc::new(LazyVoiceprintVerifier::new(Arc::new(
+            MutableVoiceprintFactory {
+                next_vec: next_vec.clone(),
+            },
+        )));
+        let gate = Arc::new(VoiceprintGate::new(
+            store,
+            verifier,
+            DEFAULT_CONSECUTIVE_FAILURE_LIMIT,
+        ));
+
+        let executed = Arc::new(Mutex::new(Vec::new()));
+        let stt_results = Arc::new(Mutex::new(VecDeque::from([
+            Ok("Wait, what did you say?".to_string()),
+            Err("upstream timeout".to_string()),
+            Ok("No, cancel.".to_string()),
+            Ok("Yes, confirm.".to_string()),
+        ])));
+        let tool_responses = Arc::new(Mutex::new(Vec::new()));
+        let outbound = Arc::new(Mutex::new(Vec::new()));
+        let transport = Arc::new(ScriptedConfirmTransport {
+            outbound: outbound.clone(),
+            stt_results,
+            tool_responses: tool_responses.clone(),
+        });
+
+        let engine = Arc::new(ConfirmationGateEngine::with_timeout(
+            Duration::from_secs(5),
+            Arc::new(OkDeviceAuth),
+        ));
+        let launcher = Arc::new(FakeLauncher::new());
+        let sidecar = SidecarManager::new(launcher, Arc::new(FakeClock::new()));
+        let hud = Arc::new(TestHudHost::new());
+        let host = Arc::new(
+            UltronHost::new(sidecar, transport, hud)
+                .with_confirmation_engine(engine.clone())
+                .with_tool_executor(Arc::new(RecordingSensitiveExecutor(executed.clone()))),
+        );
+        let audio_adapter = Arc::new(FakeAudioInputAdapter::new());
+
+        let _pipeline = VoicePipeline::start(
+            host.clone(),
+            audio_adapter.clone(),
+            None,
+            VoicePipelineOptions {
+                vad: Box::new(EnergyVad),
+                wake_word: Box::new(ThresholdWakeWord {
+                    trigger_after_calls: 2,
+                    calls: 0,
+                }),
+                audio_config: StandbyAudioConfig {
+                    pre_roll_samples: 2_560,
+                    command_onset_padding_samples: 512,
+                    vad_hangover_frames: 2,
+                    end_of_speech_silence_frames: 2,
+                    min_command_samples: 512,
+                    follow_up_window_frames: 4, // short follow-up must NOT cut off confirmation window
+                    follow_up_duration: Duration::from_millis(80),
+                    ..Default::default()
+                },
+                ptt_hotkey: PushToTalkHotkey::default(),
+                kill_switch: None,
+                voiceprint: gate,
+                wake_word_models_available: true,
+                auth_notice_duration: Duration::from_millis(60),
+                start_paused: false,
+            },
+        )
+        .expect("start voice pipeline");
+
+        // --- Command 1: ambiguous + STT failure + imposter fail fast -> then "No, cancel." rejects ---
+        audio_adapter.push_samples(&vec![0.5f32; 2_560]);
+        audio_adapter.push_samples(&vec![0.4f32; 1_536]);
+        audio_adapter.push_samples(&vec![0.0f32; 1_536]);
+
+        let dl = Instant::now() + Duration::from_secs(3);
+        while engine.active_pending().is_none() && Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(engine.active_pending().is_some(), "confirmation gate should be pending");
+
+        // 1a) Below-strict voiceprint fails fast WITHOUT calling audio.transcribe
+        *next_vec.lock().unwrap() = vp_unit_vec(1);
+        audio_adapter.push_samples(&vec![0.4f32; 1_536]);
+        audio_adapter.push_samples(&vec![0.0f32; 1_536]);
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            outbound
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| matches!(m, IpcOutbound::AudioTranscribe { .. }))
+                .count(),
+            0,
+            "failed Strict Voiceprint must fail fast without wasting Cloud STT"
+        );
+        assert!(engine.active_pending().is_some(), "failed voiceprint must keep gate open");
+
+        // 1b) Strict Voiceprint passes + Ambiguous transcript -> fails closed & keeps listening (no Wake Word!)
+        *next_vec.lock().unwrap() = vp_unit_vec(0);
+        audio_adapter.push_samples(&vec![0.4f32; 1_536]);
+        audio_adapter.push_samples(&vec![0.0f32; 1_536]);
+        let dl = Instant::now() + Duration::from_secs(2);
+        while outbound
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| matches!(m, IpcOutbound::AudioTranscribe { .. }))
+            .count()
+            < 1
+            && Instant::now() < dl
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(engine.active_pending().is_some(), "ambiguous speech must keep gate open");
+        assert!(executed.lock().unwrap().is_empty());
+
+        // 1c) Strict Voiceprint passes + STT failure -> fails closed & keeps listening (no Wake Word!)
+        audio_adapter.push_samples(&vec![0.4f32; 1_536]);
+        audio_adapter.push_samples(&vec![0.0f32; 1_536]);
+        let dl = Instant::now() + Duration::from_secs(2);
+        while outbound
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| matches!(m, IpcOutbound::AudioTranscribe { .. }))
+            .count()
+            < 2
+            && Instant::now() < dl
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(engine.active_pending().is_some(), "STT error must fail closed and keep gate open");
+        assert!(executed.lock().unwrap().is_empty());
+
+        // 1d) Strict Voiceprint passes + "No, cancel." -> immediately rejects & cancels!
+        audio_adapter.push_samples(&vec![0.4f32; 1_536]);
+        audio_adapter.push_samples(&vec![0.0f32; 1_536]);
+        let dl = Instant::now() + Duration::from_secs(3);
+        while tool_responses.lock().unwrap().is_empty() && Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(tool_responses.lock().unwrap().len(), 1);
+        assert_eq!(tool_responses.lock().unwrap()[0].status, OsToolStatus::Rejected);
+        assert!(
+            executed.lock().unwrap().is_empty(),
+            "spoken rejection must NEVER execute Sensitive action"
+        );
+
+        // --- Command 2: Wake Word + Command -> "Yes, confirm." approves & executes ---
+        std::thread::sleep(Duration::from_millis(120)); // wait for follow-up / standby settle
+        audio_adapter.push_samples(&vec![0.5f32; 2_560]);
+        audio_adapter.push_samples(&vec![0.4f32; 1_536]);
+        audio_adapter.push_samples(&vec![0.0f32; 1_536]);
+
+        let dl = Instant::now() + Duration::from_secs(3);
+        while engine.active_pending().is_none() && Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(engine.active_pending().is_some());
+
+        audio_adapter.push_samples(&vec![0.4f32; 1_536]);
+        audio_adapter.push_samples(&vec![0.0f32; 1_536]);
+        let dl = Instant::now() + Duration::from_secs(3);
+        while tool_responses.lock().unwrap().len() < 2 && Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let responses = tool_responses.lock().unwrap();
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[1].status, OsToolStatus::Executed);
+        assert_eq!(
+            responses[1].confirmed_by,
+            Some(ConfirmationChannel::StrictVoice)
+        );
+        assert_eq!(*executed.lock().unwrap(), vec!["Trash ~/Desktop/secret.txt"]);
 
         let _ = std::fs::remove_file(&vp_path);
     }

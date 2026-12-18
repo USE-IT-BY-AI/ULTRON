@@ -256,6 +256,10 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                     "type": "string",
                     "description": "Filename or Spotlight search query.",
                 },
+                "path": {
+                    "type": "string",
+                    "description": "Exact matched file path when targeting a specific disambiguated search result.",
+                },
                 "scope_dir": {"type": "string"},
                 "file_type": {"type": "string"},
                 "by_name": {"type": "boolean"},
@@ -644,6 +648,10 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                 "cc": {"type": "string"},
                 "bcc": {"type": "string"},
                 "query": {"type": "string"},
+                "message_id": {
+                    "type": "string",
+                    "description": "Unique Mail message ID when targeting a specific disambiguated email.",
+                },
                 "flag": {"type": "boolean"},
                 "read": {"type": "boolean"},
                 "limit": {"type": "integer"},
@@ -667,6 +675,10 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                     "description": "Operation: search_contacts, create_contact, delete_contact.",
                 },
                 "query": {"type": "string"},
+                "contact_id": {
+                    "type": "string",
+                    "description": "Unique contact identifier when deleting a specific disambiguated contact.",
+                },
                 "given_name": {"type": "string"},
                 "family_name": {"type": "string"},
                 "phone": {"type": "string"},

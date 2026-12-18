@@ -335,39 +335,35 @@ mod contacts_imp {
         })
     }
 
-    pub fn find_contact_by_id(contact_id: &str) -> Result<Option<ContactInfo>, OsToolError> {
+    fn fetch_contact_by_id(
+        store: &CNContactStore,
+        contact_id: &str,
+    ) -> Result<Option<Retained<CNContact>>, OsToolError> {
         let clean_id = contact_id.trim();
         if clean_id.is_empty() {
             return Err(OsToolError::InvalidInput(
                 "contact_id cannot be empty".to_string(),
             ));
         }
-        let store = unsafe { CNContactStore::new() };
-        ensure_authorized(&store)?;
+        ensure_authorized(store)?;
         let keys = fetch_keys();
         let ids = NSArray::from_retained_slice(&[NSString::from_str(clean_id)]);
         let pred = unsafe { CNContact::predicateForContactsWithIdentifiers(&ids) };
-        let matches = unsafe { store.unifiedContactsMatchingPredicate_keysToFetch_error(&pred, &keys) }
-            .map_err(|e| OsToolError::Execution(e.localizedDescription().to_string()))?;
-        Ok(matches.firstObject().map(|c| contact_to_info(&c)))
+        let matches =
+            unsafe { store.unifiedContactsMatchingPredicate_keysToFetch_error(&pred, &keys) }
+                .map_err(|e| OsToolError::Execution(e.localizedDescription().to_string()))?;
+        Ok(matches.firstObject())
+    }
+
+    pub fn find_contact_by_id(contact_id: &str) -> Result<Option<ContactInfo>, OsToolError> {
+        let store = unsafe { CNContactStore::new() };
+        Ok(fetch_contact_by_id(&store, contact_id)?.map(|c| contact_to_info(&c)))
     }
 
     pub fn delete_contact_by_id(contact_id: &str) -> Result<String, OsToolError> {
-        let clean_id = contact_id.trim();
-        if clean_id.is_empty() {
-            return Err(OsToolError::InvalidInput(
-                "contact_id is required to delete".to_string(),
-            ));
-        }
         let store = unsafe { CNContactStore::new() };
-        ensure_authorized(&store)?;
-        let keys = fetch_keys();
-        let ids = NSArray::from_retained_slice(&[NSString::from_str(clean_id)]);
-        let pred = unsafe { CNContact::predicateForContactsWithIdentifiers(&ids) };
-        let matches = unsafe { store.unifiedContactsMatchingPredicate_keysToFetch_error(&pred, &keys) }
-            .map_err(|e| OsToolError::Execution(e.localizedDescription().to_string()))?;
-        let target = matches.firstObject().ok_or_else(|| {
-            OsToolError::Execution(format!("no contact matched contact_id '{clean_id}'"))
+        let target = fetch_contact_by_id(&store, contact_id)?.ok_or_else(|| {
+            OsToolError::Execution(format!("no contact matched contact_id '{}'", contact_id.trim()))
         })?;
         let display_name = contact_to_info(&target).full_name;
         let mutable_contact: Retained<CNMutableContact> = unsafe { msg_send![&target, mutableCopy] };
@@ -420,6 +416,20 @@ pub fn validate_mail_message_id(raw: &str) -> Result<i64, OsToolError> {
     trimmed.parse::<i64>().map_err(|_| {
         OsToolError::InvalidInput(format!("invalid Mail message_id '{trimmed}'"))
     })
+}
+
+const MAIL_CLEAN_FIELD_HANDLER: &str = r#"
+on cleanField(txt)
+    set AppleScript's text item delimiters to {tab, return, linefeed}
+    set parts to text items of txt
+    set AppleScript's text item delimiters to " "
+    set joined to parts as string
+    set AppleScript's text item delimiters to ""
+    return joined
+end cleanField"#;
+
+fn mail_script_with_clean_field(body: &str) -> String {
+    format!("{body}\n{MAIL_CLEAN_FIELD_HANDLER}")
 }
 
 fn parse_mail_tab_rows(raw: &str) -> Vec<EmailSummary> {
@@ -616,7 +626,8 @@ impl CommunicationAdapter for MacOsCommunicationAdapter {
 
     fn list_unread_emails(&self, limit: usize) -> Result<Vec<EmailSummary>, OsToolError> {
         let max_items = limit.clamp(1, 25).to_string();
-        let script = r#"on run argv
+        let script = mail_script_with_clean_field(
+            r#"on run argv
 set maxCount to (item 1 of argv) as integer
 set outText to ""
 tell application "Mail"
@@ -632,16 +643,9 @@ tell application "Mail"
     end repeat
 end tell
 return outText
-end run
-on cleanField(txt)
-    set AppleScript's text item delimiters to {tab, return, linefeed}
-    set parts to text items of txt
-    set AppleScript's text item delimiters to " "
-    set joined to parts as string
-    set AppleScript's text item delimiters to ""
-    return joined
-end cleanField"#;
-        let out = run_osascript(script, &[&max_items], "list unread emails")?;
+end run"#,
+        );
+        let out = run_osascript(&script, &[&max_items], "list unread emails")?;
         Ok(parse_mail_tab_rows(&out))
     }
 
@@ -651,7 +655,8 @@ end cleanField"#;
             return Err(OsToolError::InvalidInput("search query cannot be empty".to_string()));
         }
         let max_items = limit.clamp(1, 25).to_string();
-        let script = r#"on run argv
+        let script = mail_script_with_clean_field(
+            r#"on run argv
 set qText to item 1 of argv
 set maxCount to (item 2 of argv) as integer
 set outText to ""
@@ -668,23 +673,17 @@ tell application "Mail"
     end repeat
 end tell
 return outText
-end run
-on cleanField(txt)
-    set AppleScript's text item delimiters to {tab, return, linefeed}
-    set parts to text items of txt
-    set AppleScript's text item delimiters to " "
-    set joined to parts as string
-    set AppleScript's text item delimiters to ""
-    return joined
-end cleanField"#;
-        let out = run_osascript(script, &[q, &max_items], "search emails")?;
+end run"#,
+        );
+        let out = run_osascript(&script, &[q, &max_items], "search emails")?;
         Ok(parse_mail_tab_rows(&out))
     }
 
     fn find_email_by_id(&self, message_id: &str) -> Result<Option<EmailSummary>, OsToolError> {
         let parsed_id = validate_mail_message_id(message_id)?;
         let id_arg = parsed_id.to_string();
-        let script = r#"on run argv
+        let script = mail_script_with_clean_field(
+            r#"on run argv
 set targetId to (item 1 of argv) as integer
 tell application "Mail"
     set matchedMsgs to (messages of inbox whose id is targetId)
@@ -696,16 +695,9 @@ tell application "Mail"
     set msgSubj to my cleanField((subject of msg) as string)
     return msgId & "\t" & msgSender & "\t" & msgDate & "\t" & msgSubj
 end tell
-end run
-on cleanField(txt)
-    set AppleScript's text item delimiters to {tab, return, linefeed}
-    set parts to text items of txt
-    set AppleScript's text item delimiters to " "
-    set joined to parts as string
-    set AppleScript's text item delimiters to ""
-    return joined
-end cleanField"#;
-        let out = run_osascript(script, &[&id_arg], "find email by id")?;
+end run"#,
+        );
+        let out = run_osascript(&script, &[&id_arg], "find email by id")?;
         Ok(parse_mail_tab_rows(&out).into_iter().next())
     }
 

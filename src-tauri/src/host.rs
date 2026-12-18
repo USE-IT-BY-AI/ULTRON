@@ -153,22 +153,31 @@ impl ConfirmationGate for NoopConfirmationGate {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct AmbiguousToolPayload {
+    pub summary: String,
+    pub is_safe: bool,
+    pub rankable: bool,
+    pub candidates: Vec<OsToolCandidate>,
+    pub question: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ToolExecutionOutcome {
     Executed(String),
-    Ambiguous {
-        summary: String,
-        is_safe: bool,
-        rankable: bool,
-        candidates: Vec<OsToolCandidate>,
-        question: Option<String>,
-    },
+    Ambiguous(AmbiguousToolPayload),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PreparedSensitiveTarget {
+    Ready { confirmation_label: String },
+    Ambiguous(AmbiguousToolPayload),
 }
 
 pub trait ToolExecutor: Send + Sync {
     fn prepare_sensitive_target(
         &self,
         _request: &OsToolRequest,
-    ) -> Result<Option<ToolExecutionOutcome>, String> {
+    ) -> Result<Option<PreparedSensitiveTarget>, String> {
         Ok(None)
     }
 
@@ -201,6 +210,14 @@ impl ConfirmationAnnouncer for NoopConfirmationAnnouncer {
 
 type PendingTranscribeWaiters =
     Arc<Mutex<HashMap<String, mpsc::Sender<Result<AudioTranscribeResult, HostError>>>>>;
+
+fn fail_pending_transcriptions(pending_map: &PendingTranscribeWaiters, err: &HostError) {
+    if let Ok(mut map) = pending_map.lock() {
+        for (_, tx) in map.drain() {
+            let _ = tx.send(Err(err.clone()));
+        }
+    }
+}
 
 struct DispatcherIpcReceiver {
     rx: mpsc::Receiver<Result<Option<IpcInbound>, IpcError>>,
@@ -1001,13 +1018,9 @@ impl UltronHost {
                     touch_id_verified,
                 )
             }
-            Ok(ToolExecutionOutcome::Ambiguous {
-                summary,
-                is_safe,
-                rankable,
-                candidates,
-                question,
-            }) => session.ambiguous_response(req, summary, is_safe, rankable, candidates, question),
+            Ok(ToolExecutionOutcome::Ambiguous(ambiguous)) => {
+                session.ambiguous_response(req, ambiguous)
+            }
             Err(err) => {
                 session.cancelled = true;
                 let completed = session.completed_label_localized(req.is_arabic());
@@ -1064,40 +1077,15 @@ impl UltronHost {
         let mut effective_label = req.action_label.clone();
         if let ActionRisk::Sensitive { category, reason } = classify_action_risk(&target) {
             if safety.category_locks.is_locked(category) {
-                session.cancelled = true;
-                let completed = session.completed_label_localized(ar);
-                let summary = if ar {
-                    format!(
-                        "هذه الفئة مقفلة ({}). ما اكتمل قبل التوقف: {completed}",
-                        category.label()
-                    )
-                } else {
-                    format!("{reason}. Completed before stopping: {completed}")
-                };
-                return Ok(session.response(
-                    req,
-                    OsToolStatus::CategoryLocked,
-                    summary,
-                    Some(category),
-                    None,
-                    None,
-                ));
+                return Ok(session.category_locked_response(req, category, &reason));
             }
             match self.tool_executor().prepare_sensitive_target(req) {
-                Ok(Some(ToolExecutionOutcome::Ambiguous {
-                    summary,
-                    is_safe,
-                    rankable,
-                    candidates,
-                    question,
-                })) => {
-                    return Ok(session.ambiguous_response(
-                        req, summary, is_safe, rankable, candidates, question,
-                    ));
+                Ok(Some(PreparedSensitiveTarget::Ambiguous(ambiguous))) => {
+                    return Ok(session.ambiguous_response(req, ambiguous));
                 }
-                Ok(Some(ToolExecutionOutcome::Executed(resolved_label))) => {
-                    if !resolved_label.trim().is_empty() {
-                        effective_label = resolved_label;
+                Ok(Some(PreparedSensitiveTarget::Ready { confirmation_label })) => {
+                    if !confirmation_label.trim().is_empty() {
+                        effective_label = confirmation_label;
                     }
                 }
                 Ok(None) => {}
@@ -1154,24 +1142,7 @@ impl UltronHost {
                 Ok(self.execute_allowed_tool(req, session, None, None))
             }
             GateOutcome::CategoryLocked { category, reason } => {
-                session.cancelled = true;
-                let completed = session.completed_label_localized(ar);
-                let summary = if ar {
-                    format!(
-                        "هذه الفئة مقفلة ({}). ما اكتمل قبل التوقف: {completed}",
-                        category.label()
-                    )
-                } else {
-                    format!("{reason}. Completed before stopping: {completed}")
-                };
-                Ok(session.response(
-                    req,
-                    OsToolStatus::CategoryLocked,
-                    summary,
-                    Some(category),
-                    None,
-                    None,
-                ))
+                Ok(session.category_locked_response(req, category, &reason))
             }
             GateOutcome::Confirmed {
                 channel,
@@ -1595,11 +1566,10 @@ impl UltronHost {
         if needs_connect {
             let (sender, mut receiver) = self.transport.connect(endpoint.port, &endpoint.token)?;
             self.pending_abort_acks.store(0, Ordering::SeqCst);
-            if let Ok(mut pending) = self.pending_transcriptions.lock() {
-                for (_, tx) in pending.drain() {
-                    let _ = tx.send(Err(HostError::Protocol("IPC reconnected".to_string())));
-                }
-            }
+            fail_pending_transcriptions(
+                &self.pending_transcriptions,
+                &HostError::Protocol("IPC reconnected".to_string()),
+            );
             let (session_tx, session_rx) = mpsc::channel();
             let pending_map = self.pending_transcriptions.clone();
             let reader = std::thread::Builder::new()
@@ -1619,22 +1589,20 @@ impl UltronHost {
                             }
                         }
                         Ok(None) => {
-                            if let Ok(mut map) = pending_map.lock() {
-                                for (_, tx) in map.drain() {
-                                    let _ = tx.send(Err(HostError::Protocol(
-                                        "sidecar closed during transcription".to_string(),
-                                    )));
-                                }
-                            }
+                            fail_pending_transcriptions(
+                                &pending_map,
+                                &HostError::Protocol(
+                                    "sidecar closed during transcription".to_string(),
+                                ),
+                            );
                             let _ = session_tx.send(Ok(None));
                             break;
                         }
                         Err(err) => {
-                            if let Ok(mut map) = pending_map.lock() {
-                                for (_, tx) in map.drain() {
-                                    let _ = tx.send(Err(HostError::Ipc(err.clone())));
-                                }
-                            }
+                            fail_pending_transcriptions(
+                                &pending_map,
+                                &HostError::Ipc(err.clone()),
+                            );
                             let _ = session_tx.send(Err(err));
                             break;
                         }
@@ -1665,11 +1633,10 @@ impl UltronHost {
 
     fn clear_session(&self) {
         self.pending_abort_acks.store(0, Ordering::SeqCst);
-        if let Ok(mut pending) = self.pending_transcriptions.lock() {
-            for (_, tx) in pending.drain() {
-                let _ = tx.send(Err(HostError::Protocol("IPC session cleared".to_string())));
-            }
-        }
+        fail_pending_transcriptions(
+            &self.pending_transcriptions,
+            &HostError::Protocol("IPC session cleared".to_string()),
+        );
         if let Ok(mut rev) = self.synced_config_revision.lock() {
             *rev = None;
         }
@@ -1760,27 +1727,50 @@ impl ToolSessionState {
         }
     }
 
+    fn category_locked_response(
+        &mut self,
+        req: &OsToolRequest,
+        category: crate::safety::CategoryLock,
+        reason: &str,
+    ) -> OsToolResponse {
+        self.cancelled = true;
+        let ar = req.is_arabic();
+        let completed = self.completed_label_localized(ar);
+        let summary = if ar {
+            format!(
+                "هذه الفئة مقفلة ({}). ما اكتمل قبل التوقف: {completed}",
+                category.label()
+            )
+        } else {
+            format!("{reason}. Completed before stopping: {completed}")
+        };
+        self.response(
+            req,
+            OsToolStatus::CategoryLocked,
+            summary,
+            Some(category),
+            None,
+            None,
+        )
+    }
+
     fn ambiguous_response(
         &self,
         req: &OsToolRequest,
-        summary: String,
-        is_safe: bool,
-        rankable: bool,
-        candidates: Vec<OsToolCandidate>,
-        question: Option<String>,
+        payload: AmbiguousToolPayload,
     ) -> OsToolResponse {
         OsToolResponse {
             request_id: req.request_id.clone(),
             status: OsToolStatus::Ambiguous,
-            summary,
+            summary: payload.summary,
             completed_steps: self.completed_steps.clone(),
             category: None,
             confirmed_by: None,
             touch_id_verified: None,
-            is_safe: Some(is_safe),
-            rankable: Some(rankable),
-            candidates,
-            question,
+            is_safe: Some(payload.is_safe),
+            rankable: Some(payload.rankable),
+            candidates: payload.candidates,
+            question: payload.question,
         }
     }
 

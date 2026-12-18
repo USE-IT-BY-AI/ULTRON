@@ -1234,7 +1234,7 @@ mod tests {
     }
 
     #[test]
-    fn confirmation_window_remains_active_for_retries_across_utterances_and_full_duration() {
+    fn confirmation_window_remains_active_for_retries_across_phrases_and_full_duration() {
         let wake_calls = Arc::new(AtomicUsize::new(0));
         let mut machine = StandbyAudioMachine::new(
             StandbyAudioConfig {
@@ -1295,7 +1295,7 @@ mod tests {
         assert_eq!(
             machine.mode(),
             StandbyListeningMode::FollowUpWindow,
-            "confirmation window must stay active for retries after first utterance"
+            "confirmation window must stay active for retries after first spoken phrase"
         );
 
         // Attempt 2 (retry without wake word) -> CommandCaptured again!

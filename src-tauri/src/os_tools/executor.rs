@@ -21,11 +21,13 @@ use super::system::{
 use super::utilities::{MacOsUtilityAdapter, NotificationRequest, UtilityAdapter};
 use super::windows::{MacOsWindowManager, ScreenRect, SnapPreset, SpacesView, WindowManagerAdapter, WindowTarget};
 use super::{MainThreadRunner, ModifierKey, OsAction, OsExecutor, OsToolError, SimulatedKey};
-use crate::host::{ToolExecutionOutcome, ToolExecutor};
+use crate::host::{
+    AmbiguousToolPayload, PreparedSensitiveTarget, ToolExecutionOutcome, ToolExecutor,
+};
 use crate::ipc::{OsToolCandidate, OsToolRequest};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
@@ -487,13 +489,13 @@ impl Tier1ToolExecutor {
         }
         if matches.len() > 1 {
             let candidates = score_file_candidates(&matches, query);
-            return Ok(ToolExecutionOutcome::Ambiguous {
+            return Ok(ToolExecutionOutcome::Ambiguous(AmbiguousToolPayload {
                 summary: replies::search_matches(ar, &matches),
                 is_safe: true,
                 rankable: true,
                 candidates,
                 question: None,
-            });
+            }));
         }
         if Self::arg_bool(args, "reveal").unwrap_or(false) {
             let revealed = self.files.reveal_in_finder(&matches[0])?;
@@ -1674,29 +1676,6 @@ impl Tier1ToolExecutor {
                     format!("تم تحديث حالة رسالة البريد '{subj}'."),
                 ))
             }
-            "delete_email" => {
-                match self.resolve_delete_email_target(req, ar)? {
-                    Err(ambiguous) => {
-                        let summary = match ambiguous {
-                            ToolExecutionOutcome::Ambiguous { summary, .. } => summary,
-                            ToolExecutionOutcome::Executed(s) => s,
-                        };
-                        Err(OsToolError::Execution(summary))
-                    }
-                    Ok((email, needle)) => {
-                        let deleted = if let Some(ref msg_id) = email.message_id {
-                            self.communication.delete_email_by_id(msg_id)?
-                        } else {
-                            self.communication.delete_email(&needle)?
-                        };
-                        Ok(replies::msg(
-                            ar,
-                            format!("Deleted email '{deleted}'."),
-                            format!("تم حذف رسالة البريد '{deleted}'."),
-                        ))
-                    }
-                }
-            }
             "facetime_call" | "phone_call" | "call" => {
                 let to = recipient.ok_or_else(|| {
                     OsToolError::InvalidInput("recipient is required to place a call".to_string())
@@ -1753,25 +1732,6 @@ impl Tier1ToolExecutor {
                     format!("تم إنشاء جهة الاتصال '{}'.", created.full_name),
                 ))
             }
-            "delete_contact" => {
-                match self.resolve_delete_contact_target(req, ar)? {
-                    Err(ambiguous) => {
-                        let summary = match ambiguous {
-                            ToolExecutionOutcome::Ambiguous { summary, .. } => summary,
-                            ToolExecutionOutcome::Executed(s) => s,
-                        };
-                        Err(OsToolError::Execution(summary))
-                    }
-                    Ok(contact) => {
-                        let removed = self.communication.delete_contact_by_id(&contact.identifier)?;
-                        Ok(replies::msg(
-                            ar,
-                            format!("Deleted contact '{removed}'."),
-                            format!("تم حذف جهة الاتصال '{removed}'."),
-                        ))
-                    }
-                }
-            }
             other => Err(OsToolError::InvalidInput(format!(
                 "unsupported manage_contacts operation '{other}'"
             ))),
@@ -1786,7 +1746,7 @@ impl Tier1ToolExecutor {
         let op = req.effective_operation().unwrap_or_default().to_lowercase();
         if op == "delete_email" {
             return match self.resolve_delete_email_target(req, ar)? {
-                Err(ambiguous) => Ok(ambiguous),
+                Err(ambiguous) => Ok(ToolExecutionOutcome::Ambiguous(ambiguous)),
                 Ok((email, needle)) => {
                     let deleted = if let Some(ref msg_id) = email.message_id {
                         self.communication.delete_email_by_id(msg_id)?
@@ -1813,9 +1773,13 @@ impl Tier1ToolExecutor {
         let op = req.effective_operation().unwrap_or_default().to_lowercase();
         if op == "delete_contact" {
             return match self.resolve_delete_contact_target(req, ar)? {
-                Err(ambiguous) => Ok(ambiguous),
-                Ok(contact) => {
-                    let removed = self.communication.delete_contact_by_id(&contact.identifier)?;
+                Err(ambiguous) => Ok(ToolExecutionOutcome::Ambiguous(ambiguous)),
+                Ok((contact, explicit_id, query_used)) => {
+                    let removed = if explicit_id || !contact.identifier.trim().is_empty() {
+                        self.communication.delete_contact_by_id(&contact.identifier)?
+                    } else {
+                        self.communication.delete_contact(&query_used)?
+                    };
                     Ok(ToolExecutionOutcome::Executed(replies::msg(
                         ar,
                         format!("Deleted contact '{removed}'."),
@@ -1832,7 +1796,7 @@ impl Tier1ToolExecutor {
         &self,
         req: &OsToolRequest,
         ar: bool,
-    ) -> Result<Result<ContactInfo, ToolExecutionOutcome>, OsToolError> {
+    ) -> Result<Result<(ContactInfo, bool, String), AmbiguousToolPayload>, OsToolError> {
         let args = req.arguments.as_ref();
         if let Some(contact_id) = Self::arg_str(args, "contact_id") {
             let contact = self
@@ -1841,7 +1805,7 @@ impl Tier1ToolExecutor {
                 .ok_or_else(|| {
                     OsToolError::Execution(format!("no contact matched contact_id '{contact_id}'"))
                 })?;
-            return Ok(Ok(contact));
+            return Ok(Ok((contact, true, contact_id.to_string())));
         }
 
         let q = Self::arg_str(args, "query")
@@ -1854,7 +1818,11 @@ impl Tier1ToolExecutor {
             return Err(OsToolError::Execution(format!("no contact matched '{q}'")));
         }
         if matches.len() == 1 {
-            return Ok(Ok(matches.into_iter().next().unwrap()));
+            return Ok(Ok((
+                matches.into_iter().next().unwrap(),
+                false,
+                q.to_string(),
+            )));
         }
 
         let candidates: Vec<OsToolCandidate> = matches
@@ -1887,7 +1855,7 @@ impl Tier1ToolExecutor {
         } else {
             format!("Multiple contacts ({}) matched '{q}'.", matches.len())
         };
-        Ok(Err(ToolExecutionOutcome::Ambiguous {
+        Ok(Err(AmbiguousToolPayload {
             summary,
             is_safe: false,
             rankable: false,
@@ -1900,7 +1868,7 @@ impl Tier1ToolExecutor {
         &self,
         req: &OsToolRequest,
         ar: bool,
-    ) -> Result<Result<(EmailSummary, String), ToolExecutionOutcome>, OsToolError> {
+    ) -> Result<Result<(EmailSummary, String), AmbiguousToolPayload>, OsToolError> {
         let args = req.arguments.as_ref();
         if let Some(message_id) = Self::arg_str(args, "message_id") {
             let email = self
@@ -1972,7 +1940,7 @@ impl Tier1ToolExecutor {
         } else {
             format!("Multiple emails ({}) matched '{needle}'.", matches.len())
         };
-        Ok(Err(ToolExecutionOutcome::Ambiguous {
+        Ok(Err(AmbiguousToolPayload {
             summary,
             is_safe: false,
             rankable: false,
@@ -2108,7 +2076,7 @@ impl ToolExecutor for Tier1ToolExecutor {
     fn prepare_sensitive_target(
         &self,
         request: &OsToolRequest,
-    ) -> Result<Option<ToolExecutionOutcome>, String> {
+    ) -> Result<Option<PreparedSensitiveTarget>, String> {
         let ar = request.is_arabic();
         let tool_lower = request.tool_name.trim().to_lowercase();
         let op = request.effective_operation().unwrap_or_default().to_lowercase();
@@ -2118,15 +2086,15 @@ impl ToolExecutor for Tier1ToolExecutor {
                     .resolve_delete_contact_target(request, ar)
                     .map_err(|e| replies::format_error(ar, e))?
                 {
-                    Err(ambiguous) => Ok(Some(ambiguous)),
-                    Ok(contact) => {
+                    Err(ambiguous) => Ok(Some(PreparedSensitiveTarget::Ambiguous(ambiguous))),
+                    Ok((contact, _, _)) => {
                         let label = contact_candidate_label(&contact);
-                        let summary = if ar {
+                        let confirmation_label = if ar {
                             format!("حذف جهة الاتصال {label}")
                         } else {
                             format!("Delete contact {label}")
                         };
-                        Ok(Some(ToolExecutionOutcome::Executed(summary)))
+                        Ok(Some(PreparedSensitiveTarget::Ready { confirmation_label }))
                     }
                 }
             }
@@ -2135,15 +2103,15 @@ impl ToolExecutor for Tier1ToolExecutor {
                     .resolve_delete_email_target(request, ar)
                     .map_err(|e| replies::format_error(ar, e))?
                 {
-                    Err(ambiguous) => Ok(Some(ambiguous)),
+                    Err(ambiguous) => Ok(Some(PreparedSensitiveTarget::Ambiguous(ambiguous))),
                     Ok((email, _)) => {
                         let label = email_candidate_label(&email);
-                        let summary = if ar {
+                        let confirmation_label = if ar {
                             format!("حذف رسالة البريد {label}")
                         } else {
                             format!("Delete email {label}")
                         };
-                        Ok(Some(ToolExecutionOutcome::Executed(summary)))
+                        Ok(Some(PreparedSensitiveTarget::Ready { confirmation_label }))
                     }
                 }
             }
@@ -2211,7 +2179,7 @@ impl ToolExecutor for Tier1ToolExecutor {
     fn execute(&self, request: &OsToolRequest) -> Result<String, String> {
         match self.execute_outcome(request)? {
             ToolExecutionOutcome::Executed(summary) => Ok(summary),
-            ToolExecutionOutcome::Ambiguous { summary, .. } => Err(summary),
+            ToolExecutionOutcome::Ambiguous(ambiguous) => Err(ambiguous.summary),
         }
     }
 }
@@ -3682,13 +3650,13 @@ mod tests {
             .unwrap()
             .expect("ambiguous outcome");
         match c_ambig {
-            ToolExecutionOutcome::Ambiguous {
+            PreparedSensitiveTarget::Ambiguous(AmbiguousToolPayload {
                 is_safe,
                 rankable,
                 candidates,
                 question,
                 ..
-            } => {
+            }) => {
                 assert!(!is_safe);
                 assert!(!rankable);
                 assert_eq!(candidates.len(), 2);
@@ -3714,7 +3682,9 @@ mod tests {
         let label = exec.prepare_sensitive_target(&c_target_req).unwrap().unwrap();
         assert!(matches!(
             label,
-            ToolExecutionOutcome::Executed(ref s) if s.contains("Ahmed Hassan") && s.contains("ahmed.h@example.com")
+            PreparedSensitiveTarget::Ready { ref confirmation_label }
+                if confirmation_label.contains("Ahmed Hassan")
+                    && confirmation_label.contains("ahmed.h@example.com")
         ));
         let c_exec = exec.execute_outcome(&c_target_req).unwrap();
         assert!(matches!(c_exec, ToolExecutionOutcome::Executed(ref s) if s.contains("Ahmed Hassan")));
@@ -3743,13 +3713,13 @@ mod tests {
             .unwrap()
             .expect("ambiguous email outcome");
         match e_ambig_ar {
-            ToolExecutionOutcome::Ambiguous {
+            PreparedSensitiveTarget::Ambiguous(AmbiguousToolPayload {
                 is_safe,
                 rankable,
                 candidates,
                 question,
                 ..
-            } => {
+            }) => {
                 assert!(!is_safe);
                 assert!(!rankable);
                 assert_eq!(candidates.len(), 2);
@@ -3776,7 +3746,9 @@ mod tests {
         let e_label = exec.prepare_sensitive_target(&e_target_req).unwrap().unwrap();
         assert!(matches!(
             e_label,
-            ToolExecutionOutcome::Executed(ref s) if s.contains("Q4 Invoice") && s.contains("finance@globex.com")
+            PreparedSensitiveTarget::Ready { ref confirmation_label }
+                if confirmation_label.contains("Q4 Invoice")
+                    && confirmation_label.contains("finance@globex.com")
         ));
         let e_exec = exec.execute_outcome(&e_target_req).unwrap();
         assert!(matches!(e_exec, ToolExecutionOutcome::Executed(ref s) if s.contains("Q4 Invoice")));
@@ -3792,13 +3764,13 @@ mod tests {
             })
             .unwrap();
         match f_ambig {
-            ToolExecutionOutcome::Ambiguous {
+            ToolExecutionOutcome::Ambiguous(AmbiguousToolPayload {
                 is_safe,
                 rankable,
                 candidates,
                 question,
                 ..
-            } => {
+            }) => {
                 assert!(is_safe);
                 assert!(rankable);
                 assert!(question.is_none());

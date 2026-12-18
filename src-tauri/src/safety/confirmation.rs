@@ -931,8 +931,9 @@ pub fn classify_spoken_confirmation_intent(transcript: &str) -> SpokenConfirmati
         .to_lowercase()
         .chars()
         .map(|c| {
-            if c.is_alphanumeric() || c == '\'' {
-                c
+            let normalized = if c == '’' { '\'' } else { c };
+            if normalized.is_alphanumeric() || normalized == '\'' {
+                normalized
             } else {
                 ' '
             }
@@ -1694,6 +1695,10 @@ mod tests {
         );
         assert_eq!(
             classify_spoken_confirmation_intent("Do not do it."),
+            SpokenConfirmationIntent::Reject
+        );
+        assert_eq!(
+            classify_spoken_confirmation_intent("Don’t do it."),
             SpokenConfirmationIntent::Reject
         );
         assert_eq!(

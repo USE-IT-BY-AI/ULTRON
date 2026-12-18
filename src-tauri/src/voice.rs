@@ -110,11 +110,27 @@ fn listening_detail(trigger: CommandTrigger) -> &'static str {
     }
 }
 
+fn process_confirmation_audio(
+    host: &UltronHost,
+    action_id: &str,
+    buffer: &PostVadAudioBuffer,
+) {
+    if let Ok(pcm) = buffer.to_i16_samples() {
+        let _ = host.evaluate_voice_confirmation(action_id, &pcm);
+    }
+    if let Some((_, remaining)) = host.confirmation_engine().active_pending_with_remaining() {
+        let _ = host.ensure_confirmation_window(remaining);
+    }
+}
+
 fn enqueue_capture_start(
     host: &UltronHost,
     tx: &mpsc::Sender<VoiceDispatchJob>,
     trigger: CommandTrigger,
 ) {
+    if host.confirmation_engine().active_pending().is_some() {
+        return;
+    }
     let _ = host.interrupt_if_command_active();
     let _ = tx.send(VoiceDispatchJob::BeginListeningAndPrewarm(trigger));
 }
@@ -257,15 +273,7 @@ impl VoicePipeline {
                             action_id,
                             buffer,
                         } => {
-                            if let Ok(pcm) = buffer.to_i16_samples() {
-                                let _ = confirm_host.evaluate_voice_confirmation(&action_id, &pcm);
-                            }
-                            if let Some((_, remaining)) = confirm_host
-                                .confirmation_engine()
-                                .active_pending_with_remaining()
-                            {
-                                let _ = confirm_host.ensure_confirmation_window(remaining);
-                            }
+                            process_confirmation_audio(&confirm_host, &action_id, &buffer);
                         }
                         VoiceConfirmJob::EnsureWindow(remaining) => {
                             let _ = confirm_host.ensure_confirmation_window(remaining);
@@ -292,16 +300,11 @@ impl VoicePipeline {
                         VoiceDispatchJob::HandleCapturedCommand { mut buffer, trigger } => {
                             if let Some(pending) = dispatch_host.confirmation_engine().active_pending()
                             {
-                                if let Ok(pcm) = buffer.to_i16_samples() {
-                                    let _ = dispatch_host
-                                        .evaluate_voice_confirmation(&pending.action_id, &pcm);
-                                }
-                                if let Some((_, remaining)) = dispatch_host
-                                    .confirmation_engine()
-                                    .active_pending_with_remaining()
-                                {
-                                    let _ = dispatch_host.ensure_confirmation_window(remaining);
-                                }
+                                process_confirmation_audio(
+                                    &dispatch_host,
+                                    &pending.action_id,
+                                    &buffer,
+                                );
                                 continue;
                             }
                             match trigger {

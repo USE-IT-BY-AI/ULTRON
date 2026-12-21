@@ -263,7 +263,7 @@ class _WsSession:
         if normalized_tool == "set_system_setting":
             raw_op = args.get("setting") or args.get("operation")
         elif normalized_tool == "media_control":
-            raw_op = args.get("action") or args.get("operation")
+            raw_op = args.get("operation") or args.get("action")
         else:
             raw_op = args.get("operation") or args.get("action") or args.get("setting")
         operation = str(raw_op) if raw_op is not None else None
@@ -319,8 +319,8 @@ class _WsSession:
             or args.get("query")
             or args.get("goal")
             or args.get("title")
-            or args.get("action")
             or args.get("operation")
+            or args.get("action")
             or ""
         )
         return f"{step.tool_name}({target})" if target else step.tool_name
@@ -520,7 +520,7 @@ class _WsSession:
                 handled_by="error",
                 action="error",
                 language=lang,
-                reply=BrainError("provider_error", "unexpected runtime failure").user_message(lang),
+                reply=BrainError("provider_error", "unexpected runtime failure").owner_message(lang),
                 aborted=False,
                 error_code="provider_error",
             )
@@ -844,6 +844,26 @@ class _WsSession:
             "deleted": deleted,
         }
 
+    def append_audit_payload(self, payload: dict[str, object]) -> dict[str, object]:
+        req_id = str(payload.get("id", ""))
+        raw_score = payload.get("voiceprint_score")
+        score = float(raw_score) if isinstance(raw_score, (int, float)) else None
+        try:
+            self._memory.append_audit_entry(
+                cmd_id=str(payload.get("cmd_id") or ""),
+                command_text=str(payload.get("command_text") or ""),
+                voiceprint_status=str(payload.get("voiceprint_status") or "unknown"),
+                voiceprint_score=score,
+                handled_by=str(payload.get("handled_by") or "host"),
+                action=str(payload.get("action") or "event"),
+                outcome=str(payload.get("outcome") or "success"),
+                reply_text=str(payload.get("reply_text") or ""),
+                error_code=_opt_str(payload, "error_code"),
+            )
+        except ValueError as exc:
+            return {"type": "audit.error", "id": req_id, "error": str(exc)}
+        return {"type": "audit.append_result", "id": req_id, "ok": True}
+
     async def _route_and_record_command(
         self,
         *,
@@ -1103,6 +1123,10 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
             if msg_type == "audit.purge":
                 await session.send_json(session.purge_audit_payload(payload))
+                continue
+
+            if msg_type == "audit.append":
+                await session.send_json(session.append_audit_payload(payload))
                 continue
 
             if msg_type == "security.abort":

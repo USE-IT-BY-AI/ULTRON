@@ -202,6 +202,10 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                 "centre",
                 "move_resize",
                 "tile_two_up",
+                "three_up",
+                "tile_three_up",
+                "corners",
+                "tile_corners",
                 "minimize",
                 "unminimize",
                 "close",
@@ -215,14 +219,15 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
         parameters={
             "type": "object",
             "properties": {
-                "action": {
+                "operation": {
                     "type": "string",
                     "description": (
-                        "Window action: list, focus, snap_left, snap_right, left_half, right_half, "
+                        "Window operation: list, focus, snap_left, snap_right, left_half, right_half, "
                         "top_half, bottom_half, top_left, top_right, bottom_left, bottom_right, "
-                        "maximize, center, move_resize, tile_two_up, minimize, unminimize, close, "
-                        "toggle_fullscreen, show_desktop, mission_control, app_expose, stage_manager, "
-                        "or send_keystroke (Sensitive)."
+                        "maximize, center, move_resize, tile_two_up, three_up, corners, "
+                        "click_menu_bar_item (Safe for nav, Sensitive for destructive labels), minimize, "
+                        "unminimize, close, toggle_fullscreen, show_desktop, mission_control, app_expose, "
+                        "stage_manager, or send_keystroke (Sensitive)."
                     ),
                 },
                 "app_name": {
@@ -230,6 +235,10 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                     "description": "Target application name if specified.",
                 },
                 "secondary_app_name": {"type": "string"},
+                "tertiary_app_name": {"type": "string"},
+                "quaternary_app_name": {"type": "string"},
+                "apps": {"type": "array", "items": {"type": "string"}},
+                "menu_path": {"type": "array", "items": {"type": "string"}},
                 "window_title": {"type": "string"},
                 "x": {"type": "number"},
                 "y": {"type": "number"},
@@ -240,7 +249,7 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                 "modifiers": {"type": "array", "items": {"type": "string"}},
                 "text": {"type": "string"},
             },
-            "required": ["action"],
+            "required": ["operation"],
         },
     ),
     ToolDefinition(
@@ -290,6 +299,8 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                 "compress",
                 "convert_image",
                 "convert_document",
+                "get_finder_selection",
+                "list_disks",
             }
         ),
         parameters={
@@ -298,10 +309,12 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                 "operation": {
                     "type": "string",
                     "description": (
-                        "Operation: metadata, open, reveal, create_folder, copy, move, rename, "
-                        "trash, empty_trash, compress, convert_image, convert_document."
+                        "Operation: metadata, open, reveal, get_finder_selection, list_disks, "
+                        "mount_disk (Sensitive), eject_disk (Sensitive), create_folder, copy, "
+                        "move, rename, trash, empty_trash, compress, convert_image, convert_document."
                     ),
                 },
+                "disk": {"type": "string"},
                 "path": {"type": "string"},
                 "source_path": {"type": "string"},
                 "source_paths": {"type": "array", "items": {"type": "string"}},
@@ -367,6 +380,7 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                 "wallpaper",
                 "dock",
                 "screen_saver",
+                "stop_screen_saver",
                 "focus",
                 "dnd",
                 "do_not_disturb",
@@ -391,7 +405,7 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                         "Setting or power action: lock_screen, display_sleep, sleep_computer, "
                         "restart, shutdown, logout, caffeinate_start, caffeinate_stop, battery, "
                         "low_power_mode, dark_mode, brightness, night_shift, true_tone, "
-                        "wallpaper, dock, screen_saver, focus, open_settings_pane, system_info, "
+                        "wallpaper, dock, screen_saver, stop_screen_saver, focus, open_settings_pane, system_info, "
                         "check_updates, time_machine_status, start_backup, stop_backup."
                     ),
                 },
@@ -467,7 +481,7 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
         ),
         tier=1,
         domain="media_capture",
-        primary_op_keys=("action", "operation", "setting"),
+        primary_op_keys=("operation", "action", "setting"),
         safe_operations=frozenset(
             {
                 "get_volume",
@@ -504,10 +518,10 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
         parameters={
             "type": "object",
             "properties": {
-                "action": {
+                "operation": {
                     "type": "string",
                     "description": (
-                        "Action: get_volume, set_volume, volume_up, volume_down, mute, unmute, "
+                        "Media operation: get_volume, set_volume, volume_up, volume_down, mute, unmute, "
                         "toggle_mute, mic_volume, list_audio_devices, switch_audio_device, "
                         "play_pause, play, pause, next_track, previous_track, now_playing, "
                         "music, spotify, apple_tv, say, play_sound, screenshot, "
@@ -520,7 +534,7 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                     "description": (
                         "Optional app subcommand (play, pause, next_track, previous_track, "
                         "now_playing, play_playlist [Music playlist name or Spotify URI]) "
-                        "when action is music, spotify, or apple_tv."
+                        "when operation is music, spotify, or apple_tv."
                     ),
                 },
                 "value": {"type": "string"},
@@ -541,7 +555,7 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                 "window_id": {"type": "integer"},
                 "kind": {"type": "string"},
             },
-            "required": ["action"],
+            "required": ["operation"],
         },
     ),
     ToolDefinition(
@@ -628,6 +642,8 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                 "open_mailto",
                 "flag_email",
                 "mark_read",
+                "archive_email",
+                "move_email",
             }
         ),
         parameters={
@@ -638,9 +654,12 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                     "description": (
                         "Operation: search_contacts, send_imessage, send_sms, open_chat, "
                         "list_unread_emails, search_emails, draft_email, send_email, "
-                        "flag_email, mark_read, delete_email, facetime_call, phone_call."
+                        "flag_email, mark_read, archive_email, move_email, delete_email, "
+                        "facetime_call, phone_call."
                     ),
                 },
+                "destination_mailbox": {"type": "string"},
+                "mailbox": {"type": "string"},
                 "channel": {"type": "string"},
                 "recipient": {"type": "string"},
                 "body": {"type": "string"},

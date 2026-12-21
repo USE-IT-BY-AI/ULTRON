@@ -2,7 +2,6 @@ import {
   buildDefaultSafetySettingsSnapshot,
   buildDefaultSnapshot,
   buildDefaultVoiceprintSnapshot,
-  hasConfiguredKey,
   listApiKeyProviders,
   listCategoryLocks,
   listProviders,
@@ -10,30 +9,27 @@ import {
   listTtsProviders,
   validateSafetySettings,
   validateSlot,
-  validateSlots,
   validateSpeech,
-} from "./lib/model.ts";
-import type {
-  ApiKeyProviderId,
-  ApiKeyProviderMetadata,
-  ByokSettingsSnapshot,
-  CategoryLockId,
-  CategoryLockMetadata,
-  CategoryLocksSnapshot,
-  LlmSlotConfig,
-  ProviderId,
-  ProviderMetadata,
-  SafetySettingsSnapshot,
-  SafetyValidationResult,
-  SlotValidationResult,
-  SttConfig,
-  SttProviderId,
-  SttProviderMetadata,
-  TtsConfig,
-  TtsProviderId,
-  TtsProviderMetadata,
-  VoiceprintSnapshot,
-  VoiceprintStatusId,
+  type ApiKeyProviderId,
+  type ApiKeyProviderMetadata,
+  type ByokSettingsSnapshot,
+  type CategoryLockId,
+  type CategoryLockMetadata,
+  type CategoryLocksSnapshot,
+  type LlmSlotConfig,
+  type ProviderId,
+  type ProviderMetadata,
+  type SafetySettingsSnapshot,
+  type SafetyValidationResult,
+  type SlotValidationResult,
+  type SttConfig,
+  type SttProviderId,
+  type SttProviderMetadata,
+  type TtsConfig,
+  type TtsProviderId,
+  type TtsProviderMetadata,
+  type VoiceprintSnapshot,
+  type VoiceprintStatusId,
 } from "./lib/model.ts";
 
 export type {
@@ -111,12 +107,23 @@ export function validateSlotConfig(slot: LlmSlotConfig): SlotValidationResult {
   return validateSlot(slot);
 }
 
-/** Validates both Fast/Router and Vision/Computer Use slot configurations. */
+/** Validates both Fast/Router and Vision/Computer Use slot configurations together. */
 export function validateDualSlots(
   fastRouter: LlmSlotConfig,
   visionComputerUse: LlmSlotConfig
 ): { valid: boolean; error: string | null } {
-  return validateSlots(fastRouter, visionComputerUse);
+  const fastCheck = validateSlot(fastRouter);
+  if (!fastCheck.valid) {
+    return { valid: false, error: `Fast / Router: ${fastCheck.error}` };
+  }
+  const visionCheck = validateSlot(visionComputerUse);
+  if (!visionCheck.valid) {
+    return {
+      valid: false,
+      error: `Vision / Computer Use: ${visionCheck.error}`,
+    };
+  }
+  return { valid: true, error: null };
 }
 
 /** Validates Cloud STT and offline/cloud TTS selections. */
@@ -124,7 +131,8 @@ export function validateSpeechConfig(
   stt: SttConfig,
   tts: TtsConfig
 ): { valid: boolean; error: string | null } {
-  return validateSpeech(stt, tts);
+  const check = validateSpeech(stt, tts);
+  return { valid: check.valid, error: check.error };
 }
 
 /** Returns true when a provider currently has an API key stored in the Keychain. */
@@ -132,5 +140,5 @@ export function isProviderKeyConfigured(
   snapshot: ByokSettingsSnapshot,
   provider: ApiKeyProviderId
 ): boolean {
-  return hasConfiguredKey(snapshot, provider);
+  return snapshot.configured_providers.includes(provider);
 }

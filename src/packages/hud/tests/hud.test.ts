@@ -359,4 +359,16 @@ export async function runHudTests(): Promise<void> {
     },
     "invokes respond_to_confirmation Tauri command"
   );
+
+  let rejectedBlank = false;
+  try {
+    await submitHudConfirmation(async () => true as never, "   ", true);
+  } catch {
+    rejectedBlank = true;
+  }
+  assertEqual(
+    rejectedBlank,
+    true,
+    "rejects empty confirmation actionId at the bridge seam"
+  );
 }

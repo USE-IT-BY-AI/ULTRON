@@ -91,7 +91,60 @@ pub trait CommunicationAdapter: Send + Sync {
             "delete_email_by_id is not implemented for this adapter".to_string(),
         ))
     }
+    fn archive_email(&self, subject_or_sender: &str) -> Result<String, OsToolError> {
+        let _ = subject_or_sender;
+        Err(OsToolError::Execution(
+            "archive_email is not implemented for this adapter".to_string(),
+        ))
+    }
+    fn archive_email_by_id(&self, message_id: &str) -> Result<String, OsToolError> {
+        let _ = message_id;
+        Err(OsToolError::Execution(
+            "archive_email_by_id is not implemented for this adapter".to_string(),
+        ))
+    }
+    fn move_email(
+        &self,
+        subject_or_sender: &str,
+        destination_mailbox: &str,
+    ) -> Result<String, OsToolError> {
+        let _ = (subject_or_sender, destination_mailbox);
+        Err(OsToolError::Execution(
+            "move_email is not implemented for this adapter".to_string(),
+        ))
+    }
+    fn move_email_by_id(
+        &self,
+        message_id: &str,
+        destination_mailbox: &str,
+    ) -> Result<String, OsToolError> {
+        let _ = (message_id, destination_mailbox);
+        Err(OsToolError::Execution(
+            "move_email_by_id is not implemented for this adapter".to_string(),
+        ))
+    }
     fn place_call(&self, recipient: &str, kind: CallKind) -> Result<String, OsToolError>;
+}
+
+pub fn validate_mailbox_name(raw: &str) -> Result<String, OsToolError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(OsToolError::InvalidInput(
+            "destination mailbox name cannot be empty or contain control characters".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn is_trash_mailbox_name(mailbox: &str) -> bool {
+    let lower = mailbox.trim().to_lowercase();
+    matches!(
+        lower.as_str(),
+        "trash" | "bin" | "deleted" | "deleted messages" | "deleted items" | "junk" | "spam"
+    ) || lower.contains("trash")
+        || lower.contains("deleted")
+        || lower.contains("سلة")
+        || lower.contains("المحذوفات")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -787,6 +840,114 @@ end run"#;
         run_osascript(script, &[&id_arg], "delete email by id")
     }
 
+    fn archive_email(&self, subject_or_sender: &str) -> Result<String, OsToolError> {
+        let needle = subject_or_sender.trim();
+        if needle.is_empty() {
+            return Err(OsToolError::InvalidInput(
+                "subject_or_sender or message_id is required to archive email".to_string(),
+            ));
+        }
+        let script = r#"on run argv
+set qText to item 1 of argv
+tell application "Mail"
+    set matchedMsgs to (messages of inbox whose subject contains qText or sender contains qText)
+    set matchCount to count of matchedMsgs
+    if matchCount is 0 then error "no email matched " & qText
+    if matchCount > 1 then error "multiple emails matched " & qText & "; message_id is required"
+    set targetMsg to item 1 of matchedMsgs
+    set subj to subject of targetMsg
+    if exists mailbox "Archive" then
+        move targetMsg to mailbox "Archive"
+    else
+        error "Mail Archive mailbox not found"
+    end if
+    return subj
+end tell
+end run"#;
+        run_osascript(script, &[needle], "archive email")
+    }
+
+    fn archive_email_by_id(&self, message_id: &str) -> Result<String, OsToolError> {
+        let parsed_id = validate_mail_message_id(message_id)?;
+        let id_arg = parsed_id.to_string();
+        let script = r#"on run argv
+set targetId to (item 1 of argv) as integer
+tell application "Mail"
+    set matchedMsgs to (messages of inbox whose id is targetId)
+    if (count of matchedMsgs) is 0 then error "no email matched message_id " & (targetId as string)
+    set targetMsg to item 1 of matchedMsgs
+    set subj to subject of targetMsg
+    if exists mailbox "Archive" then
+        move targetMsg to mailbox "Archive"
+    else
+        error "Mail Archive mailbox not found"
+    end if
+    return subj
+end tell
+end run"#;
+        run_osascript(script, &[&id_arg], "archive email by id")
+    }
+
+    fn move_email(
+        &self,
+        subject_or_sender: &str,
+        destination_mailbox: &str,
+    ) -> Result<String, OsToolError> {
+        let needle = subject_or_sender.trim();
+        if needle.is_empty() {
+            return Err(OsToolError::InvalidInput(
+                "subject_or_sender or message_id is required to move email".to_string(),
+            ));
+        }
+        let dest = validate_mailbox_name(destination_mailbox)?;
+        let script = r#"on run argv
+set qText to item 1 of argv
+set destName to item 2 of argv
+tell application "Mail"
+    set matchedMsgs to (messages of inbox whose subject contains qText or sender contains qText)
+    set matchCount to count of matchedMsgs
+    if matchCount is 0 then error "no email matched " & qText
+    if matchCount > 1 then error "multiple emails matched " & qText & "; message_id is required"
+    set targetMsg to item 1 of matchedMsgs
+    set subj to subject of targetMsg
+    if exists mailbox destName then
+        move targetMsg to mailbox destName
+    else
+        error "Mail mailbox not found: " & destName
+    end if
+    return subj
+end tell
+end run"#;
+        run_osascript(script, &[needle, &dest], "move email")
+    }
+
+    fn move_email_by_id(
+        &self,
+        message_id: &str,
+        destination_mailbox: &str,
+    ) -> Result<String, OsToolError> {
+        let parsed_id = validate_mail_message_id(message_id)?;
+        let dest = validate_mailbox_name(destination_mailbox)?;
+        let id_arg = parsed_id.to_string();
+        let script = r#"on run argv
+set targetId to (item 1 of argv) as integer
+set destName to item 2 of argv
+tell application "Mail"
+    set matchedMsgs to (messages of inbox whose id is targetId)
+    if (count of matchedMsgs) is 0 then error "no email matched message_id " & (targetId as string)
+    set targetMsg to item 1 of matchedMsgs
+    set subj to subject of targetMsg
+    if exists mailbox destName then
+        move targetMsg to mailbox destName
+    else
+        error "Mail mailbox not found: " & destName
+    end if
+    return subj
+end tell
+end run"#;
+        run_osascript(script, &[&id_arg, &dest], "move email by id")
+    }
+
     fn place_call(&self, recipient: &str, kind: CallKind) -> Result<String, OsToolError> {
         let url = build_call_url(recipient, kind)?;
         run_checked_command("/usr/bin/open", &["--", &url], "place call via URL scheme")?;
@@ -852,5 +1013,19 @@ mod tests {
         assert_eq!(validate_mail_message_id(" 4201 ").unwrap(), 4201);
         assert!(validate_mail_message_id("").is_err());
         assert!(validate_mail_message_id("4201; delete").is_err());
+    }
+
+    #[test]
+    fn mailbox_validation_and_trash_detection() {
+        assert_eq!(validate_mailbox_name("  Archive  ").unwrap(), "Archive");
+        assert!(validate_mailbox_name("   ").is_err());
+        assert!(validate_mailbox_name("Work\nDelete").is_err());
+
+        assert!(is_trash_mailbox_name("Trash"));
+        assert!(is_trash_mailbox_name("Deleted Items"));
+        assert!(is_trash_mailbox_name("Junk"));
+        assert!(is_trash_mailbox_name("سلة المهملات"));
+        assert!(!is_trash_mailbox_name("Archive"));
+        assert!(!is_trash_mailbox_name("Projects"));
     }
 }

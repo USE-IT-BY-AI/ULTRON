@@ -2882,6 +2882,36 @@ def test_tier1_tool_registry_schemas_and_safe_rankable_guards() -> None:
     assert '"create"' in confirmation_rs
     assert '"open_url"' in confirmation_rs
 
+    # GLOSSARY alignment: BrainError.owner_message + canonical `operation` param on manage_window & media_control
+    from app.brain.llm_client import BrainError
+
+    err = BrainError("not_configured", "missing")
+    assert not hasattr(err, "user_message")
+    assert "Settings" in err.owner_message("en")
+    assert "الإعدادات" in err.owner_message("ar")
+
+    win_tool = reg.get("manage_window")
+    media_tool = reg.get("media_control")
+    assert win_tool is not None and win_tool.parameters["required"] == ["operation"]
+    assert "operation" in win_tool.parameters["properties"]
+    assert "action" not in win_tool.parameters["properties"]
+    assert media_tool is not None and media_tool.parameters["required"] == ["operation"]
+    assert "operation" in media_tool.parameters["properties"]
+    assert "action" not in media_tool.parameters["properties"]
+    assert reg.is_safe_rankable("manage_window", {"operation": "snap_left"}) is True
+    assert reg.is_safe_rankable("manage_window", {"operation": "three_up"}) is True
+    assert reg.is_safe_rankable("manage_window", {"operation": "corners"}) is True
+    assert reg.is_safe_rankable("manage_window", {"operation": "click_menu_bar_item"}) is False
+    assert reg.is_safe_rankable("manage_files", {"operation": "get_finder_selection"}) is True
+    assert reg.is_safe_rankable("manage_files", {"operation": "list_disks"}) is True
+    assert reg.is_safe_rankable("manage_files", {"operation": "mount_disk", "disk": "disk4s1"}) is False
+    assert reg.is_safe_rankable("manage_files", {"operation": "eject_disk", "disk": "disk4s1"}) is False
+    assert reg.is_safe_rankable("set_system_setting", {"setting": "stop_screen_saver"}) is True
+    assert reg.is_safe_rankable("send_message", {"operation": "archive_email", "message_id": "42"}) is True
+    assert reg.is_safe_rankable("send_message", {"operation": "move_email", "message_id": "42", "destination_mailbox": "Projects"}) is True
+    assert reg.is_safe_rankable("media_control", {"operation": "play_pause"}) is True
+    assert reg.is_safe_rankable("media_control", {"operation": "record_screen"}) is False
+
 
 def test_ws_tier1_domains_language_strict_voice_clipboard_redaction_and_errors(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path

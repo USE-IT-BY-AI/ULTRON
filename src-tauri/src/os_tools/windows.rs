@@ -1,4 +1,6 @@
-use super::{run_checked_command, run_on_main_thread_sync, MainThreadRunner, OsToolError};
+use super::{
+    run_checked_command, run_on_main_thread_sync, run_osascript, MainThreadRunner, OsToolError,
+};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -206,6 +208,60 @@ pub fn select_display_for_window(
         .or(Some(first))
 }
 
+pub fn tile_layout_presets(layout: &str, app_count: usize) -> Result<Vec<SnapPreset>, OsToolError> {
+    let norm = layout.trim().to_lowercase().replace(['-', ' '], "_");
+    let available: &[SnapPreset] = match norm.as_str() {
+        "three_up" | "tile_three_up" => &[
+            SnapPreset::LeftHalf,
+            SnapPreset::TopRight,
+            SnapPreset::BottomRight,
+        ],
+        "corners" | "tile_corners" => &[
+            SnapPreset::TopLeft,
+            SnapPreset::TopRight,
+            SnapPreset::BottomLeft,
+            SnapPreset::BottomRight,
+        ],
+        other => {
+            return Err(OsToolError::InvalidInput(format!(
+                "unsupported tiling layout '{other}' (expected three_up or corners)"
+            )));
+        }
+    };
+    if app_count < 2 || app_count > available.len() {
+        return Err(OsToolError::InvalidInput(format!(
+            "layout '{norm}' requires between 2 and {} apps, got {app_count}",
+            available.len()
+        )));
+    }
+    Ok(available[..app_count].to_vec())
+}
+
+pub fn parse_menu_path(raw: Option<&str>, list: &[String]) -> Result<Vec<String>, OsToolError> {
+    let segments: Vec<String> = if !list.is_empty() {
+        list.iter().map(|s| s.trim().to_string()).collect()
+    } else if let Some(s) = raw {
+        s.split(['>', '→']).map(|p| p.trim().to_string()).collect()
+    } else {
+        Vec::new()
+    };
+    let filtered: Vec<String> = segments.into_iter().filter(|s| !s.is_empty()).collect();
+    if filtered.len() < 2 {
+        return Err(OsToolError::InvalidInput(
+            "menu_path requires at least 2 segments (e.g. ['File', 'Export'])".to_string(),
+        ));
+    }
+    if filtered
+        .iter()
+        .any(|s| s.chars().any(char::is_control))
+    {
+        return Err(OsToolError::InvalidInput(
+            "menu_path segments cannot contain control characters".to_string(),
+        ));
+    }
+    Ok(filtered)
+}
+
 pub trait WindowManagerAdapter: Send + Sync {
     fn list_windows(&self, app_name: Option<&str>) -> Result<Vec<WindowInfo>, OsToolError>;
     fn focus_window(&self, target: &WindowTarget) -> Result<String, OsToolError>;
@@ -224,6 +280,30 @@ pub trait WindowManagerAdapter: Send + Sync {
         primary_app: &str,
         secondary_app: &str,
     ) -> Result<(String, String), OsToolError>;
+    fn tile_layout(&self, layout: &str, apps: &[String]) -> Result<Vec<String>, OsToolError> {
+        let presets = tile_layout_presets(layout, apps.len())?;
+        let mut tiled = Vec::with_capacity(presets.len());
+        for (app, preset) in apps.iter().zip(presets) {
+            tiled.push(self.snap_window(
+                &WindowTarget {
+                    app_name: Some(app.clone()),
+                    window_title: None,
+                },
+                preset,
+            )?);
+        }
+        Ok(tiled)
+    }
+    fn click_menu_bar_item(
+        &self,
+        app_name: Option<&str>,
+        menu_path: &[String],
+    ) -> Result<String, OsToolError> {
+        let _ = (app_name, menu_path);
+        Err(OsToolError::Execution(
+            "click_menu_bar_item is not implemented for this adapter".to_string(),
+        ))
+    }
     fn set_minimized(
         &self,
         target: &WindowTarget,
@@ -795,6 +875,111 @@ mod imp {
         )?;
         Ok((left, right))
     }
+
+    fn ax_children(el: &AXUIElement) -> Vec<CFRetained<AXUIElement>> {
+        let mut out = Vec::new();
+        let Ok(cf) = ax_copy_attribute(el, "AXChildren") else {
+            return out;
+        };
+        let Some(arr) = cf.downcast_ref::<CFArray>() else {
+            return out;
+        };
+        for idx in 0..arr.len() {
+            let raw = unsafe { arr.as_opaque().value_at_index(idx as CFIndex) };
+            if raw.is_null() {
+                continue;
+            }
+            if let Some(child) = (unsafe { &*(raw as *const CFType) }).downcast_ref::<AXUIElement>()
+            {
+                out.push(unsafe { CFRetained::retain(NonNull::from(child)) });
+            }
+        }
+        out
+    }
+
+    fn find_menu_child(parent: &AXUIElement, title: &str) -> Option<CFRetained<AXUIElement>> {
+        let target = title.trim().to_lowercase();
+        ax_children(parent).into_iter().find(|child| {
+            ax_window_title(child).trim().to_lowercase() == target
+        })
+    }
+
+    fn click_menu_bar_item_ax(app_name: Option<&str>, menu_path: &[String]) -> Result<String, OsToolError> {
+        require_accessibility_trusted()?;
+        let app = resolve_target_running_app(app_name)?;
+        let pid = app.processIdentifier();
+        let app_label = app
+            .localizedName()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("pid {pid}"));
+        let ax_app = unsafe { AXUIElement::new_application(pid) };
+        let _ = unsafe { ax_app.set_messaging_timeout(AX_TIMEOUT_SECS) };
+
+        let menu_bar_cf = ax_copy_attribute(&ax_app, "AXMenuBar")
+            .map_err(|err| OsToolError::Execution(format!("AXMenuBar unavailable for {app_label}: {err:?}")))?;
+        let menu_bar = menu_bar_cf
+            .downcast_ref::<AXUIElement>()
+            .ok_or_else(|| OsToolError::Execution("AXMenuBar is not an AXUIElement".to_string()))?;
+
+        let mut current = find_menu_child(menu_bar, &menu_path[0]).ok_or_else(|| {
+            OsToolError::Execution(format!(
+                "menu bar item '{}' not found in {app_label}",
+                menu_path[0]
+            ))
+        })?;
+
+        for segment in &menu_path[1..] {
+            let children = ax_children(&current);
+            let container = children
+                .into_iter()
+                .next()
+                .ok_or_else(|| OsToolError::Execution(format!("submenu missing while navigating to '{segment}'")))?;
+            current = find_menu_child(&container, segment).ok_or_else(|| {
+                OsToolError::Execution(format!("menu item '{segment}' not found in {app_label}"))
+            })?;
+        }
+
+        ax_perform(&current, "AXPress")?;
+        Ok(app_label)
+    }
+
+    pub fn click_menu_bar_item(
+        app_name: Option<&str>,
+        menu_path: &[String],
+    ) -> Result<String, OsToolError> {
+        if let Ok(app_label) = click_menu_bar_item_ax(app_name, menu_path) {
+            return Ok(app_label);
+        }
+        let target_app = app_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                OsToolError::Execution(
+                    "AX menu bar click failed and no app_name was provided for AppleScript fallback"
+                        .to_string(),
+                )
+            })?;
+        let mut argv: Vec<&str> = Vec::with_capacity(menu_path.len() + 1);
+        argv.push(target_app);
+        for seg in menu_path {
+            argv.push(seg.as_str());
+        }
+        let script = r#"on run argv
+set procName to item 1 of argv
+tell application "System Events"
+    tell process procName
+        set curItem to menu bar item (item 2 of argv) of menu bar 1
+        repeat with idx from 3 to (count of argv)
+            set segName to item idx of argv
+            set curItem to menu item segName of menu 1 of curItem
+        end repeat
+        click curItem
+    end tell
+end tell
+return procName
+end run"#;
+        run_osascript(script, &argv, "click menu bar item via System Events")
+    }
 }
 
 impl WindowManagerAdapter for MacOsWindowManager {
@@ -949,6 +1134,31 @@ impl WindowManagerAdapter for MacOsWindowManager {
             "Window management is only supported on macOS".to_string(),
         ))
     }
+
+    #[cfg(target_os = "macos")]
+    fn click_menu_bar_item(
+        &self,
+        app_name: Option<&str>,
+        menu_path: &[String],
+    ) -> Result<String, OsToolError> {
+        if menu_path.len() < 2 {
+            return Err(OsToolError::InvalidInput(
+                "menu_path requires at least 2 segments".to_string(),
+            ));
+        }
+        imp::click_menu_bar_item(app_name, menu_path)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn click_menu_bar_item(
+        &self,
+        _app_name: Option<&str>,
+        _menu_path: &[String],
+    ) -> Result<String, OsToolError> {
+        Err(OsToolError::Execution(
+            "Window management is only supported on macOS".to_string(),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -1070,5 +1280,40 @@ mod tests {
             assert_eq!(runner.0.load(Ordering::SeqCst), 1);
         }
         let _ = windows.len();
+    }
+
+    #[test]
+    fn tile_layout_presets_and_menu_path_validation() {
+        assert_eq!(
+            tile_layout_presets("three_up", 3).unwrap(),
+            vec![
+                SnapPreset::LeftHalf,
+                SnapPreset::TopRight,
+                SnapPreset::BottomRight
+            ]
+        );
+        assert_eq!(
+            tile_layout_presets("corners", 4).unwrap(),
+            vec![
+                SnapPreset::TopLeft,
+                SnapPreset::TopRight,
+                SnapPreset::BottomLeft,
+                SnapPreset::BottomRight
+            ]
+        );
+        assert!(tile_layout_presets("three_up", 1).is_err());
+        assert!(tile_layout_presets("three_up", 4).is_err());
+        assert!(tile_layout_presets("hex", 2).is_err());
+
+        assert_eq!(
+            parse_menu_path(Some("File > Export"), &[]).unwrap(),
+            vec!["File", "Export"]
+        );
+        assert_eq!(
+            parse_menu_path(None, &[" File ".into(), "Export As PDF…".into()]).unwrap(),
+            vec!["File", "Export As PDF…"]
+        );
+        assert!(parse_menu_path(Some("File"), &[]).is_err());
+        assert!(parse_menu_path(None, &["File".into(), "Bad\0Item".into()]).is_err());
     }
 }

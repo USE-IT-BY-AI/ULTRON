@@ -15,7 +15,7 @@ use crate::host::{AbortReason, ConfirmationAnnouncer, UltronHost};
 use crate::hud::TauriHudHost;
 use crate::ipc::{TungsteniteIpcTransport, UiStateUpdate};
 use crate::keychain::{KeychainStore, MacOsKeychainAdapter};
-use crate::os_tools::executor::Tier1ToolExecutor;
+use crate::os_tools::executor::NativeOsToolExecutor;
 use crate::os_tools::{EnigoSimulatorFactory, MainThreadRunner, OsExecutor};
 #[cfg(target_os = "macos")]
 use crate::safety::cgevent_tap::MacOsCgEventTapHandle;
@@ -399,7 +399,7 @@ pub fn run() {
             ));
             let main_thread: Arc<dyn MainThreadRunner> =
                 Arc::new(TauriMainThreadRunner(app.handle().clone()));
-            let tier1_executor = Arc::new(Tier1ToolExecutor::macos_with_main_thread(
+            let tier1_executor = Arc::new(NativeOsToolExecutor::macos_with_main_thread(
                 Some(os_executor.clone()),
                 Some(main_thread),
             ));

@@ -386,13 +386,6 @@ export function validateSpeech(
   };
 }
 
-export function hasConfiguredKey(
-  snapshot: ByokSettingsSnapshot,
-  provider: ApiKeyProviderId
-): boolean {
-  return snapshot.configured_providers.includes(provider);
-}
-
 function sanitizeTrimmedString(raw: unknown, fallback: string): string {
   return typeof raw === "string" && raw.trim() ? raw.trim() : fallback;
 }

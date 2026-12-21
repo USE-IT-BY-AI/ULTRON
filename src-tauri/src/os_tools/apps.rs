@@ -1,4 +1,4 @@
-use super::{run_checked_command, OsToolError};
+use super::{run_checked_command, run_osascript, OsToolError};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
@@ -156,14 +156,6 @@ mod imp {
         let err_ctx = format!("could not launch '{target}'");
         run_checked_command("/usr/bin/open", &args, &err_ctx)?;
         Ok(())
-    }
-
-    pub fn run_osascript(script: &str, args: &[&str]) -> Result<String, OsToolError> {
-        let mut cmd_args = Vec::with_capacity(args.len() + 2);
-        cmd_args.push("-e");
-        cmd_args.push(script);
-        cmd_args.extend_from_slice(args);
-        run_checked_command("/usr/bin/osascript", &cmd_args, "AppleScript execution failed")
     }
 
     pub fn collect_installed_apps(query: Option<&str>) -> Result<Vec<String>, OsToolError> {
@@ -458,9 +450,10 @@ impl AppManagerAdapter for MacOsAppManager {
 
     #[cfg(target_os = "macos")]
     fn list_login_items(&self) -> Result<Vec<String>, OsToolError> {
-        let out = imp::run_osascript(
+        let out = run_osascript(
             r#"tell application "System Events" to get the name of every login item"#,
             &[],
+            "list login items",
         )?;
         if out.is_empty() {
             return Ok(Vec::new());
@@ -495,7 +488,7 @@ impl AppManagerAdapter for MacOsAppManager {
                 return name of last login item
             end tell
         end run"#;
-        imp::run_osascript(script, &[trimmed, hidden_flag])
+        run_osascript(script, &[trimmed, hidden_flag], "add login item")
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -518,7 +511,7 @@ impl AppManagerAdapter for MacOsAppManager {
             end tell
             return itemName
         end run"#;
-        imp::run_osascript(script, &[trimmed])
+        run_osascript(script, &[trimmed], "remove login item")
     }
 
     #[cfg(not(target_os = "macos"))]

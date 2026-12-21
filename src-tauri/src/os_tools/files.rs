@@ -1,4 +1,4 @@
-use super::{run_checked_command, OsToolError};
+use super::{run_checked_command, run_osascript, OsToolError};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -146,6 +146,33 @@ pub fn build_spotlight_predicate(query: &str, file_type: Option<&str>, by_name: 
     }
 }
 
+pub fn validate_disk_identifier(raw: &str) -> Result<String, OsToolError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(OsToolError::InvalidInput(
+            "disk identifier or volume name is invalid".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn parse_diskutil_list(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| {
+            line.starts_with("/dev/disk")
+                || line.contains("Apple_APFS")
+                || line.contains("Apple_HFS")
+                || line.contains("DOS_FAT")
+                || line.contains("ExFAT")
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 pub trait FileManagerAdapter: Send + Sync {
     fn search_files(
         &self,
@@ -181,6 +208,28 @@ pub trait FileManagerAdapter: Send + Sync {
         output_path: Option<&str>,
         overwrite: bool,
     ) -> Result<String, OsToolError>;
+    fn finder_selection(&self) -> Result<Vec<String>, OsToolError> {
+        Err(OsToolError::Execution(
+            "finder_selection is not implemented for this adapter".to_string(),
+        ))
+    }
+    fn list_disks(&self) -> Result<Vec<String>, OsToolError> {
+        Err(OsToolError::Execution(
+            "list_disks is not implemented for this adapter".to_string(),
+        ))
+    }
+    fn mount_disk(&self, disk: &str) -> Result<String, OsToolError> {
+        let _ = disk;
+        Err(OsToolError::Execution(
+            "mount_disk is not implemented for this adapter".to_string(),
+        ))
+    }
+    fn eject_disk(&self, disk: &str) -> Result<String, OsToolError> {
+        let _ = disk;
+        Err(OsToolError::Execution(
+            "eject_disk is not implemented for this adapter".to_string(),
+        ))
+    }
 }
 
 #[derive(Default)]
@@ -528,6 +577,42 @@ impl FileManagerAdapter for MacOsFileManager {
         )?;
         Ok(dst.display().to_string())
     }
+
+    fn finder_selection(&self) -> Result<Vec<String>, OsToolError> {
+        let script = r#"tell application "Finder"
+    set selItems to selection as alias list
+    set outPaths to {}
+    repeat with anItem in selItems
+        set end of outPaths to POSIX path of anItem
+    end repeat
+    set AppleScript's text item delimiters to linefeed
+    return outPaths as string
+end tell"#;
+        let out = run_osascript(script, &[], "get Finder selection")?;
+        Ok(out
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
+    fn list_disks(&self) -> Result<Vec<String>, OsToolError> {
+        let out = run_checked_command("/usr/sbin/diskutil", &["list"], "list disks")?;
+        Ok(parse_diskutil_list(&out))
+    }
+
+    fn mount_disk(&self, disk: &str) -> Result<String, OsToolError> {
+        let valid = validate_disk_identifier(disk)?;
+        run_checked_command("/usr/sbin/diskutil", &["mount", &valid], "mount disk")?;
+        Ok(valid)
+    }
+
+    fn eject_disk(&self, disk: &str) -> Result<String, OsToolError> {
+        let valid = validate_disk_identifier(disk)?;
+        run_checked_command("/usr/sbin/diskutil", &["eject", &valid], "eject disk")?;
+        Ok(valid)
+    }
 }
 
 #[cfg(test)]
@@ -641,5 +726,24 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diskutil_list_parsing_and_identifier_validation() {
+        let sample = "\
+/dev/disk0 (internal, physical):\n\
+   #:                       TYPE NAME                    SIZE       IDENTIFIER\n\
+   1:                Apple_APFS Container disk3         494.4 GB   disk0s2\n\
+/dev/disk4 (external, physical):\n\
+   1:                ExFAT USB_DRIVE                    32.0 GB    disk4s1\n";
+        let disks = parse_diskutil_list(sample);
+        assert_eq!(disks.len(), 4);
+        assert!(disks[0].starts_with("/dev/disk0"));
+        assert!(disks[3].contains("USB_DRIVE"));
+
+        assert_eq!(validate_disk_identifier(" disk4s1 ").unwrap(), "disk4s1");
+        assert!(validate_disk_identifier("").is_err());
+        assert!(validate_disk_identifier("-force").is_err());
+        assert!(validate_disk_identifier("disk4\0s1").is_err());
     }
 }

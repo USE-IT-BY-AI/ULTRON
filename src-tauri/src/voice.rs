@@ -944,7 +944,10 @@ mod tests {
                 }
                 IpcOutbound::CommandExecute { .. }
                 | IpcOutbound::OsToolResponse(_)
-                | IpcOutbound::AudioTranscribe { .. } => {}
+                | IpcOutbound::AudioTranscribe { .. }
+                | IpcOutbound::AuditQuery { .. }
+                | IpcOutbound::AuditPurge { .. }
+                | IpcOutbound::AuditAppend { .. } => {}
             }
             Ok(())
         }

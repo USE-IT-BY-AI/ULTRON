@@ -897,6 +897,13 @@ mod imp {
         out
     }
 
+    fn ax_role(el: &AXUIElement) -> String {
+        ax_copy_attribute(el, "AXRole")
+            .ok()
+            .and_then(|v| v.downcast_ref::<CFString>().map(|s| s.to_string()))
+            .unwrap_or_default()
+    }
+
     fn find_menu_child(parent: &AXUIElement, title: &str) -> Option<CFRetained<AXUIElement>> {
         let target = title.trim().to_lowercase();
         ax_children(parent).into_iter().find(|child| {
@@ -932,8 +939,12 @@ mod imp {
             let children = ax_children(&current);
             let container = children
                 .into_iter()
-                .next()
-                .ok_or_else(|| OsToolError::Execution(format!("submenu missing while navigating to '{segment}'")))?;
+                .find(|child| ax_role(child) == "AXMenu")
+                .ok_or_else(|| {
+                    OsToolError::Execution(format!(
+                        "AXMenu submenu missing while navigating to '{segment}'"
+                    ))
+                })?;
             current = find_menu_child(&container, segment).ok_or_else(|| {
                 OsToolError::Execution(format!("menu item '{segment}' not found in {app_label}"))
             })?;
@@ -947,17 +958,18 @@ mod imp {
         app_name: Option<&str>,
         menu_path: &[String],
     ) -> Result<String, OsToolError> {
-        if let Ok(app_label) = click_menu_bar_item_ax(app_name, menu_path) {
-            return Ok(app_label);
-        }
+        let primary_err = match click_menu_bar_item_ax(app_name, menu_path) {
+            Ok(app_label) => return Ok(app_label),
+            Err(err @ OsToolError::PermissionDenied(_)) => return Err(err),
+            Err(err) => err,
+        };
         let target_app = app_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
-                OsToolError::Execution(
-                    "AX menu bar click failed and no app_name was provided for AppleScript fallback"
-                        .to_string(),
-                )
+                OsToolError::Execution(format!(
+                    "{primary_err}; no app_name was provided for AppleScript fallback"
+                ))
             })?;
         let mut argv: Vec<&str> = Vec::with_capacity(menu_path.len() + 1);
         argv.push(target_app);
@@ -978,7 +990,13 @@ tell application "System Events"
 end tell
 return procName
 end run"#;
-        run_osascript(script, &argv, "click menu bar item via System Events")
+        run_osascript(script, &argv, "click menu bar item via System Events").map_err(
+            |fallback_err| {
+                OsToolError::Execution(format!(
+                    "{primary_err}; AppleScript fallback failed: {fallback_err}"
+                ))
+            },
+        )
     }
 }
 

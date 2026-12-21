@@ -25,10 +25,10 @@ import {
   type TtsConfig,
   type VoiceprintSnapshot,
 } from "./lib/model.ts";
-import {
-  invokeSettingsCommand,
-  type SettingsClient,
-  type SettingsInvokeFn,
+import type {
+  SettingsClient,
+  SettingsCommandName,
+  SettingsInvokeFn,
 } from "./lib/bridgeImpl.ts";
 
 export type { SettingsClient, SettingsInvokeFn };
@@ -52,11 +52,14 @@ function requireValid<T>(
 export function createSettingsClient(
   invokeFn: SettingsInvokeFn
 ): SettingsClient {
+  const invokeCommand = (
+    command: SettingsCommandName,
+    args?: Record<string, unknown>
+  ): Promise<unknown> => invokeFn(command, args);
+
   return {
     async getSettings() {
-      return sanitizeSnapshot(
-        await invokeSettingsCommand(invokeFn, "get_byok_settings")
-      );
+      return sanitizeSnapshot(await invokeCommand("get_byok_settings"));
     },
 
     async updateSlots(
@@ -75,7 +78,7 @@ export function createSettingsClient(
         "Invalid LLM slot configuration."
       );
       return sanitizeSnapshot(
-        await invokeSettingsCommand(invokeFn, "update_byok_slots", {
+        await invokeCommand("update_byok_slots", {
           fastRouter: validFast,
           visionComputerUse: validVision,
         })
@@ -95,7 +98,7 @@ export function createSettingsClient(
         "Invalid speech configuration."
       );
       return sanitizeSnapshot(
-        await invokeSettingsCommand(invokeFn, "update_speech_settings", {
+        await invokeCommand("update_speech_settings", {
           stt: validStt,
           tts: validTts,
         })
@@ -108,7 +111,7 @@ export function createSettingsClient(
         throw new Error("API key cannot be empty or whitespace.");
       }
       return sanitizeSnapshot(
-        await invokeSettingsCommand(invokeFn, "set_provider_api_key", {
+        await invokeCommand("set_provider_api_key", {
           provider,
           apiKey: trimmed,
         })
@@ -117,7 +120,7 @@ export function createSettingsClient(
 
     async removeProviderApiKey(provider: ApiKeyProviderId) {
       return sanitizeSnapshot(
-        await invokeSettingsCommand(invokeFn, "remove_provider_api_key", {
+        await invokeCommand("remove_provider_api_key", {
           provider,
         })
       );
@@ -125,37 +128,37 @@ export function createSettingsClient(
 
     async getVoiceprintStatus(): Promise<VoiceprintSnapshot> {
       return sanitizeVoiceprintSnapshot(
-        await invokeSettingsCommand(invokeFn, "get_voiceprint_status")
+        await invokeCommand("get_voiceprint_status")
       );
     },
 
     async recordVoiceprintPhrase(): Promise<VoiceprintSnapshot> {
       return sanitizeVoiceprintSnapshot(
-        await invokeSettingsCommand(invokeFn, "record_voiceprint_phrase")
+        await invokeCommand("record_voiceprint_phrase")
       );
     },
 
     async cancelVoiceprintEnrollment(): Promise<VoiceprintSnapshot> {
       return sanitizeVoiceprintSnapshot(
-        await invokeSettingsCommand(invokeFn, "cancel_voiceprint_enrollment")
+        await invokeCommand("cancel_voiceprint_enrollment")
       );
     },
 
     async skipVoiceprintEnrollment(): Promise<VoiceprintSnapshot> {
       return sanitizeVoiceprintSnapshot(
-        await invokeSettingsCommand(invokeFn, "skip_voiceprint_enrollment")
+        await invokeCommand("skip_voiceprint_enrollment")
       );
     },
 
     async clearVoiceprintEnrollment(): Promise<VoiceprintSnapshot> {
       return sanitizeVoiceprintSnapshot(
-        await invokeSettingsCommand(invokeFn, "clear_voiceprint_enrollment")
+        await invokeCommand("clear_voiceprint_enrollment")
       );
     },
 
     async getSafetySettings(): Promise<SafetySettingsSnapshot> {
       return sanitizeSafetySettingsSnapshot(
-        await invokeSettingsCommand(invokeFn, "get_safety_settings")
+        await invokeCommand("get_safety_settings")
       );
     },
 
@@ -169,7 +172,7 @@ export function createSettingsClient(
         "Invalid safety settings configuration."
       );
       return sanitizeSafetySettingsSnapshot(
-        await invokeSettingsCommand(invokeFn, "update_safety_settings", {
+        await invokeCommand("update_safety_settings", {
           safety: normalized,
         })
       );
@@ -177,7 +180,7 @@ export function createSettingsClient(
 
     async getMemorySettings(): Promise<MemorySettingsSnapshot> {
       return sanitizeMemorySettingsSnapshot(
-        await invokeSettingsCommand(invokeFn, "get_memory_settings")
+        await invokeCommand("get_memory_settings")
       );
     },
 
@@ -191,7 +194,7 @@ export function createSettingsClient(
         "Invalid session memory settings."
       );
       return sanitizeMemorySettingsSnapshot(
-        await invokeSettingsCommand(invokeFn, "update_memory_settings", {
+        await invokeCommand("update_memory_settings", {
           memory: normalized,
         })
       );
@@ -199,7 +202,7 @@ export function createSettingsClient(
 
     async queryAuditLogs(query: AuditLogQuery = {}): Promise<AuditLogPage> {
       return sanitizeAuditLogPage(
-        await invokeSettingsCommand(invokeFn, "query_audit_logs", {
+        await invokeCommand("query_audit_logs", {
           query: normalizeAuditQuery(query),
         })
       );
@@ -215,7 +218,7 @@ export function createSettingsClient(
         "Invalid audit purge request."
       );
       return sanitizeAuditPurgeResult(
-        await invokeSettingsCommand(invokeFn, "purge_audit_logs", {
+        await invokeCommand("purge_audit_logs", {
           request: normalized,
         })
       );

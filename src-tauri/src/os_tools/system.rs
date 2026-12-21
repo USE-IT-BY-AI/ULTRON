@@ -701,16 +701,20 @@ end run"#;
     }
 
     fn stop_screen_saver(&self) -> Result<(), OsToolError> {
-        if run_osascript(
+        let primary_err = match run_osascript(
             r#"tell application "System Events" to stop current screen saver"#,
             &[],
             "stop screen saver",
-        )
-        .is_ok()
-        {
-            return Ok(());
-        }
-        run_checked_command("/usr/bin/killall", &["ScreenSaverEngine"], "stop screen saver")?;
+        ) {
+            Ok(_) => return Ok(()),
+            Err(err) => err,
+        };
+        run_checked_command("/usr/bin/killall", &["ScreenSaverEngine"], "stop screen saver")
+            .map_err(|fallback_err| {
+                OsToolError::Execution(format!(
+                    "{primary_err}; killall fallback failed: {fallback_err}"
+                ))
+            })?;
         Ok(())
     }
 

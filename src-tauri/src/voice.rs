@@ -942,12 +942,19 @@ mod tests {
                         UiStateUpdate::new(UltronState::Standby, "", ""),
                     ))));
                 }
+                IpcOutbound::AuditAppend { id, .. } => {
+                    let _ = self.inbound_tx.send(Ok(Some(IpcInbound::AuditAppendResult(
+                        crate::ipc::AuditAppendResultPayload {
+                            id: id.clone(),
+                            ok: true,
+                        },
+                    ))));
+                }
                 IpcOutbound::CommandExecute { .. }
                 | IpcOutbound::OsToolResponse(_)
                 | IpcOutbound::AudioTranscribe { .. }
                 | IpcOutbound::AuditQuery { .. }
-                | IpcOutbound::AuditPurge { .. }
-                | IpcOutbound::AuditAppend { .. } => {}
+                | IpcOutbound::AuditPurge { .. } => {}
             }
             Ok(())
         }
@@ -1906,6 +1913,14 @@ mod tests {
                         ))));
                         let _ = self.inbound_tx.send(Ok(Some(IpcInbound::UiStateUpdate(
                             UiStateUpdate::new(UltronState::Standby, "", ""),
+                        ))));
+                    }
+                    IpcOutbound::AuditAppend { id, .. } => {
+                        let _ = self.inbound_tx.send(Ok(Some(IpcInbound::AuditAppendResult(
+                            crate::ipc::AuditAppendResultPayload {
+                                id: id.clone(),
+                                ok: true,
+                            },
                         ))));
                     }
                     _ => {}

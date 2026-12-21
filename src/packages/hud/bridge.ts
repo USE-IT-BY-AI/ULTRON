@@ -1,20 +1,19 @@
 import { applyUiStateUpdate, createInitialHudState } from "./index.ts";
 import type { HudViewState } from "./index.ts";
-import {
-  listenStateUpdates,
-  sendConfirmationDecision,
-  type HudEventSource,
-  type HudInvokeFn,
-  type HudSubscriptionOptions,
-  type HudUnlisten,
-} from "./lib/bridgeImpl.ts";
+export type HudUnlisten = () => void;
+export type HudEventSource = (
+  eventName: string,
+  handler: (payload: unknown) => void
+) => Promise<HudUnlisten>;
 
-export type {
-  HudEventSource,
-  HudInvokeFn,
-  HudSubscriptionOptions,
-  HudUnlisten,
-};
+export interface HudSubscriptionOptions {
+  fetchInitialState?: () => Promise<unknown>;
+}
+
+export type HudInvokeFn = <T = unknown>(
+  command: string,
+  args?: Record<string, unknown>
+) => Promise<T>;
 
 /**
  * Subscribes to `ui:state_update` events from a host event source while
@@ -41,7 +40,7 @@ export async function subscribeHudUpdates(
     }
   };
 
-  const unlisten = await listenStateUpdates(listenFn, (payload) => {
+  const unlisten = await listenFn("ui:state_update", (payload) => {
     if (stopped) {
       return;
     }
@@ -83,5 +82,8 @@ export async function submitHudConfirmation(
   if (!trimmedId) {
     throw new Error("Confirmation actionId cannot be empty.");
   }
-  return sendConfirmationDecision(invokeFn, trimmedId, approved);
+  return invokeFn<boolean>("respond_to_confirmation", {
+    actionId: trimmedId,
+    approved,
+  });
 }

@@ -1,4 +1,49 @@
 from dataclasses import dataclass
+import re
+
+_TRASH_MAILBOX_SUBSTRINGS = (
+    "trash",
+    "deleted",
+    "junk",
+    "spam",
+    "سلة",
+    "المحذوفات",
+    "مزعج",
+    "عشوائي",
+    "corbeille",
+    "papierkorb",
+    "papelera",
+    "cestino",
+    "lixeira",
+    "prullenbak",
+    "корзин",
+    "кошик",
+    "çöp",
+    "废纸篓",
+    "垃圾",
+    "ゴミ箱",
+    "迷惑メール",
+    "휴지통",
+    "kosz",
+    "papperskorg",
+    "papirkurv",
+    "roskakori",
+    "κάδος",
+    "koš",
+    "kuka",
+    "coș",
+    "סל",
+)
+_BIN_TOKEN_RE = re.compile(r"\bbin\b", re.IGNORECASE)
+
+
+def _is_trash_mailbox_name(mailbox: str) -> bool:
+    lower = mailbox.strip().lower()
+    if not lower:
+        return False
+    return bool(_BIN_TOKEN_RE.search(lower)) or any(
+        term in lower for term in _TRASH_MAILBOX_SUBSTRINGS
+    )
 
 
 @dataclass(frozen=True)
@@ -39,6 +84,18 @@ class ToolDefinition:
                 if raw_op is not None and str(raw_op).strip():
                     op = str(raw_op).strip().lower()
                     break
+            if self.name == "media_control":
+                legacy_action = str(arguments.get("action") or "").strip().lower()
+                if "record" in legacy_action and legacy_action != "stop_recording":
+                    return False
+            if self.name == "send_message" and op == "move_email":
+                dest_vals = [
+                    str(arguments.get(k) or "").strip()
+                    for k in ("destination_mailbox", "mailbox")
+                    if str(arguments.get(k) or "").strip()
+                ]
+                if not dest_vals or any(_is_trash_mailbox_name(v) for v in dest_vals):
+                    return False
             if op in self.require_distinct_output_ops or op in self.forbid_same_output_ops:
                 in_p = str(
                     arguments.get("input_path")

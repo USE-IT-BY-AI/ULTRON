@@ -68,11 +68,3 @@ export interface SettingsClient {
   queryAuditLogs(query?: AuditLogQuery): Promise<AuditLogPage>;
   purgeAuditLogs(request: AuditPurgeRequest): Promise<AuditPurgeResult>;
 }
-
-export async function invokeSettingsCommand(
-  invokeFn: SettingsInvokeFn,
-  command: SettingsCommandName,
-  args?: Record<string, unknown>
-): Promise<unknown> {
-  return invokeFn(command, args);
-}

@@ -24,10 +24,7 @@ export function createInitialHudState(): HudViewState {
   };
 }
 
-/** Returns true when the HUD should be visible on screen. */
-export function isHudActiveState(status: HudStatus): boolean {
-  return isActiveStatus(status);
-}
+export { isActiveStatus as isHudActiveState } from "./lib/state.ts";
 
 /** Applies an incoming `ui.state_update` payload onto the current HUD state. */
 export function applyUiStateUpdate(

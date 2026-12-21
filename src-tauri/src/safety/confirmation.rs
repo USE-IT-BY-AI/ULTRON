@@ -373,7 +373,51 @@ fn classify_keywords(lowered_label: &str) -> Option<(CategoryLock, &'static str)
     classify_keywords_for_locale(lowered_label, locale.as_deref())
 }
 
-fn is_read_only_message_op(op_lower: &str) -> bool {
+fn classify_sensitive_menu_text(lowered: &str) -> Option<(CategoryLock, &'static str)> {
+    if let Some(hit) = classify_keywords(lowered) {
+        return Some(hit);
+    }
+    const EXTRA_MENU_TERMS: &[&str] = &[
+        "eject",
+        "unmount",
+        "log out",
+        "logout",
+        "sign out",
+        "clear history",
+        "revoke",
+        "overwrite",
+        "disconnect",
+        "force quit",
+    ];
+    if EXTRA_MENU_TERMS.iter().any(|term| lowered.contains(term)) {
+        return Some((
+            CategoryLock::SystemAndSecurity,
+            "sensitive system or session menu action",
+        ));
+    }
+    None
+}
+
+fn sensitive_menu_op_for_category(category: CategoryLock) -> &'static str {
+    match category {
+        CategoryLock::FileDeletion => "click_sensitive_menu_item_files",
+        CategoryLock::MessagingAndEmail => "click_sensitive_menu_item_msg",
+        CategoryLock::ComputerUseSensitive => "click_sensitive_menu_item_ui",
+        CategoryLock::SystemAndSecurity => "click_sensitive_menu_item_security",
+    }
+}
+
+fn category_for_sensitive_menu_op(op: &str) -> Option<CategoryLock> {
+    match op {
+        "click_sensitive_menu_item_files" => Some(CategoryLock::FileDeletion),
+        "click_sensitive_menu_item_msg" => Some(CategoryLock::MessagingAndEmail),
+        "click_sensitive_menu_item_ui" => Some(CategoryLock::ComputerUseSensitive),
+        "click_sensitive_menu_item_security" => Some(CategoryLock::SystemAndSecurity),
+        _ => None,
+    }
+}
+
+fn is_safe_message_op(op_lower: &str) -> bool {
     matches!(
         op_lower,
         "search"
@@ -499,8 +543,8 @@ pub fn normalize_tier1_operation(
                     })
                     .unwrap_or_default()
                     .to_lowercase();
-                if classify_keywords(&menu_text).is_some() {
-                    effective_op = Some("click_sensitive_menu_item".to_string());
+                if let Some((category, _)) = classify_sensitive_menu_text(&menu_text) {
+                    effective_op = Some(sensitive_menu_op_for_category(category).to_string());
                 }
             }
         }
@@ -681,13 +725,16 @@ pub fn normalize_tier1_operation(
             }
             if op_lower == "move_email"
                 && arguments.is_some_and(|args| {
-                    args.get("destination_mailbox")
-                        .or_else(|| args.get("mailbox"))
-                        .and_then(|v| v.as_str())
-                        .is_some_and(crate::os_tools::communication::is_trash_mailbox_name)
+                    ["destination_mailbox", "mailbox"].iter().any(|key| {
+                        args.get(*key)
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_some_and(crate::os_tools::communication::is_trash_mailbox_name)
+                    })
                 })
             {
-                effective_op = Some("delete_email".to_string());
+                effective_op = Some("move_email_sensitive".to_string());
             }
         }
         "manage_contacts"
@@ -893,7 +940,7 @@ pub fn classify_action_risk(target: &SensitiveActionTarget) -> ActionRisk {
                         ActionRisk::Safe
                     } else if op == "click_menu_bar_item" {
                         if let Some((category, reason)) =
-                            classify_keywords(&target_summary.to_lowercase())
+                            classify_sensitive_menu_text(&target_summary.to_lowercase())
                         {
                             ActionRisk::Sensitive {
                                 category,
@@ -903,6 +950,13 @@ pub fn classify_action_risk(target: &SensitiveActionTarget) -> ActionRisk {
                             }
                         } else {
                             ActionRisk::Safe
+                        }
+                    } else if let Some(category) = category_for_sensitive_menu_op(&op) {
+                        ActionRisk::Sensitive {
+                            category,
+                            reason: format!(
+                                "sensitive menu bar item ({target_summary})"
+                            ),
                         }
                     } else {
                         let combined = format!("{op} {}", target_summary.to_lowercase());
@@ -971,15 +1025,24 @@ pub fn classify_action_risk(target: &SensitiveActionTarget) -> ActionRisk {
                     }
                 }
                 "send_message" => {
-                    if !op.is_empty() && is_read_only_message_op(&op) {
+                    if !op.is_empty() && is_safe_message_op(&op) {
                         ActionRisk::Safe
                     } else if matches!(
                         op.as_str(),
-                        "delete_email" | "delete_contact" | "delete" | "remove"
+                        "delete_email"
+                            | "delete_contact"
+                            | "delete"
+                            | "remove"
+                            | "move_email_sensitive"
                     ) {
+                        let reason = if op == "move_email_sensitive" {
+                            format!("moving email to trash/junk/spam mailbox ({target_summary})")
+                        } else {
+                            format!("deleting communication item ({op}: {target_summary})")
+                        };
                         ActionRisk::Sensitive {
                             category: CategoryLock::FileDeletion,
-                            reason: format!("deleting communication item ({op}: {target_summary})"),
+                            reason,
                         }
                     } else {
                         ActionRisk::Sensitive {
@@ -2529,12 +2592,54 @@ mod tests {
             Some(&serde_json::json!({"menu_path": ["File", "Delete Permanently"]})),
             false,
         );
-        assert_eq!(destructive_menu.as_deref(), Some("click_sensitive_menu_item"));
+        assert_eq!(
+            destructive_menu.as_deref(),
+            Some("click_sensitive_menu_item_files")
+        );
         assert!(matches!(
             classify_action_risk(&SensitiveActionTarget::Tool {
                 name: "manage_window".into(),
                 operation: destructive_menu,
                 target_summary: "Click menu item".into(),
+            }),
+            ActionRisk::Sensitive {
+                category: CategoryLock::FileDeletion,
+                ..
+            }
+        ));
+        let send_menu = normalize_tier1_operation(
+            "manage_window",
+            Some("click_menu_bar_item"),
+            Some(&serde_json::json!({"menu_path": ["Message", "Send"]})),
+            false,
+        );
+        assert_eq!(send_menu.as_deref(), Some("click_sensitive_menu_item_msg"));
+        assert!(matches!(
+            classify_action_risk(&SensitiveActionTarget::Tool {
+                name: "manage_window".into(),
+                operation: send_menu,
+                target_summary: "Mail".into(),
+            }),
+            ActionRisk::Sensitive {
+                category: CategoryLock::MessagingAndEmail,
+                ..
+            }
+        ));
+        let eject_menu = normalize_tier1_operation(
+            "manage_window",
+            Some("click_menu_bar_item"),
+            Some(&serde_json::json!({"menu_path": ["File", "Eject"]})),
+            false,
+        );
+        assert_eq!(
+            eject_menu.as_deref(),
+            Some("click_sensitive_menu_item_security")
+        );
+        assert!(matches!(
+            classify_action_risk(&SensitiveActionTarget::Tool {
+                name: "manage_window".into(),
+                operation: eject_menu,
+                target_summary: "Finder".into(),
             }),
             ActionRisk::Sensitive {
                 category: CategoryLock::SystemAndSecurity,
@@ -2607,7 +2712,7 @@ mod tests {
             Some(&serde_json::json!({"message_id": "42", "destination_mailbox": "Trash"})),
             false,
         );
-        assert_eq!(trash_move.as_deref(), Some("delete_email"));
+        assert_eq!(trash_move.as_deref(), Some("move_email_sensitive"));
         assert!(matches!(
             classify_action_risk(&SensitiveActionTarget::Tool {
                 name: "send_message".into(),
@@ -2619,6 +2724,21 @@ mod tests {
                 ..
             }
         ));
+        // Whitespace destination_mailbox must NOT shadow a Trash `mailbox` arg.
+        for args in [
+            serde_json::json!({"message_id": "42", "destination_mailbox": "   ", "mailbox": "Trash"}),
+            serde_json::json!({"message_id": "42", "destination_mailbox": "Junk Mail"}),
+            serde_json::json!({"message_id": "42", "destination_mailbox": "Recycle Bin"}),
+            serde_json::json!({"message_id": "42", "destination_mailbox": "Corbeille"}),
+        ] {
+            let escalated = normalize_tier1_operation(
+                "send_message",
+                Some("move_email"),
+                Some(&args),
+                false,
+            );
+            assert_eq!(escalated.as_deref(), Some("move_email_sensitive"));
+        }
 
         // Fail-closed media_control: legacy `action: "record_screen"` cannot be downgraded by `operation`
         let rec_op = normalize_tier1_operation(

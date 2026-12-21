@@ -5,8 +5,10 @@ from contextlib import suppress
 from dataclasses import dataclass, field, replace
 import hmac
 import json
+import math
 import os
 import socket
+import sqlite3
 import sys
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, status
@@ -798,19 +800,23 @@ class _WsSession:
         }
 
     def query_audit_payload(self, payload: dict[str, object]) -> dict[str, object]:
-        res = self._memory.query_audit_entries(
-            search=_opt_str(payload, "search"),
-            outcome=_opt_str(payload, "outcome"),
-            voiceprint_status=_opt_str(payload, "voiceprint_status"),
-            tool_name=_opt_str(payload, "tool_name"),
-            start_at=_opt_str(payload, "start_at"),
-            end_at=_opt_str(payload, "end_at"),
-            limit=_parse_int(payload.get("limit"), 100),
-            offset=_parse_int(payload.get("offset"), 0),
-        )
+        req_id = str(payload.get("id", ""))
+        try:
+            res = self._memory.query_audit_entries(
+                search=_opt_str(payload, "search"),
+                outcome=_opt_str(payload, "outcome"),
+                voiceprint_status=_opt_str(payload, "voiceprint_status"),
+                tool_name=_opt_str(payload, "tool_name"),
+                start_at=_opt_str(payload, "start_at"),
+                end_at=_opt_str(payload, "end_at"),
+                limit=_parse_int(payload.get("limit"), 100),
+                offset=_parse_int(payload.get("offset"), 0),
+            )
+        except (ValueError, sqlite3.Error) as exc:
+            return {"type": "audit.error", "id": req_id, "error": str(exc)}
         return {
             "type": "audit.query_result",
-            "id": str(payload.get("id", "")),
+            "id": req_id,
             **res.to_dict(),
         }
 
@@ -835,7 +841,7 @@ class _WsSession:
                 start_at=_opt_str(payload, "start_at"),
                 end_at=_opt_str(payload, "end_at"),
             )
-        except ValueError as exc:
+        except (ValueError, sqlite3.Error) as exc:
             return {"type": "audit.error", "id": req_id, "error": str(exc)}
         return {
             "type": "audit.purge_result",
@@ -847,7 +853,13 @@ class _WsSession:
     def append_audit_payload(self, payload: dict[str, object]) -> dict[str, object]:
         req_id = str(payload.get("id", ""))
         raw_score = payload.get("voiceprint_score")
-        score = float(raw_score) if isinstance(raw_score, (int, float)) else None
+        score = (
+            float(raw_score)
+            if not isinstance(raw_score, bool)
+            and isinstance(raw_score, (int, float))
+            and math.isfinite(raw_score)
+            else None
+        )
         try:
             self._memory.append_audit_entry(
                 cmd_id=str(payload.get("cmd_id") or ""),
@@ -860,7 +872,7 @@ class _WsSession:
                 reply_text=str(payload.get("reply_text") or ""),
                 error_code=_opt_str(payload, "error_code"),
             )
-        except ValueError as exc:
+        except (ValueError, sqlite3.Error) as exc:
             return {"type": "audit.error", "id": req_id, "error": str(exc)}
         return {"type": "audit.append_result", "id": req_id, "ok": True}
 

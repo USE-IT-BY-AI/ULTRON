@@ -194,7 +194,7 @@ const AUDIT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 enum AuditRpcResponse {
     Query(AuditLogPage),
     Purge(AuditPurgeResult),
-    Append,
+    Append { ok: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -444,21 +444,11 @@ impl UltronHost {
     }
 
     pub fn record_audit_event(&self, event: AuditAppendRequest) {
-        if let Some(sender) = self
-            .session_sender
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
-        {
-            let seq = self.next_command_seq.fetch_add(1, Ordering::SeqCst);
-            let id = format!("audit-{seq}");
-            if sender
-                .send(&IpcOutbound::AuditAppend {
-                    id,
-                    request: event.clone(),
-                })
-                .is_ok()
-            {
+        if let Some(ws_res) = self.send_audit_rpc(|id| IpcOutbound::AuditAppend {
+            id,
+            request: event.clone(),
+        }) {
+            if matches!(ws_res, Ok(AuditRpcResponse::Append { ok: true })) {
                 return;
             }
         }
@@ -1706,7 +1696,7 @@ impl UltronHost {
                         Ok(Some(IpcInbound::AuditAppendResult(res))) => {
                             if let Ok(mut map) = pending_audit_map.lock() {
                                 if let Some(tx) = map.remove(&res.id) {
-                                    let _ = tx.send(Ok(AuditRpcResponse::Append));
+                                    let _ = tx.send(Ok(AuditRpcResponse::Append { ok: res.ok }));
                                 }
                             }
                         }
@@ -4337,6 +4327,15 @@ mod tests {
         // Cold standby: routes straight to fallback CLI store without waking sidecar
         assert_eq!(host.query_audit_logs(&AuditLogQuery::default()).unwrap().total_count, 0);
         assert_eq!(fallback.queries.load(Ordering::SeqCst), 1);
+        let cold_purge = host
+            .purge_audit_logs(&AuditPurgeRequest {
+                scope: AuditPurgeScope::All,
+                start_at: None,
+                end_at: None,
+            })
+            .unwrap();
+        assert_eq!(cold_purge.deleted, 0);
+        assert_eq!(fallback.purges.load(Ordering::SeqCst), 1);
 
         // Connect warm session
         host.ensure_connected().unwrap();
@@ -4346,6 +4345,9 @@ mod tests {
         let stop_clone = stop_responder.clone();
         let out_clone = outbound.clone();
         let tx_clone = inbound_tx.clone();
+
+        let received_appends = Arc::new(Mutex::new(Vec::<String>::new()));
+        let received_appends_bg = received_appends.clone();
         let responder = std::thread::spawn(move || {
             let mut seen = 0usize;
             while !stop_clone.load(Ordering::SeqCst) {
@@ -4417,7 +4419,11 @@ mod tests {
                                 ))));
                             }
                         }
-                        IpcOutbound::AuditAppend { id, .. } => {
+                        IpcOutbound::AuditAppend { id, request } => {
+                            received_appends_bg
+                                .lock()
+                                .unwrap()
+                                .push(request.cmd_id.clone());
                             let _ = tx_clone.send(Ok(Some(IpcInbound::AuditAppendResult(
                                 AuditAppendResultPayload { id, ok: true },
                             ))));
@@ -4464,15 +4470,20 @@ mod tests {
             error_code: None,
         });
 
-        // Zero extra fallback CLI calls while warm!
+        // Zero extra fallback CLI calls while warm, and responder received AuditAppend!
+        assert_eq!(
+            *received_appends.lock().unwrap(),
+            vec!["ws-append-1".to_string()]
+        );
         assert_eq!(fallback.queries.load(Ordering::SeqCst), 1);
-        assert_eq!(fallback.purges.load(Ordering::SeqCst), 0);
+        assert_eq!(fallback.purges.load(Ordering::SeqCst), 1);
         assert_eq!(fallback.appends.load(Ordering::SeqCst), 0);
 
         stop_responder.store(true, Ordering::SeqCst);
         let _ = responder.join();
 
-        // After disconnect/clear_session, audit operations fall back to CLI store cleanly
+        // Reader EOF / pending_audit failure falls back cleanly to CLI store
+        fail_pending_audit(&host.pending_audit);
         host.clear_session();
         host.record_audit_event(AuditAppendRequest {
             cmd_id: "cold-append-1".into(),
@@ -4486,6 +4497,135 @@ mod tests {
             error_code: None,
         });
         assert_eq!(fallback.appends.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn ws_audit_transport_failures_and_app_error_behave_cleanly() {
+        use crate::ipc::{AuditErrorPayload, AuditAppendResultPayload};
+        use crate::settings::audit::{
+            AuditAppendRequest, AuditLogPage, AuditLogQuery, AuditLogStore, AuditOutcomeKind,
+            AuditPurgeRequest, AuditPurgeResult, AuditPurgeScope, VoiceprintAuditStatus,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingStore {
+            queries: AtomicUsize,
+            purges: AtomicUsize,
+            appends: AtomicUsize,
+        }
+        impl AuditLogStore for CountingStore {
+            fn query_entries(&self, _: &AuditLogQuery) -> Result<AuditLogPage, SettingsError> {
+                self.queries.fetch_add(1, Ordering::SeqCst);
+                Ok(AuditLogPage {
+                    entries: vec![],
+                    total_count: 0,
+                })
+            }
+            fn purge_entries(&self, req: &AuditPurgeRequest) -> Result<AuditPurgeResult, SettingsError> {
+                self.purges.fetch_add(1, Ordering::SeqCst);
+                Ok(AuditPurgeResult {
+                    scope: req.scope,
+                    deleted: 0,
+                })
+            }
+            fn append_entry(&self, _: &AuditAppendRequest) -> Result<(), SettingsError> {
+                self.appends.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        struct FailingSender;
+        impl IpcSender for FailingSender {
+            fn send(&self, _: &IpcOutbound) -> Result<(), IpcError> {
+                Err(IpcError::Transport("broken pipe".into()))
+            }
+        }
+
+        let fallback = Arc::new(CountingStore {
+            queries: AtomicUsize::new(0),
+            purges: AtomicUsize::new(0),
+            appends: AtomicUsize::new(0),
+        });
+        struct UnusedTransport;
+        impl IpcTransport for UnusedTransport {
+            fn connect(&self, _: u16, _: &str) -> Result<(Arc<dyn IpcSender>, Box<dyn IpcReceiver>), IpcError> {
+                Err(IpcError::Transport("unused".into()))
+            }
+        }
+        let sidecar = SidecarManager::new(Arc::new(FakeLauncher::new()), Arc::new(FakeClock::new()));
+        let host = Arc::new(
+            UltronHost::new(sidecar, Arc::new(UnusedTransport), Arc::new(FakeHudHost::new()))
+                .with_audit_store(fallback.clone()),
+        );
+        *host.session_sender.lock().unwrap() = Some(Arc::new(FailingSender));
+
+        let sample_append = AuditAppendRequest {
+            cmd_id: "tx-fail-1".into(),
+            command_text: "test".into(),
+            voiceprint_status: VoiceprintAuditStatus::Failed,
+            voiceprint_score: None,
+            handled_by: "voiceprint_gate".into(),
+            action: "voiceprint_check".into(),
+            outcome: AuditOutcomeKind::Rejected,
+            reply_text: "Rejected".into(),
+            error_code: None,
+        };
+        assert!(host.query_audit_logs(&AuditLogQuery::default()).is_ok());
+        assert!(host
+            .purge_audit_logs(&AuditPurgeRequest {
+                scope: AuditPurgeScope::All,
+                start_at: None,
+                end_at: None,
+            })
+            .is_ok());
+        host.record_audit_event(sample_append.clone());
+        assert_eq!(fallback.queries.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback.purges.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback.appends.load(Ordering::SeqCst), 1);
+        assert!(host.pending_audit.lock().unwrap().is_empty());
+
+        // ok=false on AuditAppendResult falls back; audit.error on AuditQuery surfaces without CLI fallback
+        struct ScriptedSender {
+            pending: PendingAuditWaiters,
+        }
+        impl IpcSender for ScriptedSender {
+            fn send(&self, msg: &IpcOutbound) -> Result<(), IpcError> {
+                match msg {
+                    IpcOutbound::AuditAppend { id, .. } => {
+                        if let Some(tx) = self.pending.lock().unwrap().remove(id) {
+                            let _ = tx.send(Ok(AuditRpcResponse::Append {
+                                ok: AuditAppendResultPayload {
+                                    id: id.clone(),
+                                    ok: false,
+                                }
+                                .ok,
+                            }));
+                        }
+                    }
+                    IpcOutbound::AuditQuery { id, .. } => {
+                        if let Some(tx) = self.pending.lock().unwrap().remove(id) {
+                            let _ = tx.send(Err(AuditRpcFailure::AppError(
+                                AuditErrorPayload {
+                                    id: id.clone(),
+                                    error: "bad timestamp".into(),
+                                }
+                                .error,
+                            )));
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        *host.session_sender.lock().unwrap() = Some(Arc::new(ScriptedSender {
+            pending: host.pending_audit.clone(),
+        }));
+        host.record_audit_event(sample_append);
+        assert_eq!(fallback.appends.load(Ordering::SeqCst), 2);
+        let q_err = host.query_audit_logs(&AuditLogQuery::default()).unwrap_err();
+        assert!(matches!(q_err, HostError::Protocol(msg) if msg.contains("bad timestamp")));
+        assert_eq!(fallback.queries.load(Ordering::SeqCst), 1);
     }
 
     #[test]

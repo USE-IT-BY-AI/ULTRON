@@ -146,17 +146,67 @@ pub fn build_spotlight_predicate(query: &str, file_type: Option<&str>, by_name: 
     }
 }
 
+fn is_valid_dev_disk_path(s: &str) -> bool {
+    let Some(rest) = s
+        .strip_prefix("/dev/rdisk")
+        .or_else(|| s.strip_prefix("/dev/disk"))
+    else {
+        return false;
+    };
+    is_valid_disk_unit(rest)
+}
+
+fn is_valid_disk_unit(s: &str) -> bool {
+    let mut parts = s.split('s');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first.is_empty() || !first.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    parts.all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn is_boot_disk0(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    let unit = lower
+        .strip_prefix("/dev/rdisk")
+        .or_else(|| lower.strip_prefix("/dev/disk"))
+        .or_else(|| lower.strip_prefix("disk"))
+        .unwrap_or("");
+    unit == "0"
+        || unit
+            .strip_prefix("0s")
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
 pub fn validate_disk_identifier(raw: &str) -> Result<String, OsToolError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('-')
         || trimmed.chars().any(char::is_control)
+        || trimmed.contains("..")
     {
         return Err(OsToolError::InvalidInput(
             "disk identifier or volume name is invalid".to_string(),
         ));
     }
+    if trimmed.contains('/') && !is_valid_dev_disk_path(trimmed) {
+        return Err(OsToolError::InvalidInput(
+            "disk path must match /dev/diskN[sM]".to_string(),
+        ));
+    }
     Ok(trimmed.to_string())
+}
+
+pub fn validate_disk_identifier_for_eject(raw: &str) -> Result<String, OsToolError> {
+    let valid = validate_disk_identifier(raw)?;
+    if is_boot_disk0(&valid) {
+        return Err(OsToolError::InvalidInput(
+            "refusing to eject internal boot disk0".to_string(),
+        ));
+    }
+    Ok(valid)
 }
 
 pub fn parse_diskutil_list(raw: &str) -> Vec<String> {
@@ -609,7 +659,7 @@ end tell"#;
     }
 
     fn eject_disk(&self, disk: &str) -> Result<String, OsToolError> {
-        let valid = validate_disk_identifier(disk)?;
+        let valid = validate_disk_identifier_for_eject(disk)?;
         run_checked_command("/usr/sbin/diskutil", &["eject", &valid], "eject disk")?;
         Ok(valid)
     }
@@ -742,8 +792,24 @@ mod tests {
         assert!(disks[3].contains("USB_DRIVE"));
 
         assert_eq!(validate_disk_identifier(" disk4s1 ").unwrap(), "disk4s1");
+        assert_eq!(
+            validate_disk_identifier("/dev/disk4s1").unwrap(),
+            "/dev/disk4s1"
+        );
+        assert_eq!(
+            validate_disk_identifier("My USB Drive").unwrap(),
+            "My USB Drive"
+        );
         assert!(validate_disk_identifier("").is_err());
         assert!(validate_disk_identifier("-force").is_err());
         assert!(validate_disk_identifier("disk4\0s1").is_err());
+        assert!(validate_disk_identifier("/dev/tty").is_err());
+        assert!(validate_disk_identifier("../../foo").is_err());
+        assert!(validate_disk_identifier_for_eject("disk0").is_err());
+        assert!(validate_disk_identifier_for_eject("/dev/disk0s2").is_err());
+        assert_eq!(
+            validate_disk_identifier_for_eject("disk4s1").unwrap(),
+            "disk4s1"
+        );
     }
 }

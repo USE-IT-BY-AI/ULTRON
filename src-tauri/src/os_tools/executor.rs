@@ -525,7 +525,7 @@ impl NativeOsToolExecutor {
                 let tiled = self.windows.tile_layout(layout, &apps)?;
                 Ok(replies::tile_layout(ar, layout, &tiled))
             }
-            "click_menu_bar_item" | "click_sensitive_menu_item" => {
+            op if op == "click_menu_bar_item" || op.starts_with("click_sensitive_menu_item") => {
                 let path_list = Self::arg_str_list(args, "menu_path");
                 let path_raw = Self::arg_str(args, "menu_path");
                 let menu_path = parse_menu_path(path_raw, &path_list)?;
@@ -1360,7 +1360,6 @@ impl NativeOsToolExecutor {
                 };
                 let sub = Self::arg_str(args, "subcommand")
                     .or_else(|| Self::arg_str(args, "value"))
-                    .or_else(|| Self::arg_str(args, "operation"))
                     .unwrap_or("playpause");
                 let query = Self::arg_str(args, "query");
                 let res = self.media.control_media_app(app, sub, query)?;
@@ -1849,7 +1848,7 @@ impl NativeOsToolExecutor {
                 };
                 Ok(replies::email_archived(ar, &subj))
             }
-            "move_email" => {
+            "move_email" | "move_email_sensitive" => {
                 let dest = Self::arg_str(args, "destination_mailbox")
                     .or_else(|| Self::arg_str(args, "mailbox"))
                     .ok_or_else(|| {

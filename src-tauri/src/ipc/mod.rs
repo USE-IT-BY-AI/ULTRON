@@ -2,7 +2,10 @@ use crate::safety::confirmation::normalize_tier1_operation;
 use crate::safety::{
     CategoryLock, ConfirmationChannel, PendingConfirmation, SensitiveActionTarget,
 };
-use crate::settings::audit::VoiceprintAuditStatus;
+use crate::settings::audit::{
+    AuditAppendRequest, AuditLogPage, AuditLogQuery, AuditPurgeRequest, AuditPurgeResult,
+    AuditPurgeScope, VoiceprintAuditStatus,
+};
 use crate::settings::{RuntimeSlotConfig, RuntimeSttConfig, RuntimeTtsConfig, TtsProviderId};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -393,6 +396,49 @@ pub enum IpcOutbound {
     OsToolResponse(OsToolResponse),
     #[serde(rename = "security.abort")]
     SecurityAbort { id: String, reason: String },
+    #[serde(rename = "audit.query")]
+    AuditQuery {
+        id: String,
+        #[serde(flatten)]
+        query: AuditLogQuery,
+    },
+    #[serde(rename = "audit.purge")]
+    AuditPurge {
+        id: String,
+        owner_confirmed: bool,
+        #[serde(flatten)]
+        request: AuditPurgeRequest,
+    },
+    #[serde(rename = "audit.append")]
+    AuditAppend {
+        id: String,
+        #[serde(flatten)]
+        request: AuditAppendRequest,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditQueryResultPayload {
+    pub id: String,
+    pub page: AuditLogPage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditPurgeResultPayload {
+    pub id: String,
+    pub result: AuditPurgeResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditAppendResultPayload {
+    pub id: String,
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditErrorPayload {
+    pub id: String,
+    pub error: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -403,6 +449,10 @@ pub enum IpcInbound {
     AudioTranscribeResult(AudioTranscribeResult),
     OsToolRequest(OsToolRequest),
     CommandResult(CommandResult),
+    AuditQueryResult(AuditQueryResultPayload),
+    AuditPurgeResult(AuditPurgeResultPayload),
+    AuditAppendResult(AuditAppendResultPayload),
+    AuditError(AuditErrorPayload),
 }
 
 #[derive(Debug, Deserialize)]
@@ -430,6 +480,34 @@ enum TaggedInbound {
     OsToolRequest(OsToolRequest),
     #[serde(rename = "command.result")]
     CommandResult(CommandResult),
+    #[serde(rename = "audit.query_result")]
+    AuditQueryResult {
+        #[serde(default)]
+        id: String,
+        #[serde(flatten)]
+        page: AuditLogPage,
+    },
+    #[serde(rename = "audit.purge_result")]
+    AuditPurgeResult {
+        #[serde(default)]
+        id: String,
+        scope: AuditPurgeScope,
+        deleted: usize,
+    },
+    #[serde(rename = "audit.append_result")]
+    AuditAppendResult {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        ok: bool,
+    },
+    #[serde(rename = "audit.error")]
+    AuditError {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        error: String,
+    },
 }
 
 pub trait IpcSender: Send + Sync {
@@ -572,6 +650,50 @@ impl IpcTransport for TungsteniteIpcTransport {
                                     break;
                                 }
                             }
+                            Ok(TaggedInbound::AuditQueryResult { id, page }) => {
+                                if inbound_tx
+                                    .send(Ok(Some(IpcInbound::AuditQueryResult(
+                                        AuditQueryResultPayload { id, page },
+                                    ))))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(TaggedInbound::AuditPurgeResult { id, scope, deleted }) => {
+                                if inbound_tx
+                                    .send(Ok(Some(IpcInbound::AuditPurgeResult(
+                                        AuditPurgeResultPayload {
+                                            id,
+                                            result: AuditPurgeResult { scope, deleted },
+                                        },
+                                    ))))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(TaggedInbound::AuditAppendResult { id, ok }) => {
+                                if inbound_tx
+                                    .send(Ok(Some(IpcInbound::AuditAppendResult(
+                                        AuditAppendResultPayload { id, ok },
+                                    ))))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(TaggedInbound::AuditError { id, error }) => {
+                                if inbound_tx
+                                    .send(Ok(Some(IpcInbound::AuditError(AuditErrorPayload {
+                                        id,
+                                        error,
+                                    }))))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
                             Err(e) => {
                                 let _ = inbound_tx
                                     .send(Err(IpcError::Deserialize(format!("'{text}': {e}"))));
@@ -649,7 +771,11 @@ mod tests {
                 Some(IpcInbound::ConfigSynced)
                 | Some(IpcInbound::AudioReply(_))
                 | Some(IpcInbound::AudioTranscribeResult(_))
-                | Some(IpcInbound::OsToolRequest(_)) => {}
+                | Some(IpcInbound::OsToolRequest(_))
+                | Some(IpcInbound::AuditQueryResult(_))
+                | Some(IpcInbound::AuditPurgeResult(_))
+                | Some(IpcInbound::AuditAppendResult(_))
+                | Some(IpcInbound::AuditError(_)) => {}
                 Some(IpcInbound::UiStateUpdate(update)) => seen_states.push(update.state),
                 Some(IpcInbound::CommandResult(res)) => en_reply = res.reply,
                 None => panic!("unexpected EOF"),

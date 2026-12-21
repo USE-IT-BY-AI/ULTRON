@@ -1,4 +1,4 @@
-use super::{run_checked_command, OsToolError};
+use super::{run_checked_command, wait_slot_timeout, OsToolError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationRequest {
@@ -63,7 +63,7 @@ mod imp {
         UNNotificationSound, UNUserNotificationCenter,
     };
     use std::sync::{Arc, Condvar, Mutex};
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -84,33 +84,6 @@ mod imp {
                 "NSPasteboard failed to write text".to_string(),
             ))
         }
-    }
-
-    fn wait_block_result<T>(
-        slot: &Arc<(Mutex<Option<T>>, Condvar)>,
-        timeout_msg: &str,
-    ) -> Result<T, OsToolError> {
-        let deadline = Instant::now() + NOTIFY_TIMEOUT;
-        let mut guard = slot
-            .0
-            .lock()
-            .map_err(|_| OsToolError::Execution("notification mutex poisoned".to_string()))?;
-        while guard.is_none() {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return Err(OsToolError::Execution(timeout_msg.to_string()));
-            };
-            let (next, wait_res) = slot
-                .1
-                .wait_timeout(guard, remaining)
-                .map_err(|_| OsToolError::Execution("notification condvar poisoned".to_string()))?;
-            guard = next;
-            if guard.is_none() && wait_res.timed_out() {
-                return Err(OsToolError::Execution(timeout_msg.to_string()));
-            }
-        }
-        guard
-            .take()
-            .ok_or_else(|| OsToolError::Execution(timeout_msg.to_string()))
     }
 
     pub fn send_via_user_notifications(
@@ -136,7 +109,11 @@ mod imp {
             UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
             &auth_block,
         );
-        match wait_block_result(&auth_slot, "notification authorization timed out")? {
+        match wait_slot_timeout(
+            &auth_slot,
+            NOTIFY_TIMEOUT,
+            "notification authorization timed out",
+        )? {
             Ok(true) => {}
             Ok(false) => {
                 return Err(OsToolError::PermissionDenied(
@@ -188,7 +165,11 @@ mod imp {
             }
         });
         center.addNotificationRequest_withCompletionHandler(&request, Some(&add_block));
-        wait_block_result(&add_slot, "adding notification request timed out")?
+        wait_slot_timeout(
+            &add_slot,
+            NOTIFY_TIMEOUT,
+            "adding notification request timed out",
+        )?
             .map_err(|e| OsToolError::Execution(format!("notification delivery failed: {e}")))?;
 
         Ok(NotificationDelivery {

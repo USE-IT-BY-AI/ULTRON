@@ -19,7 +19,10 @@ use super::system::{
     MacOsSystemSettingsAdapter, PowerAction, SystemSettingsAdapter, TimeMachineOp,
 };
 use super::utilities::{MacOsUtilityAdapter, NotificationRequest, UtilityAdapter};
-use super::windows::{MacOsWindowManager, ScreenRect, SnapPreset, SpacesView, WindowManagerAdapter, WindowTarget};
+use super::windows::{
+    parse_menu_path, MacOsWindowManager, ScreenRect, SnapPreset, SpacesView, WindowManagerAdapter,
+    WindowTarget,
+};
 use super::{
     run_checked_command, MainThreadRunner, ModifierKey, OsAction, OsExecutor, OsToolError,
     SimulatedKey,
@@ -91,7 +94,7 @@ fn encode_url_query(query: &str) -> String {
     encoded
 }
 
-pub struct Tier1ToolExecutor {
+pub struct NativeOsToolExecutor {
     apps: Arc<dyn AppManagerAdapter>,
     windows: Arc<dyn WindowManagerAdapter>,
     files: Arc<dyn FileManagerAdapter>,
@@ -106,7 +109,7 @@ pub struct Tier1ToolExecutor {
     url_opener: Arc<dyn UrlOpenerAdapter>,
 }
 
-impl Tier1ToolExecutor {
+impl NativeOsToolExecutor {
     pub fn new(
         apps: Arc<dyn AppManagerAdapter>,
         windows: Arc<dyn WindowManagerAdapter>,
@@ -500,6 +503,37 @@ impl Tier1ToolExecutor {
                 let (left, right) = self.windows.tile_two_up(primary, secondary)?;
                 Ok(replies::tile_two_up(ar, &left, &right))
             }
+            "three_up" | "tile_three_up" | "corners" | "tile_corners" => {
+                let mut apps = Self::arg_str_list(args, "apps");
+                if apps.is_empty() {
+                    for key in [
+                        "app_name",
+                        "secondary_app_name",
+                        "tertiary_app_name",
+                        "quaternary_app_name",
+                    ] {
+                        if let Some(a) = Self::arg_str(args, key) {
+                            apps.push(a.to_string());
+                        }
+                    }
+                }
+                let layout = if op.contains("corner") {
+                    "corners"
+                } else {
+                    "three_up"
+                };
+                let tiled = self.windows.tile_layout(layout, &apps)?;
+                Ok(replies::tile_layout(ar, layout, &tiled))
+            }
+            op if op == "click_menu_bar_item" || op.starts_with("click_sensitive_menu_item") => {
+                let path_list = Self::arg_str_list(args, "menu_path");
+                let path_raw = Self::arg_str(args, "menu_path");
+                let menu_path = parse_menu_path(path_raw, &path_list)?;
+                let app = self
+                    .windows
+                    .click_menu_bar_item(target.app_name.as_deref(), &menu_path)?;
+                Ok(replies::clicked_menu_bar_item(ar, &app, &menu_path))
+            }
             "minimize" | "unminimize" => {
                 let minimized = op == "minimize";
                 let app = self.windows.set_minimized(&target, minimized)?;
@@ -679,6 +713,34 @@ impl Tier1ToolExecutor {
             "empty_trash" => {
                 let _ = self.files.empty_trash()?;
                 Ok(replies::emptied_trash(ar))
+            }
+            "get_finder_selection" => {
+                let selected = self.files.finder_selection()?;
+                Ok(replies::finder_selection(ar, &selected))
+            }
+            "list_disks" => {
+                let disks = self.files.list_disks()?;
+                Ok(replies::disks_listed(ar, &disks))
+            }
+            "mount_disk" => {
+                let disk = Self::arg_str(args, "disk")
+                    .or_else(|| Self::arg_str(args, "path"))
+                    .or_else(|| Self::arg_str(args, "disk_name"))
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("disk identifier is required for mount_disk".to_string())
+                    })?;
+                let mounted = self.files.mount_disk(disk)?;
+                Ok(replies::disk_mounted(ar, &mounted))
+            }
+            "eject_disk" => {
+                let disk = Self::arg_str(args, "disk")
+                    .or_else(|| Self::arg_str(args, "path"))
+                    .or_else(|| Self::arg_str(args, "disk_name"))
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("disk identifier is required for eject_disk".to_string())
+                    })?;
+                let ejected = self.files.eject_disk(disk)?;
+                Ok(replies::disk_ejected(ar, &ejected))
             }
             "compress" => {
                 let mut sources = Self::arg_str_list(args, "source_paths");
@@ -963,6 +1025,10 @@ impl Tier1ToolExecutor {
             "screen_saver" => {
                 self.system.start_screen_saver()?;
                 Ok(replies::screen_saver_started(ar))
+            }
+            "stop_screen_saver" => {
+                self.system.stop_screen_saver()?;
+                Ok(replies::screen_saver_stopped(ar))
             }
             "focus" | "dnd" | "do_not_disturb" => {
                 let enabled = Self::parse_opt_bool(args, &["enabled", "value"]).unwrap_or(true);
@@ -1294,7 +1360,6 @@ impl Tier1ToolExecutor {
                 };
                 let sub = Self::arg_str(args, "subcommand")
                     .or_else(|| Self::arg_str(args, "value"))
-                    .or_else(|| Self::arg_str(args, "operation"))
                     .unwrap_or("playpause");
                 let query = Self::arg_str(args, "query");
                 let res = self.media.control_media_app(app, sub, query)?;
@@ -1766,6 +1831,47 @@ impl Tier1ToolExecutor {
                     format!("تم تحديث حالة رسالة البريد '{subj}'."),
                 ))
             }
+            "archive_email" => {
+                let subj = if let Some(msg_id) = Self::arg_str(args, "message_id") {
+                    self.communication.archive_email_by_id(msg_id)?
+                } else {
+                    let needle = Self::arg_str(args, "query")
+                        .or_else(|| Self::arg_str(args, "subject"))
+                        .or(recipient)
+                        .ok_or_else(|| {
+                            OsToolError::InvalidInput(
+                                "message_id, query, or subject is required for archive_email"
+                                    .to_string(),
+                            )
+                        })?;
+                    self.communication.archive_email(needle)?
+                };
+                Ok(replies::email_archived(ar, &subj))
+            }
+            "move_email" | "move_email_sensitive" => {
+                let dest = Self::arg_str(args, "destination_mailbox")
+                    .or_else(|| Self::arg_str(args, "mailbox"))
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput(
+                            "destination_mailbox is required for move_email".to_string(),
+                        )
+                    })?;
+                let subj = if let Some(msg_id) = Self::arg_str(args, "message_id") {
+                    self.communication.move_email_by_id(msg_id, dest)?
+                } else {
+                    let needle = Self::arg_str(args, "query")
+                        .or_else(|| Self::arg_str(args, "subject"))
+                        .or(recipient)
+                        .ok_or_else(|| {
+                            OsToolError::InvalidInput(
+                                "message_id, query, or subject is required for move_email"
+                                    .to_string(),
+                            )
+                        })?;
+                    self.communication.move_email(needle, dest)?
+                };
+                Ok(replies::email_moved(ar, &subj, dest))
+            }
             "facetime_call" | "phone_call" | "call" => {
                 let to = recipient.ok_or_else(|| {
                     OsToolError::InvalidInput("recipient is required to place a call".to_string())
@@ -2162,7 +2268,7 @@ fn score_file_candidates(matches: &[String], query: &str) -> Vec<OsToolCandidate
     scored
 }
 
-impl ToolExecutor for Tier1ToolExecutor {
+impl ToolExecutor for NativeOsToolExecutor {
     fn prepare_sensitive_target(
         &self,
         request: &OsToolRequest,
@@ -2613,7 +2719,7 @@ mod tests {
             Arc::new(MockFactory(sim_actions.clone())),
         ));
         let clear_guard = Arc::new(StaticSecureInput(SecureInputState::Clear));
-        let exec = Tier1ToolExecutor::new(
+        let exec = NativeOsToolExecutor::new(
             apps.clone(),
             windows.clone(),
             files.clone(),
@@ -2778,7 +2884,7 @@ mod tests {
             SecureInputState::SecureEventInputActive,
             SecureInputState::SecureTextFieldFocused,
         ] {
-            let blocked_exec = Tier1ToolExecutor::new(
+            let blocked_exec = NativeOsToolExecutor::new(
                 apps.clone(),
                 windows.clone(),
                 files.clone(),
@@ -2799,7 +2905,7 @@ mod tests {
         }
 
         // Permission error localized in Arabic
-        let denied_exec = Tier1ToolExecutor::new(
+        let denied_exec = NativeOsToolExecutor::new(
             apps,
             Arc::new(MockWindows {
                 deny_ax: true,
@@ -3248,7 +3354,7 @@ mod tests {
 
     #[test]
     fn executor_routes_domains_4_to_8_in_en_and_ar_with_tcc_and_fallback_handling() {
-        let exec = Tier1ToolExecutor::new(
+        let exec = NativeOsToolExecutor::new(
             Arc::new(MockApps::default()),
             Arc::new(MockWindows::default()),
             Arc::new(MockFiles::default()),
@@ -3405,7 +3511,7 @@ mod tests {
     #[test]
     fn secure_input_blocks_screen_capture_and_media_subcommand_routes_cleanly() {
         let build_exec = |state: SecureInputState| {
-            Tier1ToolExecutor::new(
+            NativeOsToolExecutor::new(
                 Arc::new(MockApps::default()),
                 Arc::new(MockWindows::default()),
                 Arc::new(MockFiles::default()),
@@ -3507,7 +3613,7 @@ mod tests {
             .unwrap();
         assert_eq!(rel_bright, "Decreased display brightness.");
 
-        let pm_exec = Tier1ToolExecutor::new(
+        let pm_exec = NativeOsToolExecutor::new(
             Arc::new(MockApps {
                 frontmost_bundle_id: Some("com.1password.1password".to_string()),
                 ..Default::default()
@@ -3711,7 +3817,7 @@ mod tests {
                 "/Users/owner/Documents/report.pdf".to_string(),
             ],
         });
-        let exec = Tier1ToolExecutor::new(
+        let exec = NativeOsToolExecutor::new(
             Arc::new(MockApps::default()),
             Arc::new(MockWindows::default()),
             files.clone(),
@@ -3912,7 +4018,7 @@ mod tests {
         }
 
         let opener = Arc::new(MockUrlOpener::default());
-        let exec = Tier1ToolExecutor::new(
+        let exec = NativeOsToolExecutor::new(
             Arc::new(MockApps::default()),
             Arc::new(MockWindows::default()),
             Arc::new(MockFiles::default()),
@@ -4001,5 +4107,184 @@ mod tests {
             })
             .unwrap();
         assert!(created_out.contains("Alice"));
+    }
+
+    #[test]
+    fn domains_2_3_4_8_new_operations_execute_with_localized_replies() {
+        #[derive(Default)]
+        struct DomainWinMock(Mutex<Vec<String>>);
+        impl WindowManagerAdapter for DomainWinMock {
+            fn list_windows(&self, _: Option<&str>) -> Result<Vec<WindowInfo>, OsToolError> { Ok(vec![]) }
+            fn focus_window(&self, _: &WindowTarget) -> Result<String, OsToolError> { Ok("Safari".into()) }
+            fn snap_window(&self, t: &WindowTarget, p: SnapPreset) -> Result<String, OsToolError> {
+                let app = t.app_name.clone().unwrap_or_default();
+                self.0.lock().unwrap().push(format!("snap:{app}:{}", p.label()));
+                Ok(app)
+            }
+            fn move_resize_window(&self, _: &WindowTarget, _: ScreenRect) -> Result<String, OsToolError> { Ok("Safari".into()) }
+            fn tile_two_up(&self, a: &str, b: &str) -> Result<(String, String), OsToolError> { Ok((a.into(), b.into())) }
+            fn set_minimized(&self, _: &WindowTarget, _: bool) -> Result<String, OsToolError> { Ok("Safari".into()) }
+            fn close_window(&self, _: &WindowTarget) -> Result<String, OsToolError> { Ok("Safari".into()) }
+            fn toggle_fullscreen(&self, _: &WindowTarget) -> Result<(String, bool), OsToolError> { Ok(("Safari".into(), true)) }
+            fn trigger_spaces_view(&self, v: SpacesView) -> Result<SpacesView, OsToolError> { Ok(v) }
+            fn set_stage_manager(&self, e: bool) -> Result<bool, OsToolError> { Ok(e) }
+            fn click_menu_bar_item(&self, app: Option<&str>, path: &[String]) -> Result<String, OsToolError> {
+                let label = app.unwrap_or("Preview").to_string();
+                self.0.lock().unwrap().push(format!("menu:{label}:{}", path.join(">")));
+                Ok(label)
+            }
+        }
+
+        #[derive(Default)]
+        struct DomainFilesMock;
+        impl FileManagerAdapter for DomainFilesMock {
+            fn search_files(&self, _: &str, _: Option<&str>, _: Option<&str>, _: bool, _: usize) -> Result<Vec<String>, OsToolError> { Ok(vec![]) }
+            fn file_metadata(&self, p: &str) -> Result<FileMetadataInfo, OsToolError> {
+                Ok(FileMetadataInfo { path: p.into(), is_dir: false, size_bytes: 0, modified_epoch_secs: None, kind: None })
+            }
+            fn open_path(&self, p: &str, _: Option<&str>) -> Result<String, OsToolError> { Ok(p.into()) }
+            fn reveal_in_finder(&self, p: &str) -> Result<String, OsToolError> { Ok(p.into()) }
+            fn create_folder(&self, _: Option<&str>, n: &str) -> Result<String, OsToolError> { Ok(n.into()) }
+            fn copy_path(&self, _: &str, d: &str, _: bool) -> Result<String, OsToolError> { Ok(d.into()) }
+            fn move_or_rename(&self, _: &str, d: &str) -> Result<String, OsToolError> { Ok(d.into()) }
+            fn trash_paths(&self, p: &[String]) -> Result<Vec<String>, OsToolError> { Ok(p.to_vec()) }
+            fn empty_trash(&self) -> Result<String, OsToolError> { Ok("emptied".into()) }
+            fn compress_paths(&self, _: &[String], o: &str, _: bool) -> Result<String, OsToolError> { Ok(o.into()) }
+            fn convert_image(&self, o: &ImageConvertOptions) -> Result<String, OsToolError> { Ok(o.input_path.clone()) }
+            fn convert_document(&self, i: &str, _: &str, _: Option<&str>, _: bool) -> Result<String, OsToolError> { Ok(i.into()) }
+            fn finder_selection(&self) -> Result<Vec<String>, OsToolError> { Ok(vec!["/Users/owner/Desktop/a.txt".into()]) }
+            fn list_disks(&self) -> Result<Vec<String>, OsToolError> { Ok(vec!["/dev/disk4 (external)".into()]) }
+            fn mount_disk(&self, d: &str) -> Result<String, OsToolError> { Ok(d.into()) }
+            fn eject_disk(&self, d: &str) -> Result<String, OsToolError> { Ok(d.into()) }
+        }
+
+        #[derive(Default)]
+        struct DomainSysMock(Mutex<bool>);
+        impl SystemSettingsAdapter for DomainSysMock {
+            fn lock_screen(&self) -> Result<crate::os_tools::FallbackOutcome<()>, OsToolError> { Ok(crate::os_tools::FallbackOutcome::native(())) }
+            fn display_sleep(&self) -> Result<(), OsToolError> { Ok(()) }
+            fn power_action(&self, _: PowerAction) -> Result<(), OsToolError> { Ok(()) }
+            fn caffeinate_start(&self, _: Option<u64>) -> Result<u64, OsToolError> { Ok(1) }
+            fn caffeinate_stop(&self) -> Result<bool, OsToolError> { Ok(true) }
+            fn battery_status(&self) -> Result<String, OsToolError> { Ok("100%".into()) }
+            fn low_power_mode(&self, e: Option<bool>) -> Result<Option<bool>, OsToolError> { Ok(e) }
+            fn set_dark_mode(&self, e: Option<bool>) -> Result<bool, OsToolError> { Ok(e.unwrap_or(false)) }
+            fn set_brightness(&self, _: Option<f32>, _: Option<f32>) -> Result<crate::os_tools::FallbackOutcome<Option<f32>>, OsToolError> { Ok(crate::os_tools::FallbackOutcome::native(None)) }
+            fn set_night_shift(&self, e: bool) -> Result<crate::os_tools::FallbackOutcome<crate::os_tools::system::ToggleOutcome>, OsToolError> { Ok(crate::os_tools::FallbackOutcome::native(crate::os_tools::system::ToggleOutcome { enabled: e, opened_settings_only: false })) }
+            fn set_true_tone(&self, e: bool) -> Result<crate::os_tools::FallbackOutcome<crate::os_tools::system::ToggleOutcome>, OsToolError> { Ok(crate::os_tools::FallbackOutcome::native(crate::os_tools::system::ToggleOutcome { enabled: e, opened_settings_only: false })) }
+            fn set_wallpaper(&self, p: &str) -> Result<String, OsToolError> { Ok(p.into()) }
+            fn configure_dock(&self, _: Option<bool>, _: Option<&str>, _: Option<u32>) -> Result<String, OsToolError> { Ok("ok".into()) }
+            fn start_screen_saver(&self) -> Result<(), OsToolError> { Ok(()) }
+            fn stop_screen_saver(&self) -> Result<(), OsToolError> { *self.0.lock().unwrap() = true; Ok(()) }
+            fn set_focus_mode(&self, m: Option<&str>, e: bool) -> Result<crate::os_tools::system::FocusOutcome, OsToolError> { Ok(crate::os_tools::system::FocusOutcome { label: m.unwrap_or("DND").into(), enabled: e, opened_settings_only: false }) }
+            fn open_settings_pane(&self, p: &str) -> Result<String, OsToolError> { Ok(p.into()) }
+            fn system_info(&self) -> Result<String, OsToolError> { Ok("mac".into()) }
+            fn check_software_updates(&self) -> Result<String, OsToolError> { Ok("up to date".into()) }
+            fn time_machine(&self, _: TimeMachineOp) -> Result<String, OsToolError> { Ok("ok".into()) }
+        }
+
+        struct DomainCommMock;
+        impl CommunicationAdapter for DomainCommMock {
+            fn search_contacts(&self, _: &str, _: usize) -> Result<Vec<ContactInfo>, OsToolError> { Ok(vec![]) }
+            fn create_contact(&self, i: &CreateContactInput) -> Result<ContactInfo, OsToolError> {
+                Ok(ContactInfo { identifier: "c-1".into(), full_name: i.given_name.clone(), phones: vec![], emails: vec![], organization: None })
+            }
+            fn delete_contact(&self, q: &str) -> Result<String, OsToolError> { Ok(q.into()) }
+            fn send_message(&self, r: &str, _: &str, _: MessageService) -> Result<String, OsToolError> { Ok(r.into()) }
+            fn open_chat(&self, r: &str, _: Option<&str>) -> Result<String, OsToolError> { Ok(r.into()) }
+            fn list_unread_emails(&self, _: usize) -> Result<Vec<EmailSummary>, OsToolError> { Ok(vec![]) }
+            fn search_emails(&self, _: &str, _: usize) -> Result<Vec<EmailSummary>, OsToolError> { Ok(vec![]) }
+            fn draft_email(&self, i: &EmailDraftInput) -> Result<String, OsToolError> { Ok(i.subject.clone()) }
+            fn send_email(&self, i: &EmailDraftInput) -> Result<String, OsToolError> { Ok(i.subject.clone()) }
+            fn flag_or_mark_email(&self, s: &str, _: Option<bool>, _: Option<bool>) -> Result<String, OsToolError> { Ok(s.into()) }
+            fn delete_email(&self, s: &str) -> Result<String, OsToolError> { Ok(s.into()) }
+            fn archive_email_by_id(&self, id: &str) -> Result<String, OsToolError> { Ok(format!("Email {id}")) }
+            fn move_email_by_id(&self, id: &str, dest: &str) -> Result<String, OsToolError> { Ok(format!("Email {id}->{dest}")) }
+            fn place_call(&self, r: &str, _: CallKind) -> Result<String, OsToolError> { Ok(r.into()) }
+        }
+
+        let win = Arc::new(DomainWinMock::default());
+        let sys = Arc::new(DomainSysMock::default());
+        let exec = NativeOsToolExecutor::new(
+            Arc::new(MockApps::default()),
+            win.clone(),
+            Arc::new(DomainFilesMock),
+            Arc::new(MockUtilities::default()),
+            None,
+            Arc::new(StaticSecureInput(SecureInputState::Clear)),
+        )
+        .with_system(sys.clone())
+        .with_communication(Arc::new(DomainCommMock));
+
+        let three = exec.execute(&OsToolRequest {
+            request_id: "w3".into(),
+            tool_name: "manage_window".into(),
+            operation: Some("three_up".into()),
+            arguments: Some(json!({"operation": "three_up", "apps": ["Safari", "Terminal", "Notes"]})),
+            ..Default::default()
+        }).unwrap();
+        assert!(three.contains("three_up") && three.contains("Safari"));
+        assert_eq!(win.0.lock().unwrap().len(), 3);
+
+        let menu = exec.execute(&OsToolRequest {
+            request_id: "wm".into(),
+            tool_name: "manage_window".into(),
+            operation: Some("click_menu_bar_item".into()),
+            arguments: Some(json!({"operation": "click_menu_bar_item", "app_name": "Preview", "menu_path": ["File", "Export"]})),
+            ..Default::default()
+        }).unwrap();
+        assert!(menu.contains("File > Export"));
+
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "fs1".into(),
+            tool_name: "manage_files".into(),
+            operation: Some("get_finder_selection".into()),
+            ..Default::default()
+        }).unwrap().contains("a.txt"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "fd1".into(),
+            tool_name: "manage_files".into(),
+            operation: Some("list_disks".into()),
+            ..Default::default()
+        }).unwrap().contains("/dev/disk4"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "fm1".into(),
+            tool_name: "manage_files".into(),
+            operation: Some("mount_disk".into()),
+            arguments: Some(json!({"operation": "mount_disk", "disk": "disk4s1"})),
+            ..Default::default()
+        }).unwrap().contains("disk4s1"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "fe1".into(),
+            tool_name: "manage_files".into(),
+            operation: Some("eject_disk".into()),
+            arguments: Some(json!({"operation": "eject_disk", "disk": "disk4s1"})),
+            ..Default::default()
+        }).unwrap().contains("disk4s1"));
+
+        let ss_ar = exec.execute(&OsToolRequest {
+            request_id: "ss1".into(),
+            tool_name: "set_system_setting".into(),
+            language: Some("ar".into()),
+            operation: Some("stop_screen_saver".into()),
+            ..Default::default()
+        }).unwrap();
+        assert!(ss_ar.contains("شاشة التوقف"));
+        assert!(*sys.0.lock().unwrap());
+
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "em1".into(),
+            tool_name: "send_message".into(),
+            operation: Some("archive_email".into()),
+            arguments: Some(json!({"operation": "archive_email", "message_id": "42"})),
+            ..Default::default()
+        }).unwrap().contains("Email 42"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "em2".into(),
+            tool_name: "send_message".into(),
+            operation: Some("move_email".into()),
+            arguments: Some(json!({"operation": "move_email", "message_id": "42", "destination_mailbox": "Projects"})),
+            ..Default::default()
+        }).unwrap().contains("Projects"));
     }
 }

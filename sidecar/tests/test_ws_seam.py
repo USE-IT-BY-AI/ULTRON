@@ -2882,6 +2882,43 @@ def test_tier1_tool_registry_schemas_and_safe_rankable_guards() -> None:
     assert '"create"' in confirmation_rs
     assert '"open_url"' in confirmation_rs
 
+    # GLOSSARY alignment: BrainError.owner_message + canonical `operation` param on manage_window & media_control
+    from app.brain.llm_client import BrainError
+
+    err = BrainError("not_configured", "missing")
+    assert not hasattr(err, "user_message")
+    assert "Settings" in err.owner_message("en")
+    assert "الإعدادات" in err.owner_message("ar")
+
+    win_tool = reg.get("manage_window")
+    media_tool = reg.get("media_control")
+    assert win_tool is not None and win_tool.parameters["required"] == ["operation"]
+    assert "operation" in win_tool.parameters["properties"]
+    assert "action" not in win_tool.parameters["properties"]
+    assert media_tool is not None and media_tool.parameters["required"] == ["operation"]
+    assert "operation" in media_tool.parameters["properties"]
+    assert "action" not in media_tool.parameters["properties"]
+    assert reg.is_safe_rankable("manage_window", {"operation": "snap_left"}) is True
+    assert reg.is_safe_rankable("manage_window", {"operation": "three_up"}) is True
+    assert reg.is_safe_rankable("manage_window", {"operation": "corners"}) is True
+    # click_menu_bar_item stays out of safe_operations so ambiguous menu targets ask a Clarifying Question
+    # (Rust still allows non-destructive menu navigation items as Safe).
+    assert reg.is_safe_rankable("manage_window", {"operation": "click_menu_bar_item"}) is False
+    assert reg.is_safe_rankable("manage_files", {"operation": "get_finder_selection"}) is True
+    assert reg.is_safe_rankable("manage_files", {"operation": "list_disks"}) is True
+    assert reg.is_safe_rankable("manage_files", {"operation": "mount_disk", "disk": "disk4s1"}) is False
+    assert reg.is_safe_rankable("manage_files", {"operation": "eject_disk", "disk": "disk4s1"}) is False
+    assert reg.is_safe_rankable("set_system_setting", {"setting": "stop_screen_saver"}) is True
+    assert reg.is_safe_rankable("send_message", {"operation": "archive_email", "message_id": "42"}) is True
+    assert reg.is_safe_rankable("send_message", {"operation": "move_email", "message_id": "42", "destination_mailbox": "Projects"}) is True
+    assert reg.is_safe_rankable("send_message", {"operation": "move_email", "message_id": "42", "destination_mailbox": "Trash"}) is False
+    assert reg.is_safe_rankable("send_message", {"operation": "move_email", "message_id": "42", "destination_mailbox": "   ", "mailbox": "Trash"}) is False
+    assert reg.is_safe_rankable("send_message", {"operation": "move_email", "message_id": "42", "destination_mailbox": "Junk Mail"}) is False
+    assert reg.is_safe_rankable("send_message", {"operation": "move_email", "message_id": "42"}) is False
+    assert reg.is_safe_rankable("media_control", {"operation": "play_pause"}) is True
+    assert reg.is_safe_rankable("media_control", {"operation": "record_screen"}) is False
+    assert reg.is_safe_rankable("media_control", {"operation": "play_pause", "action": "record_screen"}) is False
+
 
 def test_ws_tier1_domains_language_strict_voice_clipboard_redaction_and_errors(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -2899,7 +2936,7 @@ def test_ws_tier1_domains_language_strict_voice_clipboard_redaction_and_errors(
     stt_stub.queue_json(200, {"text": "رتب نافذة Safari على اليسار", "language": "arabic"})
     llm_stub.queue_response(
         200,
-        _chat_tool_call_response("manage_window", {"action": "snap_left", "app_name": "Safari"}),
+        _chat_tool_call_response("manage_window", {"operation": "snap_left", "app_name": "Safari"}),
     )
     # 2) Domain 1: Force quit -> confirmed_by="strict_voice" -> Audit Log must upgrade to verified_strict
     llm_stub.queue_response(
@@ -3449,4 +3486,54 @@ def test_ws_audio_transcribe_rpc_transcribes_without_router_while_tool_request_p
     finally:
         stt_stub.close()
         llm_stub.close()
+
+
+def test_ws_audit_append_and_error_handling(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db_path = tmp_path / "audit_ws.db"
+    monkeypatch.setenv("ULTRON_MEMORY_DB_PATH", str(db_path))
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+
+    client = TestClient(app)
+    with client.websocket_connect(
+        "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+    ) as ws:
+        ws.send_json(
+            {
+                "type": "audit.append",
+                "id": "app-1",
+                "cmd_id": "cmd-vp-1",
+                "command_text": "delete file",
+                "voiceprint_status": "failed",
+                "voiceprint_score": True,
+                "handled_by": "voiceprint_gate",
+                "action": "voiceprint_check",
+                "outcome": "rejected",
+                "reply_text": "Rejected",
+            }
+        )
+        res = ws.receive_json()
+        assert res == {"type": "audit.append_result", "id": "app-1", "ok": True}
+
+        ws.send_json(
+            {
+                "type": "audit.query",
+                "id": "q-bad",
+                "start_at": "not-a-timestamp",
+            }
+        )
+        err = ws.receive_json()
+        assert err["type"] == "audit.error"
+        assert err["id"] == "q-bad"
+
+        # WS session must remain usable after audit.error.
+        ws.send_json({"type": "audit.query", "id": "q-ok"})
+        page = ws.receive_json()
+        assert page["type"] == "audit.query_result"
+        assert page["id"] == "q-ok"
+        assert page["total_count"] == 1
+        assert page["entries"][0]["cmd_id"] == "cmd-vp-1"
+        assert page["entries"][0]["voiceprint_score"] is None
+
 

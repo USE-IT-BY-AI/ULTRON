@@ -44,15 +44,6 @@ const ACTIVE_STATUSES: ReadonlySet<HudStatus> = new Set<HudStatus>([
   "confirming",
 ]);
 
-export function createInitialHudViewState(): HudViewState {
-  return {
-    status: "standby",
-    transcript: "",
-    detail: "",
-    visible: false,
-  };
-}
-
 export function isActiveStatus(status: HudStatus): boolean {
   return ACTIVE_STATUSES.has(status);
 }
@@ -112,40 +103,4 @@ export function parseUiStateUpdate(raw: unknown): UiStateUpdatePayload | null {
         : undefined,
     confirmation: parseConfirmationPayload(record.confirmation),
   };
-}
-
-export function reduceHudState(
-  current: HudViewState,
-  rawMessage: unknown
-): HudViewState {
-  const payload = parseUiStateUpdate(rawMessage);
-  if (!payload) {
-    return current;
-  }
-
-  const notice = payload.notice;
-  const active = isActiveStatus(payload.state);
-  const visible = active || notice !== undefined;
-  if (!visible) {
-    return {
-      status: payload.state,
-      transcript: "",
-      detail: "",
-      visible: false,
-    };
-  }
-
-  const next: HudViewState = {
-    status: payload.state,
-    transcript: payload.transcript ?? (active ? current.transcript : ""),
-    detail: payload.detail ?? "",
-    visible: true,
-  };
-  if (notice !== undefined) {
-    next.notice = notice;
-  }
-  if (payload.state === "confirming" && payload.confirmation !== undefined) {
-    next.confirmation = payload.confirmation;
-  }
-  return next;
 }

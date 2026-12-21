@@ -115,17 +115,6 @@ impl AudioCaptureController for NoopAudioCaptureController {
     fn abort_capture(&self) {}
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct VerifiedVoiceConfirmation {
-    pub action_id: String,
-    pub voiceprint_score: f32,
-    pub threshold: f32,
-}
-
-pub trait ConfirmationGate: Send + Sync {
-    fn on_voice_confirmation(&self, confirmation: VerifiedVoiceConfirmation) -> Result<(), String>;
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AbortReason {
     KillSwitch,
@@ -140,15 +129,6 @@ impl AbortReason {
             Self::PhysicalInputOverride => "physical_input_override",
             Self::HostAbort => "host_abort",
         }
-    }
-}
-
-#[derive(Default)]
-pub struct NoopConfirmationGate;
-
-impl ConfirmationGate for NoopConfirmationGate {
-    fn on_voice_confirmation(&self, _confirmation: VerifiedVoiceConfirmation) -> Result<(), String> {
-        Ok(())
     }
 }
 
@@ -208,6 +188,32 @@ impl ConfirmationAnnouncer for NoopConfirmationAnnouncer {
     fn announce(&self, _pending: &PendingConfirmation) {}
 }
 
+const AUDIT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone)]
+enum AuditRpcResponse {
+    Query(AuditLogPage),
+    Purge(AuditPurgeResult),
+    Append { ok: bool },
+}
+
+#[derive(Debug, Clone)]
+enum AuditRpcFailure {
+    Transport,
+    AppError(String),
+}
+
+type PendingAuditWaiters =
+    Arc<Mutex<HashMap<String, mpsc::Sender<Result<AuditRpcResponse, AuditRpcFailure>>>>>;
+
+fn fail_pending_audit(pending_map: &PendingAuditWaiters) {
+    if let Ok(mut map) = pending_map.lock() {
+        for (_, tx) in map.drain() {
+            let _ = tx.send(Err(AuditRpcFailure::Transport));
+        }
+    }
+}
+
 type PendingTranscribeWaiters =
     Arc<Mutex<HashMap<String, mpsc::Sender<Result<AudioTranscribeResult, HostError>>>>>;
 
@@ -242,7 +248,6 @@ pub struct UltronHost {
     audio_output: Arc<dyn AudioOutputAdapter>,
     audio_capture: Mutex<Arc<dyn AudioCaptureController>>,
     voiceprint_gate: Mutex<Option<Arc<VoiceprintGate>>>,
-    confirmation_gate: Mutex<Arc<dyn ConfirmationGate>>,
     confirmation_engine: Mutex<Arc<ConfirmationGateEngine>>,
     tool_executor: Mutex<Arc<dyn ToolExecutor>>,
     confirmation_announcer: Mutex<Arc<dyn ConfirmationAnnouncer>>,
@@ -253,6 +258,7 @@ pub struct UltronHost {
     session_sender: Mutex<Option<Arc<dyn IpcSender>>>,
     session_receiver: Mutex<Option<Box<dyn IpcReceiver>>>,
     pending_transcriptions: PendingTranscribeWaiters,
+    pending_audit: PendingAuditWaiters,
     hud_gate: Mutex<()>,
     latest_state: Mutex<UiStateUpdate>,
     abort_signal: (Mutex<bool>, Condvar),
@@ -319,7 +325,6 @@ impl UltronHost {
             audio_output: Arc::new(NoopAudioOutputAdapter),
             audio_capture: Mutex::new(Arc::new(NoopAudioCaptureController)),
             voiceprint_gate: Mutex::new(None),
-            confirmation_gate: Mutex::new(Arc::new(NoopConfirmationGate)),
             confirmation_engine: Mutex::new(Arc::new(ConfirmationGateEngine::new(Arc::new(
                 LocalAuthenticationAuthenticator,
             )))),
@@ -332,6 +337,7 @@ impl UltronHost {
             session_sender: Mutex::new(None),
             session_receiver: Mutex::new(None),
             pending_transcriptions: Arc::new(Mutex::new(HashMap::new())),
+            pending_audit: Arc::new(Mutex::new(HashMap::new())),
             hud_gate: Mutex::new(()),
             latest_state: Mutex::new(UiStateUpdate::new(UltronState::Standby, "", "")),
             abort_signal: (Mutex::new(false), Condvar::new()),
@@ -360,7 +366,53 @@ impl UltronHost {
         self
     }
 
+    fn send_audit_rpc(
+        &self,
+        make_msg: impl FnOnce(String) -> IpcOutbound,
+    ) -> Option<Result<AuditRpcResponse, AuditRpcFailure>> {
+        let sender = self
+            .session_sender
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())?;
+        let seq = self.next_command_seq.fetch_add(1, Ordering::SeqCst);
+        let req_id = format!("audit-{seq}");
+        let (tx, rx) = mpsc::channel();
+        if let Ok(mut map) = self.pending_audit.lock() {
+            map.insert(req_id.clone(), tx);
+        } else {
+            return Some(Err(AuditRpcFailure::Transport));
+        }
+
+        if sender.send(&make_msg(req_id.clone())).is_err() {
+            if let Ok(mut map) = self.pending_audit.lock() {
+                map.remove(&req_id);
+            }
+            return Some(Err(AuditRpcFailure::Transport));
+        }
+
+        match rx.recv_timeout(AUDIT_RPC_TIMEOUT) {
+            Ok(res) => Some(res),
+            Err(_) => {
+                if let Ok(mut map) = self.pending_audit.lock() {
+                    map.remove(&req_id);
+                }
+                Some(Err(AuditRpcFailure::Transport))
+            }
+        }
+    }
+
     pub fn query_audit_logs(&self, query: &AuditLogQuery) -> Result<AuditLogPage, HostError> {
+        if let Some(ws_res) = self.send_audit_rpc(|id| IpcOutbound::AuditQuery {
+            id,
+            query: query.clone(),
+        }) {
+            match ws_res {
+                Ok(AuditRpcResponse::Query(page)) => return Ok(page),
+                Err(AuditRpcFailure::AppError(msg)) => return Err(HostError::Protocol(msg)),
+                Ok(_) | Err(AuditRpcFailure::Transport) => {}
+            }
+        }
         let store = self
             .audit_store
             .lock()
@@ -370,6 +422,19 @@ impl UltronHost {
     }
 
     pub fn purge_audit_logs(&self, request: &AuditPurgeRequest) -> Result<AuditPurgeResult, HostError> {
+        if let Some(ws_res) = self.send_audit_rpc(|id| IpcOutbound::AuditPurge {
+            id,
+            owner_confirmed: true,
+            request: request.clone(),
+        }) {
+            match ws_res {
+                Ok(AuditRpcResponse::Purge(result)) => return Ok(result),
+                Err(AuditRpcFailure::AppError(msg)) => {
+                    return Err(HostError::Settings(SettingsError::Validation(msg)))
+                }
+                Ok(_) | Err(AuditRpcFailure::Transport) => {}
+            }
+        }
         let store = self
             .audit_store
             .lock()
@@ -379,7 +444,15 @@ impl UltronHost {
     }
 
     pub fn record_audit_event(&self, event: AuditAppendRequest) {
-        if let Ok(store) = self.audit_store.lock() {
+        if let Some(ws_res) = self.send_audit_rpc(|id| IpcOutbound::AuditAppend {
+            id,
+            request: event.clone(),
+        }) {
+            if matches!(ws_res, Ok(AuditRpcResponse::Append { ok: true })) {
+                return;
+            }
+        }
+        if let Ok(store) = self.audit_store.lock().map(|g| g.clone()) {
             let _ = store.append_entry(&event);
         }
     }
@@ -429,22 +502,6 @@ impl UltronHost {
 
     pub fn voiceprint_gate(&self) -> Option<Arc<VoiceprintGate>> {
         self.voiceprint_gate.lock().ok().and_then(|g| g.clone())
-    }
-
-    pub fn with_confirmation_gate(self, gate: Arc<dyn ConfirmationGate>) -> Self {
-        if let Ok(mut guard) = self.confirmation_gate.lock() {
-            *guard = gate;
-        }
-        self
-    }
-
-    pub fn set_confirmation_gate(&self, gate: Arc<dyn ConfirmationGate>) -> Result<(), HostError> {
-        let mut guard = self
-            .confirmation_gate
-            .lock()
-            .map_err(|_| HostError::LockPoisoned)?;
-        *guard = gate;
-        Ok(())
     }
 
     pub fn with_confirmation_engine(self, engine: Arc<ConfirmationGateEngine>) -> Self {
@@ -759,18 +816,6 @@ impl UltronHost {
         let _ = self
             .confirmation_engine()
             .submit_strict_voice(Some(action_id), true, false);
-        let confirm_gate = self
-            .confirmation_gate
-            .lock()
-            .map_err(|_| HostError::LockPoisoned)?
-            .clone();
-        confirm_gate
-            .on_voice_confirmation(VerifiedVoiceConfirmation {
-                action_id: action_id.to_string(),
-                voiceprint_score: outcome.score,
-                threshold: outcome.threshold,
-            })
-            .map_err(HostError::Protocol)?;
         Ok(true)
     }
 
@@ -1281,7 +1326,12 @@ impl UltronHost {
             };
 
             match msg {
-                IpcInbound::ConfigSynced | IpcInbound::AudioTranscribeResult(_) => continue,
+                IpcInbound::ConfigSynced
+                | IpcInbound::AudioTranscribeResult(_)
+                | IpcInbound::AuditQueryResult(_)
+                | IpcInbound::AuditPurgeResult(_)
+                | IpcInbound::AuditAppendResult(_)
+                | IpcInbound::AuditError(_) => continue,
                 IpcInbound::UiStateUpdate(update) => {
                     if update.state.is_active() {
                         if !self.is_aborted() {
@@ -1614,8 +1664,10 @@ impl UltronHost {
                 &self.pending_transcriptions,
                 &HostError::Protocol("IPC reconnected".to_string()),
             );
+            fail_pending_audit(&self.pending_audit);
             let (session_tx, session_rx) = mpsc::channel();
             let pending_map = self.pending_transcriptions.clone();
+            let pending_audit_map = self.pending_audit.clone();
             let reader = std::thread::Builder::new()
                 .name("ultron-ipc-reader".to_string())
                 .spawn(move || loop {
@@ -1624,6 +1676,34 @@ impl UltronHost {
                             if let Ok(mut map) = pending_map.lock() {
                                 if let Some(tx) = map.remove(&res.id) {
                                     let _ = tx.send(Ok(res));
+                                }
+                            }
+                        }
+                        Ok(Some(IpcInbound::AuditQueryResult(res))) => {
+                            if let Ok(mut map) = pending_audit_map.lock() {
+                                if let Some(tx) = map.remove(&res.id) {
+                                    let _ = tx.send(Ok(AuditRpcResponse::Query(res.page)));
+                                }
+                            }
+                        }
+                        Ok(Some(IpcInbound::AuditPurgeResult(res))) => {
+                            if let Ok(mut map) = pending_audit_map.lock() {
+                                if let Some(tx) = map.remove(&res.id) {
+                                    let _ = tx.send(Ok(AuditRpcResponse::Purge(res.result)));
+                                }
+                            }
+                        }
+                        Ok(Some(IpcInbound::AuditAppendResult(res))) => {
+                            if let Ok(mut map) = pending_audit_map.lock() {
+                                if let Some(tx) = map.remove(&res.id) {
+                                    let _ = tx.send(Ok(AuditRpcResponse::Append { ok: res.ok }));
+                                }
+                            }
+                        }
+                        Ok(Some(IpcInbound::AuditError(res))) => {
+                            if let Ok(mut map) = pending_audit_map.lock() {
+                                if let Some(tx) = map.remove(&res.id) {
+                                    let _ = tx.send(Err(AuditRpcFailure::AppError(res.error)));
                                 }
                             }
                         }
@@ -1639,6 +1719,7 @@ impl UltronHost {
                                     "sidecar closed during transcription".to_string(),
                                 ),
                             );
+                            fail_pending_audit(&pending_audit_map);
                             let _ = session_tx.send(Ok(None));
                             break;
                         }
@@ -1647,6 +1728,7 @@ impl UltronHost {
                                 &pending_map,
                                 &HostError::Ipc(err.clone()),
                             );
+                            fail_pending_audit(&pending_audit_map);
                             let _ = session_tx.send(Err(err));
                             break;
                         }
@@ -1681,6 +1763,7 @@ impl UltronHost {
             &self.pending_transcriptions,
             &HostError::Protocol("IPC session cleared".to_string()),
         );
+        fail_pending_audit(&self.pending_audit);
         if let Ok(mut rev) = self.synced_config_revision.lock() {
             *rev = None;
         }
@@ -2028,7 +2111,11 @@ mod tests {
                 IpcOutbound::SecurityAbort { id, .. } => {
                     emit_abort_response(&self.inbound_tx, id);
                 }
-                IpcOutbound::OsToolResponse(_) | IpcOutbound::AudioTranscribe { .. } => {}
+                IpcOutbound::OsToolResponse(_)
+                | IpcOutbound::AudioTranscribe { .. }
+                | IpcOutbound::AuditQuery { .. }
+                | IpcOutbound::AuditPurge { .. }
+                | IpcOutbound::AuditAppend { .. } => {}
             }
             Ok(())
         }
@@ -3033,17 +3120,6 @@ mod tests {
                 true
             }
         }
-        struct RecordingConfirmationGate(Mutex<Vec<VerifiedVoiceConfirmation>>);
-        impl ConfirmationGate for RecordingConfirmationGate {
-            fn on_voice_confirmation(
-                &self,
-                confirmation: VerifiedVoiceConfirmation,
-            ) -> Result<(), String> {
-                self.0.lock().unwrap().push(confirmation);
-                Ok(())
-            }
-        }
-
         let uniq = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -3060,69 +3136,126 @@ mod tests {
             next_vec.clone(),
         ))));
         let gate = Arc::new(VoiceprintGate::new(store, verifier, 3));
-        let confirm_gate = Arc::new(RecordingConfirmationGate(Mutex::new(Vec::new())));
+        let engine = Arc::new(ConfirmationGateEngine::with_timeout(
+            Duration::from_secs(2),
+            Arc::new(LocalAuthenticationAuthenticator),
+        ));
 
         let launcher = Arc::new(FakeLauncher::new());
         let sidecar = SidecarManager::new(launcher, Arc::new(FakeClock::new()));
         let hud = Arc::new(FakeHudHost::new());
-        let host = UltronHost::new(sidecar, Arc::new(FakeTransport::auto()), hud)
-            .with_voiceprint_gate(gate)
-            .with_confirmation_gate(confirm_gate.clone());
+        let host = Arc::new(
+            UltronHost::new(sidecar, Arc::new(FakeTransport::auto()), hud)
+                .with_voiceprint_gate(gate)
+                .with_confirmation_engine(engine.clone()),
+        );
+
+        let engine_wait = engine.clone();
+        let (pending_tx, pending_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            engine_wait.evaluate_and_wait(
+                &crate::safety::SensitiveActionTarget::Tool {
+                    name: "trash_file".to_string(),
+                    operation: Some("trash".to_string()),
+                    target_summary: "report.pdf".to_string(),
+                },
+                "Trash report.pdf",
+                &crate::safety::CategoryLocks::default(),
+                false,
+                |pending| {
+                    let _ = pending_tx.send(pending.action_id.clone());
+                },
+            )
+        });
+        let action_id = pending_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("pending action id");
 
         assert!(
             !host
-                .evaluate_voice_confirmation("act-1", &vec![500i16; 1_000])
+                .evaluate_voice_confirmation(&action_id, &vec![500i16; 1_000])
                 .expect("borderline check"),
             "0.682 score must fail Strict 0.75 threshold"
         );
-        assert!(confirm_gate.0.lock().unwrap().is_empty());
+        assert!(engine.active_pending().is_some());
 
         *next_vec.lock().unwrap() = unit_vec(0, 2, 0.25); // ~0.97: passes Strict 0.75
         assert!(
             !host
-                .evaluate_voice_confirmation("act-1", &vec![500i16; 1_000])
+                .evaluate_voice_confirmation(&action_id, &vec![500i16; 1_000])
                 .expect("missing STT session must fail closed"),
             "Strict Voiceprint without spoken confirmation transcript must fail closed"
         );
-        assert!(confirm_gate.0.lock().unwrap().is_empty());
+        assert!(engine.active_pending().is_some());
 
         assert!(
             !host
                 .evaluate_voice_confirmation_with_transcript(
-                    "act-1",
-                    &vec![500i16; 1_000],
-                    Some("No, cancel."),
-                )
-                .expect("spoken rejection"),
-            "Strict Voiceprint + 'No, cancel.' must reject"
-        );
-        assert!(confirm_gate.0.lock().unwrap().is_empty());
-
-        assert!(
-            !host
-                .evaluate_voice_confirmation_with_transcript(
-                    "act-1",
+                    &action_id,
                     &vec![500i16; 1_000],
                     Some("Wait, what?"),
                 )
                 .expect("ambiguous speech"),
             "Strict Voiceprint + ambiguous speech must fail closed"
         );
-        assert!(confirm_gate.0.lock().unwrap().is_empty());
+        assert!(engine.active_pending().is_some());
 
         assert!(
             host.evaluate_voice_confirmation_with_transcript(
-                "act-1",
+                &action_id,
                 &vec![500i16; 1_000],
                 Some("Yes, confirm."),
             )
             .expect("verified owner confirmation"),
             "0.97 score + 'Yes, confirm.' must pass Strict 0.75 threshold"
         );
-        let delivered = confirm_gate.0.lock().unwrap();
-        assert_eq!(delivered.len(), 1);
-        assert_eq!(delivered[0].action_id, "act-1");
-        assert!(delivered[0].voiceprint_score >= 0.75);
+        assert!(matches!(
+            waiter.join().unwrap(),
+            GateOutcome::Confirmed {
+                channel: ConfirmationChannel::StrictVoice,
+                action_id: ref resolved_id,
+                ..
+            } if resolved_id == &action_id
+        ));
+
+        // Second gate confirms Strict Voiceprint + 'No, cancel.' rejects and resolves Rejected
+        let engine_wait2 = engine.clone();
+        let (pending_tx2, pending_rx2) = mpsc::channel();
+        let waiter2 = std::thread::spawn(move || {
+            engine_wait2.evaluate_and_wait(
+                &crate::safety::SensitiveActionTarget::Tool {
+                    name: "trash_file".to_string(),
+                    operation: Some("trash".to_string()),
+                    target_summary: "report.pdf".to_string(),
+                },
+                "Trash report.pdf",
+                &crate::safety::CategoryLocks::default(),
+                false,
+                |pending| {
+                    let _ = pending_tx2.send(pending.action_id.clone());
+                },
+            )
+        });
+        let action_id2 = pending_rx2
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second pending action id");
+        assert!(
+            !host
+                .evaluate_voice_confirmation_with_transcript(
+                    &action_id2,
+                    &vec![500i16; 1_000],
+                    Some("No, cancel."),
+                )
+                .expect("spoken rejection"),
+            "Strict Voiceprint + 'No, cancel.' must reject"
+        );
+        assert!(matches!(
+            waiter2.join().unwrap(),
+            GateOutcome::Rejected {
+                action_id: ref resolved_id,
+                ..
+            } if resolved_id == &action_id2
+        ));
 
         let _ = std::fs::remove_file(&vp_path);
     }
@@ -4145,11 +4278,362 @@ mod tests {
     }
 
     #[test]
+    fn warm_ws_audit_log_routes_query_purge_and_append_without_cli_fallback() {
+        use crate::ipc::{
+            AuditAppendResultPayload, AuditErrorPayload, AuditPurgeResultPayload,
+            AuditQueryResultPayload,
+        };
+        use crate::settings::audit::{AuditLogEntry, AuditPurgeScope};
+
+        struct CountingFallbackStore {
+            queries: AtomicUsize,
+            purges: AtomicUsize,
+            appends: AtomicUsize,
+        }
+        impl AuditLogStore for CountingFallbackStore {
+            fn query_entries(&self, _query: &AuditLogQuery) -> Result<AuditLogPage, SettingsError> {
+                self.queries.fetch_add(1, Ordering::SeqCst);
+                Ok(AuditLogPage::default())
+            }
+            fn purge_entries(
+                &self,
+                request: &AuditPurgeRequest,
+            ) -> Result<AuditPurgeResult, SettingsError> {
+                self.purges.fetch_add(1, Ordering::SeqCst);
+                Ok(AuditPurgeResult {
+                    scope: request.scope,
+                    deleted: 0,
+                })
+            }
+            fn append_entry(&self, _request: &AuditAppendRequest) -> Result<(), SettingsError> {
+                self.appends.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let fallback = Arc::new(CountingFallbackStore {
+            queries: AtomicUsize::new(0),
+            purges: AtomicUsize::new(0),
+            appends: AtomicUsize::new(0),
+        });
+        let (transport, inbound_tx, outbound) = FakeTransport::with_manual_channel();
+        let launcher = Arc::new(FakeLauncher::new());
+        let sidecar = SidecarManager::new(launcher, Arc::new(FakeClock::new()));
+        let hud = Arc::new(FakeHudHost::new());
+        let host = Arc::new(
+            UltronHost::new(sidecar, Arc::new(transport), hud).with_audit_store(fallback.clone()),
+        );
+
+        // Cold standby: routes straight to fallback CLI store without waking sidecar
+        assert_eq!(host.query_audit_logs(&AuditLogQuery::default()).unwrap().total_count, 0);
+        assert_eq!(fallback.queries.load(Ordering::SeqCst), 1);
+        let cold_purge = host
+            .purge_audit_logs(&AuditPurgeRequest {
+                scope: AuditPurgeScope::All,
+                start_at: None,
+                end_at: None,
+            })
+            .unwrap();
+        assert_eq!(cold_purge.deleted, 0);
+        assert_eq!(fallback.purges.load(Ordering::SeqCst), 1);
+
+        // Connect warm session
+        host.ensure_connected().unwrap();
+
+        // Responder thread replies to AuditQuery / AuditPurge / AuditAppend sent over WS
+        let stop_responder = Arc::new(AtomicBool::new(false));
+        let stop_clone = stop_responder.clone();
+        let out_clone = outbound.clone();
+        let tx_clone = inbound_tx.clone();
+
+        let received_appends = Arc::new(Mutex::new(Vec::<String>::new()));
+        let received_appends_bg = received_appends.clone();
+        let responder = std::thread::spawn(move || {
+            let mut seen = 0usize;
+            while !stop_clone.load(Ordering::SeqCst) {
+                let pending_msgs = {
+                    let guard = out_clone.lock().unwrap();
+                    if guard.len() > seen {
+                        let slice = guard[seen..].to_vec();
+                        seen = guard.len();
+                        slice
+                    } else {
+                        Vec::new()
+                    }
+                };
+                for msg in pending_msgs {
+                    match msg {
+                        IpcOutbound::AuditQuery { id, .. } => {
+                            let _ = tx_clone.send(Ok(Some(IpcInbound::AuditQueryResult(
+                                AuditQueryResultPayload {
+                                    id,
+                                    page: AuditLogPage {
+                                        entries: vec![AuditLogEntry {
+                                            id: 1,
+                                            created_at: "2026-12-21T00:00:00Z".into(),
+                                            created_at_ms: 1,
+                                            cmd_id: "ws-1".into(),
+                                            command_text: "Open Safari".into(),
+                                            voiceprint_status: "verified_standard".into(),
+                                            voiceprint_score: Some(0.88),
+                                            handled_by: "router".into(),
+                                            action: "tool_call".into(),
+                                            tool_tier: Some(1),
+                                            tool_name: Some("open_application".into()),
+                                            action_summary: None,
+                                            outcome: "success".into(),
+                                            reply_text: "Opened Safari.".into(),
+                                            error_code: None,
+                                        }],
+                                        total_count: 1,
+                                    },
+                                },
+                            ))));
+                        }
+                        IpcOutbound::AuditPurge {
+                            id,
+                            owner_confirmed,
+                            request,
+                        } => {
+                            assert!(owner_confirmed);
+                            if request.scope == AuditPurgeScope::DateRange
+                                && request.start_at.is_none()
+                                && request.end_at.is_none()
+                            {
+                                let _ = tx_clone.send(Ok(Some(IpcInbound::AuditError(
+                                    AuditErrorPayload {
+                                        id,
+                                        error: "Date-range purge requires start_at or end_at."
+                                            .into(),
+                                    },
+                                ))));
+                            } else {
+                                let _ = tx_clone.send(Ok(Some(IpcInbound::AuditPurgeResult(
+                                    AuditPurgeResultPayload {
+                                        id,
+                                        result: AuditPurgeResult {
+                                            scope: request.scope,
+                                            deleted: 1,
+                                        },
+                                    },
+                                ))));
+                            }
+                        }
+                        IpcOutbound::AuditAppend { id, request } => {
+                            received_appends_bg
+                                .lock()
+                                .unwrap()
+                                .push(request.cmd_id.clone());
+                            let _ = tx_clone.send(Ok(Some(IpcInbound::AuditAppendResult(
+                                AuditAppendResultPayload { id, ok: true },
+                            ))));
+                        }
+                        _ => {}
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let page = host.query_audit_logs(&AuditLogQuery::default()).unwrap();
+        assert_eq!(page.total_count, 1);
+        assert_eq!(page.entries[0].cmd_id, "ws-1");
+
+        // App error from sidecar surfaces cleanly without triggering CLI fallback
+        let err = host
+            .purge_audit_logs(&AuditPurgeRequest {
+                scope: AuditPurgeScope::DateRange,
+                start_at: None,
+                end_at: None,
+            })
+            .unwrap_err();
+        assert!(matches!(err, HostError::Settings(SettingsError::Validation(_))));
+
+        let purged = host
+            .purge_audit_logs(&AuditPurgeRequest {
+                scope: AuditPurgeScope::All,
+                start_at: None,
+                end_at: None,
+            })
+            .unwrap();
+        assert_eq!(purged.deleted, 1);
+
+        host.record_audit_event(AuditAppendRequest {
+            cmd_id: "ws-append-1".into(),
+            command_text: "test".into(),
+            voiceprint_status: VoiceprintAuditStatus::Failed,
+            voiceprint_score: Some(0.2),
+            handled_by: "voiceprint_gate".into(),
+            action: "voiceprint_check".into(),
+            outcome: AuditOutcomeKind::Rejected,
+            reply_text: "Rejected".into(),
+            error_code: None,
+        });
+
+        // Zero extra fallback CLI calls while warm, and responder received AuditAppend!
+        assert_eq!(
+            *received_appends.lock().unwrap(),
+            vec!["ws-append-1".to_string()]
+        );
+        assert_eq!(fallback.queries.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback.purges.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback.appends.load(Ordering::SeqCst), 0);
+
+        stop_responder.store(true, Ordering::SeqCst);
+        let _ = responder.join();
+
+        // Reader EOF / pending_audit failure falls back cleanly to CLI store
+        fail_pending_audit(&host.pending_audit);
+        host.clear_session();
+        host.record_audit_event(AuditAppendRequest {
+            cmd_id: "cold-append-1".into(),
+            command_text: "cold".into(),
+            voiceprint_status: VoiceprintAuditStatus::Failed,
+            voiceprint_score: None,
+            handled_by: "voiceprint_gate".into(),
+            action: "voiceprint_check".into(),
+            outcome: AuditOutcomeKind::Rejected,
+            reply_text: "Rejected".into(),
+            error_code: None,
+        });
+        assert_eq!(fallback.appends.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn ws_audit_transport_failures_and_app_error_behave_cleanly() {
+        use crate::ipc::{AuditErrorPayload, AuditAppendResultPayload};
+        use crate::settings::audit::{
+            AuditAppendRequest, AuditLogPage, AuditLogQuery, AuditLogStore, AuditOutcomeKind,
+            AuditPurgeRequest, AuditPurgeResult, AuditPurgeScope, VoiceprintAuditStatus,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingStore {
+            queries: AtomicUsize,
+            purges: AtomicUsize,
+            appends: AtomicUsize,
+        }
+        impl AuditLogStore for CountingStore {
+            fn query_entries(&self, _: &AuditLogQuery) -> Result<AuditLogPage, SettingsError> {
+                self.queries.fetch_add(1, Ordering::SeqCst);
+                Ok(AuditLogPage {
+                    entries: vec![],
+                    total_count: 0,
+                })
+            }
+            fn purge_entries(&self, req: &AuditPurgeRequest) -> Result<AuditPurgeResult, SettingsError> {
+                self.purges.fetch_add(1, Ordering::SeqCst);
+                Ok(AuditPurgeResult {
+                    scope: req.scope,
+                    deleted: 0,
+                })
+            }
+            fn append_entry(&self, _: &AuditAppendRequest) -> Result<(), SettingsError> {
+                self.appends.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        struct FailingSender;
+        impl IpcSender for FailingSender {
+            fn send(&self, _: &IpcOutbound) -> Result<(), IpcError> {
+                Err(IpcError::Transport("broken pipe".into()))
+            }
+        }
+
+        let fallback = Arc::new(CountingStore {
+            queries: AtomicUsize::new(0),
+            purges: AtomicUsize::new(0),
+            appends: AtomicUsize::new(0),
+        });
+        struct UnusedTransport;
+        impl IpcTransport for UnusedTransport {
+            fn connect(&self, _: u16, _: &str) -> Result<(Arc<dyn IpcSender>, Box<dyn IpcReceiver>), IpcError> {
+                Err(IpcError::Transport("unused".into()))
+            }
+        }
+        let sidecar = SidecarManager::new(Arc::new(FakeLauncher::new()), Arc::new(FakeClock::new()));
+        let host = Arc::new(
+            UltronHost::new(sidecar, Arc::new(UnusedTransport), Arc::new(FakeHudHost::new()))
+                .with_audit_store(fallback.clone()),
+        );
+        *host.session_sender.lock().unwrap() = Some(Arc::new(FailingSender));
+
+        let sample_append = AuditAppendRequest {
+            cmd_id: "tx-fail-1".into(),
+            command_text: "test".into(),
+            voiceprint_status: VoiceprintAuditStatus::Failed,
+            voiceprint_score: None,
+            handled_by: "voiceprint_gate".into(),
+            action: "voiceprint_check".into(),
+            outcome: AuditOutcomeKind::Rejected,
+            reply_text: "Rejected".into(),
+            error_code: None,
+        };
+        assert!(host.query_audit_logs(&AuditLogQuery::default()).is_ok());
+        assert!(host
+            .purge_audit_logs(&AuditPurgeRequest {
+                scope: AuditPurgeScope::All,
+                start_at: None,
+                end_at: None,
+            })
+            .is_ok());
+        host.record_audit_event(sample_append.clone());
+        assert_eq!(fallback.queries.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback.purges.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback.appends.load(Ordering::SeqCst), 1);
+        assert!(host.pending_audit.lock().unwrap().is_empty());
+
+        // ok=false on AuditAppendResult falls back; audit.error on AuditQuery surfaces without CLI fallback
+        struct ScriptedSender {
+            pending: PendingAuditWaiters,
+        }
+        impl IpcSender for ScriptedSender {
+            fn send(&self, msg: &IpcOutbound) -> Result<(), IpcError> {
+                match msg {
+                    IpcOutbound::AuditAppend { id, .. } => {
+                        if let Some(tx) = self.pending.lock().unwrap().remove(id) {
+                            let _ = tx.send(Ok(AuditRpcResponse::Append {
+                                ok: AuditAppendResultPayload {
+                                    id: id.clone(),
+                                    ok: false,
+                                }
+                                .ok,
+                            }));
+                        }
+                    }
+                    IpcOutbound::AuditQuery { id, .. } => {
+                        if let Some(tx) = self.pending.lock().unwrap().remove(id) {
+                            let _ = tx.send(Err(AuditRpcFailure::AppError(
+                                AuditErrorPayload {
+                                    id: id.clone(),
+                                    error: "bad timestamp".into(),
+                                }
+                                .error,
+                            )));
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        *host.session_sender.lock().unwrap() = Some(Arc::new(ScriptedSender {
+            pending: host.pending_audit.clone(),
+        }));
+        host.record_audit_event(sample_append);
+        assert_eq!(fallback.appends.load(Ordering::SeqCst), 2);
+        let q_err = host.query_audit_logs(&AuditLogQuery::default()).unwrap_err();
+        assert!(matches!(q_err, HostError::Protocol(msg) if msg.contains("bad timestamp")));
+        assert_eq!(fallback.queries.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn host_tier1_tools_end_to_end_with_real_python_sidecar_and_confirmation_gate() {
         use crate::keychain::test_support::InMemoryKeychainAdapter;
         use crate::keychain::KeychainStore;
         use crate::os_tools::apps::{AppManagerAdapter, LaunchAppOptions, RunningAppInfo};
-        use crate::os_tools::executor::Tier1ToolExecutor;
+        use crate::os_tools::executor::NativeOsToolExecutor;
         use crate::os_tools::files::{FileManagerAdapter, FileMetadataInfo, ImageConvertOptions};
         use crate::os_tools::secure_input::{SecureInputGuard, SecureInputState};
         use crate::os_tools::utilities::{NotificationBackend, NotificationDelivery, NotificationRequest, UtilityAdapter};
@@ -4386,7 +4870,7 @@ mod tests {
         ));
         let apps = Arc::new(StubAppAdapter(Mutex::new(Vec::new())));
         let windows = Arc::new(StubWindowAdapter(Mutex::new(Vec::new())));
-        let tier1 = Arc::new(Tier1ToolExecutor::new(
+        let tier1 = Arc::new(NativeOsToolExecutor::new(
             apps.clone(),
             windows.clone(),
             Arc::new(StubFileAdapter),
@@ -4609,7 +5093,7 @@ mod tests {
         };
         use crate::os_tools::windows::{ScreenRect, SnapPreset, SpacesView, WindowInfo, WindowManagerAdapter, WindowTarget};
         use crate::os_tools::apps::{AppManagerAdapter, LaunchAppOptions, RunningAppInfo};
-        use crate::os_tools::executor::Tier1ToolExecutor;
+        use crate::os_tools::executor::NativeOsToolExecutor;
         use crate::os_tools::OsToolError;
         use crate::safety::{CategoryLock, DeviceAuthError, DeviceAuthenticator};
         use crate::settings::{
@@ -5035,7 +5519,7 @@ mod tests {
             deleted_emails: Mutex::new(Vec::new()),
         });
         let tier1 = Arc::new(
-            Tier1ToolExecutor::new(
+            NativeOsToolExecutor::new(
                 apps.clone(),
                 Arc::new(StubWindowAdapter),
                 files.clone(),

@@ -315,7 +315,7 @@ class HybridRouter:
                 handled_by="error",
                 action="error",
                 language=lang,
-                reply=err.user_message(lang),
+                reply=err.owner_message(lang),
                 aborted=False,
                 error_code=err.code,
             )

@@ -7,6 +7,54 @@ use super::{
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 
+const BRIGHTNESS_UP_KEY_CODE: &str = "144";
+const BRIGHTNESS_DOWN_KEY_CODE: &str = "145";
+
+pub(crate) fn brightness_key_plan(
+    level: Option<f32>,
+    delta: Option<f32>,
+) -> (bool, &'static str, i32) {
+    if let Some(target) = level {
+        let steps = ((target.clamp(0.0, 1.0) * 16.0).round() as i32).clamp(1, 16);
+        (true, BRIGHTNESS_UP_KEY_CODE, steps)
+    } else {
+        let d = delta.unwrap_or(0.1);
+        let code = if d >= 0.0 {
+            BRIGHTNESS_UP_KEY_CODE
+        } else {
+            BRIGHTNESS_DOWN_KEY_CODE
+        };
+        let steps = ((d.abs() * 16.0).round() as i32).clamp(1, 16);
+        (false, code, steps)
+    }
+}
+
+fn run_brightness_key_codes(
+    reset_first: bool,
+    code: &str,
+    steps: i32,
+    err_ctx: &str,
+) -> Result<(), OsToolError> {
+    let script = r#"on run argv
+set resetFirst to ((item 1 of argv) is "true")
+set codeNum to (item 2 of argv) as integer
+set stepCount to (item 3 of argv) as integer
+tell application "System Events"
+    if resetFirst then
+        repeat 16 times
+            key code 145
+        end repeat
+    end if
+    repeat stepCount times
+        key code codeNum
+    end repeat
+end tell
+end run"#;
+    let reset_flag = if reset_first { "true" } else { "false" };
+    run_osascript(script, &[reset_flag, code, &steps.to_string()], err_ctx)?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerAction {
     Sleep,
@@ -59,6 +107,11 @@ pub trait SystemSettingsAdapter: Send + Sync {
         tile_size: Option<u32>,
     ) -> Result<String, OsToolError>;
     fn start_screen_saver(&self) -> Result<(), OsToolError>;
+    fn stop_screen_saver(&self) -> Result<(), OsToolError> {
+        Err(OsToolError::Execution(
+            "stop_screen_saver is not implemented for this adapter".to_string(),
+        ))
+    }
     fn set_focus_mode(&self, mode: Option<&str>, enabled: bool) -> Result<FocusOutcome, OsToolError>;
     fn open_settings_pane(&self, pane: &str) -> Result<String, OsToolError>;
     fn system_info(&self) -> Result<String, OsToolError>;
@@ -263,29 +316,14 @@ impl SystemPrivateHooks for LiveSystemPrivateHooks {
         level: Option<f32>,
         delta: Option<f32>,
     ) -> Result<Option<f32>, OsToolError> {
+        let (reset_first, code, steps) = brightness_key_plan(level, delta);
         if let Some(target) = level {
             let clamped = target.clamp(0.0, 1.0);
             let input = format!("{:.2}", clamped);
             if run_shortcut_with_input("ULTRON Brightness", &input).is_ok() {
                 return Ok(Some(clamped));
             }
-            let steps = ((clamped * 16.0).round() as i32).clamp(1, 16);
-            let script = r#"on run argv
-set stepCount to (item 1 of argv) as integer
-tell application "System Events"
-    repeat 16 times
-        key code 145
-    end repeat
-    repeat stepCount times
-        key code 144
-    end repeat
-end tell
-end run"#;
-            run_osascript(
-                script,
-                &[&steps.to_string()],
-                "AppleScript brightness fallback",
-            )?;
+            run_brightness_key_codes(reset_first, code, steps, "AppleScript brightness fallback")?;
             return Ok(Some(clamped));
         }
         let d = delta.unwrap_or(0.1);
@@ -293,20 +331,10 @@ end run"#;
         if run_shortcut_with_input("ULTRON Brightness", &input).is_ok() {
             return Ok(None);
         }
-        let code = if d >= 0.0 { "144" } else { "145" };
-        let steps = ((d.abs() * 16.0).round() as i32).clamp(1, 16);
-        let script = r#"on run argv
-set codeNum to (item 1 of argv) as integer
-set stepCount to (item 2 of argv) as integer
-tell application "System Events"
-    repeat stepCount times
-        key code codeNum
-    end repeat
-end tell
-end run"#;
-        run_osascript(
-            script,
-            &[code, &steps.to_string()],
+        run_brightness_key_codes(
+            reset_first,
+            code,
+            steps,
             "AppleScript brightness step fallback",
         )?;
         Ok(None)
@@ -672,6 +700,24 @@ end run"#;
         Ok(())
     }
 
+    fn stop_screen_saver(&self) -> Result<(), OsToolError> {
+        let primary_err = match run_osascript(
+            r#"tell application "System Events" to stop current screen saver"#,
+            &[],
+            "stop screen saver",
+        ) {
+            Ok(_) => return Ok(()),
+            Err(err) => err,
+        };
+        run_checked_command("/usr/bin/killall", &["ScreenSaverEngine"], "stop screen saver")
+            .map_err(|fallback_err| {
+                OsToolError::Execution(format!(
+                    "{primary_err}; killall fallback failed: {fallback_err}"
+                ))
+            })?;
+        Ok(())
+    }
+
     fn set_focus_mode(&self, mode: Option<&str>, enabled: bool) -> Result<FocusOutcome, OsToolError> {
         let label = mode
             .map(str::trim)
@@ -917,5 +963,15 @@ mod tests {
             adapter.configure_dock(None, Some("diagonal"), None),
             Err(OsToolError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn brightness_key_plan_computes_reset_code_and_clamped_steps() {
+        assert_eq!(brightness_key_plan(Some(0.5), None), (true, "144", 8));
+        assert_eq!(brightness_key_plan(Some(0.0), None), (true, "144", 1));
+        assert_eq!(brightness_key_plan(Some(2.0), None), (true, "144", 16));
+        assert_eq!(brightness_key_plan(None, Some(0.25)), (false, "144", 4));
+        assert_eq!(brightness_key_plan(None, Some(-0.25)), (false, "145", 4));
+        assert_eq!(brightness_key_plan(None, None), (false, "144", 2));
     }
 }

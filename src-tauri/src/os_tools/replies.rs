@@ -749,6 +749,96 @@ pub fn screen_saver_started(ar: bool) -> String {
     )
 }
 
+pub fn screen_saver_stopped(ar: bool) -> String {
+    msg(
+        ar,
+        "Stopped the screen saver.".to_string(),
+        "تم إيقاف شاشة التوقف.".to_string(),
+    )
+}
+
+pub fn tile_layout(ar: bool, layout: &str, apps: &[String]) -> String {
+    let joined = apps.join(", ");
+    msg(
+        ar,
+        format!("Tiled windows ({layout}): {joined}."),
+        format!("تم ترتيب النوافذ ({layout}): {joined}."),
+    )
+}
+
+pub fn clicked_menu_bar_item(ar: bool, app: &str, menu_path: &[String]) -> String {
+    let joined = menu_path.join(" > ");
+    msg(
+        ar,
+        format!("Clicked menu item {joined} in {app}."),
+        format!("تم النقر على عنصر القائمة {joined} في {app}."),
+    )
+}
+
+pub fn finder_selection(ar: bool, paths: &[String]) -> String {
+    if paths.is_empty() {
+        return msg(
+            ar,
+            "No items are currently selected in Finder.".to_string(),
+            "لا توجد عناصر محددة حاليًا في Finder.".to_string(),
+        );
+    }
+    let joined = paths.join(", ");
+    msg(
+        ar,
+        format!("Finder selection ({}): {joined}.", paths.len()),
+        format!("العناصر المحددة في Finder ({}): {joined}.", paths.len()),
+    )
+}
+
+pub fn disks_listed(ar: bool, disks: &[String]) -> String {
+    if disks.is_empty() {
+        return msg(
+            ar,
+            "No disks found.".to_string(),
+            "لم يتم العثور على أقراص.".to_string(),
+        );
+    }
+    let preview = disks.iter().take(12).cloned().collect::<Vec<_>>().join("; ");
+    msg(
+        ar,
+        format!("Disks: {preview}."),
+        format!("الأقراص: {preview}."),
+    )
+}
+
+pub fn disk_mounted(ar: bool, disk: &str) -> String {
+    msg(
+        ar,
+        format!("Mounted disk {disk}."),
+        format!("تم توصيل القرص {disk}."),
+    )
+}
+
+pub fn disk_ejected(ar: bool, disk: &str) -> String {
+    msg(
+        ar,
+        format!("Ejected disk {disk}."),
+        format!("تم إخراج القرص {disk}."),
+    )
+}
+
+pub fn email_archived(ar: bool, subject: &str) -> String {
+    msg(
+        ar,
+        format!("Archived email '{subject}'."),
+        format!("تمت أرشفة رسالة البريد '{subject}'."),
+    )
+}
+
+pub fn email_moved(ar: bool, subject: &str, mailbox: &str) -> String {
+    msg(
+        ar,
+        format!("Moved email '{subject}' to {mailbox}."),
+        format!("تم نقل رسالة البريد '{subject}' إلى {mailbox}."),
+    )
+}
+
 pub fn opened_settings_pane(ar: bool, pane: &str) -> String {
     msg(
         ar,

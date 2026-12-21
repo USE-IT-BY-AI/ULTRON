@@ -142,7 +142,7 @@ class BrainError(Exception):
         self.code = code
         self.detail = detail
 
-    def user_message(self, language: str) -> str:
+    def owner_message(self, language: str) -> str:
         if language == "ar":
             messages: dict[ErrorCode, str] = {
                 "not_configured": "لم يتم تهيئة نموذج التوجيه أو مفتاح API في الإعدادات. يرجى ضبط الإعدادات وإعادة المحاولة.",

@@ -3,13 +3,13 @@ use crate::ipc::{UiStateUpdate, UltronState};
 use crate::tray::update_tray_tooltip;
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, Size, WebviewWindowBuilder};
 
-pub const HUD_WIDTH: f64 = 520.0;
-pub const HUD_COMPACT_HEIGHT: f64 = 120.0;
-pub const HUD_NOTICE_HEIGHT: f64 = 180.0;
-pub const HUD_CONFIRMING_HEIGHT: f64 = 250.0;
-pub const HUD_CONFIRMING_WITH_NOTICE_HEIGHT: f64 = 290.0;
+pub(crate) const HUD_WIDTH: f64 = 520.0;
+pub(crate) const HUD_COMPACT_HEIGHT: f64 = 120.0;
+pub(crate) const HUD_NOTICE_HEIGHT: f64 = 180.0;
+pub(crate) const HUD_CONFIRMING_HEIGHT: f64 = 250.0;
+pub(crate) const HUD_CONFIRMING_WITH_NOTICE_HEIGHT: f64 = 290.0;
 
-pub fn target_hud_height(update: &UiStateUpdate) -> f64 {
+pub(crate) fn target_hud_height(update: &UiStateUpdate) -> f64 {
     let has_notice = update
         .notice
         .as_deref()
@@ -61,10 +61,12 @@ impl HudWindowHost for TauriHudHost {
     fn emit_state_update(&self, update: &UiStateUpdate) -> Result<(), String> {
         update_tray_tooltip(&self.app, update.state);
         if let Some(window) = self.app.get_webview_window("hud") {
-            let _ = window.set_size(Size::Logical(LogicalSize::new(
+            if let Err(err) = window.set_size(Size::Logical(LogicalSize::new(
                 HUD_WIDTH,
                 target_hud_height(update),
-            )));
+            ))) {
+                eprintln!("[ultron] failed to resize HUD window: {err}");
+            }
         }
         self.app
             .emit("ui:state_update", update)
@@ -129,6 +131,14 @@ mod tests {
         assert_eq!(
             target_hud_height(&confirming_with_notice),
             HUD_CONFIRMING_WITH_NOTICE_HEIGHT
+        );
+
+        let mut non_confirming_with_payload =
+            UiStateUpdate::new(UltronState::Acting, "delete file", "Confirm");
+        non_confirming_with_payload.confirmation = Some(sample_confirmation());
+        assert_eq!(
+            target_hud_height(&non_confirming_with_payload),
+            HUD_CONFIRMING_HEIGHT
         );
     }
 }

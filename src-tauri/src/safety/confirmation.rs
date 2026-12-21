@@ -193,6 +193,14 @@ fn detect_system_language_code() -> Option<String> {
         .and_then(|v| v.split(['.', '_', '-']).next().map(str::to_lowercase))
 }
 
+#[cfg(test)]
+fn cached_locale_with_probe(
+    slot: &std::sync::OnceLock<Option<String>>,
+    probe: impl FnOnce() -> Option<String>,
+) -> Option<&str> {
+    slot.get_or_init(probe).as_deref()
+}
+
 fn active_system_language_code() -> Option<&'static str> {
     static CACHED_LOCALE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     CACHED_LOCALE
@@ -2584,8 +2592,23 @@ mod tests {
             ActionRisk::Safe
         );
 
-        // Repeated active_system_language_code() calls reuse the cached OnceLock value.
-        assert_eq!(active_system_language_code(), active_system_language_code());
+        // Prove OnceLock invokes the locale probe at most once and reuses the cached reference.
+        let slot = std::sync::OnceLock::new();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let first = cached_locale_with_probe(&slot, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some("fr".to_string())
+        });
+        let second = cached_locale_with_probe(&slot, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some("de".to_string())
+        });
+        assert_eq!(first, Some("fr"));
+        assert_eq!(second, Some("fr"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        if let (Some(a), Some(b)) = (active_system_language_code(), active_system_language_code()) {
+            assert!(std::ptr::eq(a, b));
+        }
     }
 
     #[test]

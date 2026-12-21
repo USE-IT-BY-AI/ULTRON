@@ -59,6 +59,7 @@ struct ProcessConfirmationAnnouncer {
 struct ActiveAnnouncement {
     generation: u64,
     cancelled_gen: u64,
+    announcing: bool,
     child: Option<std::process::Child>,
 }
 
@@ -68,6 +69,7 @@ impl ProcessConfirmationAnnouncer {
             state: Mutex::new(ActiveAnnouncement {
                 generation: 0,
                 cancelled_gen: 0,
+                announcing: false,
                 child: None,
             }),
             cvar: std::sync::Condvar::new(),
@@ -111,13 +113,44 @@ impl ProcessConfirmationAnnouncer {
 impl ConfirmationAnnouncer for ProcessConfirmationAnnouncer {
     fn announce(&self, pending: &PendingConfirmation) {
         self.stop();
+        // Reserve generation and mark announcing BEFORE spawning so a concurrent
+        // stop() during fork/exec cancels this exact generation.
+        let my_gen = match self.state.lock() {
+            Ok(mut guard) => {
+                let next = guard.generation.wrapping_add(1);
+                guard.generation = next;
+                guard.announcing = true;
+                self.cvar.notify_all();
+                next
+            }
+            Err(_) => return,
+        };
         let prompt = Self::format_prompt(&pending.action_label);
         let child = (self.spawn_prompt)(&prompt);
-        if let Ok(mut guard) = self.state.lock() {
-            guard.generation = guard.generation.wrapping_add(1);
-            guard.child = child;
-            self.cvar.notify_all();
+        let orphaned_child = if let Ok(mut guard) = self.state.lock() {
+            if guard.generation != my_gen || guard.cancelled_gen == my_gen {
+                if guard.generation == my_gen {
+                    guard.announcing = false;
+                }
+                self.cvar.notify_all();
+                child
+            } else {
+                guard.announcing = child.is_some();
+                guard.child = child;
+                self.cvar.notify_all();
+                None
+            }
+        } else {
+            child
+        };
+        if let Some(mut child) = orphaned_child {
+            let _ = child.kill();
+            let _ = child.wait();
         }
+    }
+
+    fn is_announcing(&self) -> bool {
+        self.state.lock().is_ok_and(|g| g.announcing)
     }
 
     fn blocks_mic_until_done(&self) -> bool {
@@ -127,7 +160,7 @@ impl ConfirmationAnnouncer for ProcessConfirmationAnnouncer {
     fn wait_until_done(&self) -> bool {
         let my_gen = match self.state.lock() {
             Ok(guard) => {
-                if guard.child.is_none() {
+                if guard.child.is_none() && !guard.announcing {
                     return guard.cancelled_gen != guard.generation;
                 }
                 guard.generation
@@ -143,11 +176,16 @@ impl ConfirmationAnnouncer for ProcessConfirmationAnnouncer {
                 return false;
             }
             let Some(child) = guard.child.as_mut() else {
-                return true;
+                if guard.announcing {
+                    let _ = self.cvar.wait_timeout(guard, Duration::from_millis(25));
+                    continue;
+                }
+                return guard.cancelled_gen != my_gen;
             };
             match child.try_wait() {
                 Ok(Some(_)) => {
                     guard.child = None;
+                    guard.announcing = false;
                     self.cvar.notify_all();
                     return guard.cancelled_gen != my_gen;
                 }
@@ -156,6 +194,7 @@ impl ConfirmationAnnouncer for ProcessConfirmationAnnouncer {
                 }
                 Err(_) => {
                     guard.child = None;
+                    guard.announcing = false;
                     self.cvar.notify_all();
                     return false;
                 }
@@ -166,6 +205,7 @@ impl ConfirmationAnnouncer for ProcessConfirmationAnnouncer {
     fn stop(&self) {
         let old_child = if let Ok(mut guard) = self.state.lock() {
             guard.cancelled_gen = guard.generation;
+            guard.announcing = false;
             let child = guard.child.take();
             self.cvar.notify_all();
             child
@@ -712,6 +752,30 @@ mod tests {
         let start = Instant::now();
         slow.stop();
         assert!(!waiter.join().unwrap());
+        assert!(!slow.is_announcing());
         assert!(start.elapsed() < Duration::from_secs(2));
+
+        // Concurrent stop() during spawn_prompt must immediately reap the newly spawned child.
+        let (spawn_entered_tx, spawn_entered_rx) = std::sync::mpsc::channel();
+        let (allow_spawn_tx, allow_spawn_rx) = std::sync::mpsc::channel();
+        let allow_rx = Mutex::new(Some(allow_spawn_rx));
+        let race_ann = Arc::new(ProcessConfirmationAnnouncer::new(move |_| {
+            let _ = spawn_entered_tx.send(());
+            if let Some(rx) = allow_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            std::process::Command::new("/bin/sleep").arg("10").spawn().ok()
+        }));
+        let race_ann_bg = race_ann.clone();
+        let pending_race = pending.clone();
+        let spawner = std::thread::spawn(move || race_ann_bg.announce(&pending_race));
+        spawn_entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(race_ann.is_announcing());
+        race_ann.stop();
+        assert!(!race_ann.is_announcing());
+        allow_spawn_tx.send(()).unwrap();
+        spawner.join().unwrap();
+        assert!(!race_ann.is_announcing());
+        assert!(!race_ann.wait_until_done());
     }
 }

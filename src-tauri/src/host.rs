@@ -179,6 +179,10 @@ impl ToolExecutor for NoopToolExecutor {
 
 pub trait ConfirmationAnnouncer: Send + Sync {
     fn announce(&self, pending: &PendingConfirmation);
+    /// Returns true while an asynchronous confirmation announcement is actively running.
+    fn is_announcing(&self) -> bool {
+        false
+    }
     /// Returns true if `announce()` runs asynchronously and the host should delay
     /// opening the confirmation microphone window until `wait_until_done()` returns.
     fn blocks_mic_until_done(&self) -> bool {
@@ -273,7 +277,7 @@ pub struct UltronHost {
     pending_audit: PendingAuditWaiters,
     hud_gate: Mutex<()>,
     latest_state: Mutex<UiStateUpdate>,
-    abort_signal: (Mutex<bool>, Condvar),
+    abort_signal: Arc<(Mutex<bool>, Condvar)>,
     pending_abort_acks: AtomicUsize,
     paused: AtomicBool,
     standby_linger: Duration,
@@ -352,7 +356,7 @@ impl UltronHost {
             pending_audit: Arc::new(Mutex::new(HashMap::new())),
             hud_gate: Mutex::new(()),
             latest_state: Mutex::new(UiStateUpdate::new(UltronState::Standby, "", "")),
-            abort_signal: (Mutex::new(false), Condvar::new()),
+            abort_signal: Arc::new((Mutex::new(false), Condvar::new())),
             pending_abort_acks: AtomicUsize::new(0),
             paused: AtomicBool::new(false),
             standby_linger,
@@ -847,6 +851,11 @@ impl UltronHost {
     }
 
     pub fn ensure_confirmation_window(&self, duration: Duration) -> Result<(), HostError> {
+        // Never reopen the confirmation mic while an abort is active or an announcement
+        // is still playing (prevents CaptureDiscarded/FollowUpExpired from causing self-echo).
+        if self.is_aborted() || self.confirmation_announcer().is_announcing() {
+            return Ok(());
+        }
         self.audio_capture_controller()
             .ensure_confirmation_window(duration)
             .map_err(HostError::from)
@@ -854,7 +863,6 @@ impl UltronHost {
 
     pub fn interrupt_if_command_active(&self) -> Result<(), HostError> {
         let _ = self.audio_output.stop();
-        self.confirmation_announcer().stop();
         if self.confirmation_engine().active_pending().is_some() {
             return Ok(());
         }
@@ -1248,32 +1256,40 @@ impl UltronHost {
                         format!("Confirm action: {}", pending.action_label),
                         pending.clone(),
                     ));
+                    if self.is_aborted() {
+                        return;
+                    }
                     announcer.announce(pending);
                     if announcer.blocks_mic_until_done() {
                         let waiter_announcer = announcer.clone();
                         let waiter_engine = self.confirmation_engine();
                         let waiter_capture = self.audio_capture_controller();
+                        let waiter_abort = self.abort_signal.clone();
                         let pending_id = pending.action_id.clone();
-                        let deadline =
-                            std::time::Instant::now() + Duration::from_millis(pending.timeout_ms);
-                        let _ = std::thread::Builder::new()
+                        if let Err(err) = std::thread::Builder::new()
                             .name("ultron-confirm-listen".to_string())
                             .spawn(move || {
                                 if !waiter_announcer.wait_until_done() {
                                     return;
                                 }
-                                let still_pending = waiter_engine
-                                    .active_pending()
-                                    .is_some_and(|p| p.action_id == pending_id);
-                                if !still_pending {
+                                if waiter_abort.0.lock().is_ok_and(|flag| *flag) {
                                     return;
                                 }
-                                let remaining =
-                                    deadline.saturating_duration_since(std::time::Instant::now());
-                                if !remaining.is_zero() {
-                                    let _ = waiter_capture.begin_confirmation_window(remaining);
+                                let Some((active, remaining)) =
+                                    waiter_engine.active_pending_with_remaining()
+                                else {
+                                    return;
+                                };
+                                if active.action_id != pending_id || remaining.is_zero() {
+                                    return;
                                 }
-                            });
+                                let _ = waiter_capture.begin_confirmation_window(remaining);
+                            })
+                        {
+                            eprintln!(
+                                "[ultron] failed to spawn confirmation listener thread: {err}"
+                            );
+                        }
                     } else {
                         let _ = self
                             .audio_capture_controller()
@@ -1299,10 +1315,17 @@ impl UltronHost {
                 self.audio_capture_controller().abort_capture();
                 if self.is_aborted() {
                     session.cancelled = true;
+                    let completed = session.completed_label_localized(ar);
                     let summary = if ar {
-                        format!("تم إيقاف '{}' قبل التنفيذ.", effective_label)
+                        format!(
+                            "تم إيقاف '{}' قبل التنفيذ. ما اكتمل قبل التوقف: {completed}",
+                            effective_label
+                        )
                     } else {
-                        format!("Aborted '{}' before execution.", effective_label)
+                        format!(
+                            "Aborted '{}' before execution. Completed before stopping: {completed}",
+                            effective_label
+                        )
                     };
                     return Ok(session.response(
                         req,
@@ -1504,7 +1527,7 @@ impl UltronHost {
         capture.set_paused(entering_pause)?;
         self.paused.store(entering_pause, Ordering::SeqCst);
         if entering_pause {
-            self.send_abort_signal()?;
+            self.send_abort_signal_with_reason(AbortReason::HostAbort.as_str(), true)?;
         }
         self.reset_to_resting_state()?;
         Ok(if entering_pause {
@@ -1530,10 +1553,8 @@ impl UltronHost {
         if let Some(executor) = self.os_executor() {
             executor.halt();
         }
-        let _ = self.audio_output.stop();
-        self.confirmation_announcer().stop();
-        // Set abort_signal BEFORE cancelling the pending Confirmation Gate so a
-        // concurrently waking Touch ID prompt always observes is_aborted() == true.
+        // Set abort_signal BEFORE stopping audio/announcer or cancelling the pending
+        // Confirmation Gate so a concurrently waking Touch ID prompt observes is_aborted() immediately.
         {
             let mut flag = self
                 .abort_signal
@@ -1543,6 +1564,8 @@ impl UltronHost {
             *flag = true;
             self.abort_signal.1.notify_all();
         }
+        let _ = self.audio_output.stop();
+        self.confirmation_announcer().stop();
         if cancel_gate_and_capture {
             self.confirmation_engine().cancel_active(reason);
             self.audio_capture_controller().abort_capture();
@@ -1608,6 +1631,7 @@ impl UltronHost {
     pub fn shutdown(&self) -> Result<(), HostError> {
         let _ = self.audio_capture_controller().set_paused(true);
         let _ = self.audio_output.stop();
+        self.confirmation_announcer().stop();
         if let Ok(mut flag) = self.abort_signal.0.lock() {
             *flag = true;
             self.abort_signal.1.notify_all();
@@ -6131,7 +6155,8 @@ mod tests {
         };
         let host_clone = host.clone();
         let waiter = std::thread::spawn(move || {
-            host_clone.handle_tool_request(&req, &mut session)
+            let res = host_clone.handle_tool_request(&req, &mut session);
+            (res, session.cancelled)
         });
 
         let dl = std::time::Instant::now() + Duration::from_secs(2);
@@ -6141,8 +6166,10 @@ mod tests {
         let pending = engine.active_pending().expect("pending confirmation");
         assert!(host.submit_hud_confirmation(&pending.action_id, true).unwrap());
 
-        let resp = waiter.join().unwrap().unwrap();
+        let (resp, cancelled) = waiter.join().unwrap();
+        let resp = resp.unwrap();
         assert_eq!(resp.status, OsToolStatus::Rejected);
+        assert!(cancelled);
         assert!(resp.summary.contains("Aborted"));
         assert_eq!(
             *executor.0.lock().unwrap(),
@@ -6172,20 +6199,28 @@ mod tests {
         struct GateAnnouncer {
             started: mpsc::Sender<()>,
             release_rx: Mutex<Option<mpsc::Receiver<bool>>>,
+            announcing: AtomicBool,
             stops: AtomicUsize,
         }
         impl ConfirmationAnnouncer for GateAnnouncer {
             fn announce(&self, _: &PendingConfirmation) {
+                self.announcing.store(true, Ordering::SeqCst);
                 let _ = self.started.send(());
+            }
+            fn is_announcing(&self) -> bool {
+                self.announcing.load(Ordering::SeqCst)
             }
             fn blocks_mic_until_done(&self) -> bool {
                 true
             }
             fn wait_until_done(&self) -> bool {
                 let rx = self.release_rx.lock().unwrap().take();
-                rx.and_then(|r| r.recv().ok()).unwrap_or(false)
+                let res = rx.and_then(|r| r.recv().ok()).unwrap_or(false);
+                self.announcing.store(false, Ordering::SeqCst);
+                res
             }
             fn stop(&self) {
+                self.announcing.store(false, Ordering::SeqCst);
                 self.stops.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -6206,6 +6241,7 @@ mod tests {
         let ann1 = Arc::new(GateAnnouncer {
             started: s1,
             release_rx: Mutex::new(Some(rel1_rx)),
+            announcing: AtomicBool::new(false),
             stops: AtomicUsize::new(0),
         });
         let cap1 = Arc::new(RecordingCapture(AtomicUsize::new(0)));
@@ -6240,6 +6276,8 @@ mod tests {
             h1.handle_tool_request(&req, &mut session)
         });
         r1.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Even ensure_confirmation_window() must NOT open the mic while announcing.
+        host1.ensure_confirmation_window(Duration::from_secs(10)).unwrap();
         std::thread::sleep(Duration::from_millis(40));
         assert_eq!(cap1.0.load(Ordering::SeqCst), 0, "mic must stay closed while announcing");
         rel1_tx.send(true).unwrap();
@@ -6250,14 +6288,17 @@ mod tests {
         assert_eq!(cap1.0.load(Ordering::SeqCst), 1);
         let p1 = engine1.active_pending().unwrap();
         host1.submit_hud_confirmation(&p1.action_id, false).unwrap();
+        assert!(ann1.stops.load(Ordering::SeqCst) >= 1);
         let _ = t1.join().unwrap().unwrap();
 
-        // Case 2: abort during announcement calls stop() and prevents opening mic window.
+        // Case 2: abort during announcement calls stop() and even if wait_until_done()
+        // spuriously returns true after abort, the mic window must NOT open.
         let (s2, r2) = mpsc::channel();
         let (rel2_tx, rel2_rx) = mpsc::channel();
         let ann2 = Arc::new(GateAnnouncer {
             started: s2,
             release_rx: Mutex::new(Some(rel2_rx)),
+            announcing: AtomicBool::new(false),
             stops: AtomicUsize::new(0),
         });
         let cap2 = Arc::new(RecordingCapture(AtomicUsize::new(0)));
@@ -6294,7 +6335,7 @@ mod tests {
         r2.recv_timeout(Duration::from_secs(2)).unwrap();
         host2.abort_with_reason(AbortReason::KillSwitch).unwrap();
         assert!(ann2.stops.load(Ordering::SeqCst) >= 1);
-        let _ = rel2_tx.send(false);
+        let _ = rel2_tx.send(true);
         std::thread::sleep(Duration::from_millis(40));
         assert_eq!(cap2.0.load(Ordering::SeqCst), 0, "aborted announcement must never open mic");
         let _ = t2.join().unwrap().unwrap();

@@ -1943,6 +1943,20 @@ impl NativeOsToolExecutor {
                         "contact_id or query is required for update_contact".to_string(),
                     ));
                 }
+                let has_field = [
+                    &input.given_name,
+                    &input.family_name,
+                    &input.phone,
+                    &input.email,
+                    &input.organization,
+                ]
+                .iter()
+                .any(|f| f.is_some());
+                if !has_field {
+                    return Err(OsToolError::InvalidInput(
+                        "at least one field (given_name, family_name, phone, email, organization) is required to update a contact".to_string(),
+                    ));
+                }
                 let updated = self.communication.update_contact(&input)?;
                 Ok(replies::msg(
                     ar,
@@ -1990,7 +2004,7 @@ impl NativeOsToolExecutor {
     ) -> Result<ToolExecutionOutcome, OsToolError> {
         let op = req.effective_operation().unwrap_or_default().to_lowercase();
         if op == "delete_contact" {
-            return match self.resolve_delete_contact_target(req, ar)? {
+            return match self.resolve_contact_target(req, ar, "delete_contact", "delete", "حذفه", false)? {
                 Err(ambiguous) => Ok(ToolExecutionOutcome::Ambiguous(ambiguous)),
                 Ok((contact, explicit_id, query_used)) => {
                     let removed = if explicit_id || !contact.identifier.trim().is_empty() {
@@ -2006,14 +2020,50 @@ impl NativeOsToolExecutor {
                 }
             };
         }
+        if matches!(op.as_str(), "update" | "update_contact") {
+            let args = req.arguments.as_ref();
+            let has_field = ["given_name", "family_name", "phone", "email", "organization"]
+                .iter()
+                .any(|k| Self::arg_str(args, k).is_some());
+            if !has_field {
+                return Err(OsToolError::InvalidInput(
+                    "at least one field (given_name, family_name, phone, email, organization) is required to update a contact".to_string(),
+                ));
+            }
+            return match self.resolve_contact_target(req, ar, "update_contact", "update", "تحديثه", true)? {
+                Err(ambiguous) => Ok(ToolExecutionOutcome::Ambiguous(ambiguous)),
+                Ok((contact, _, query_used)) => {
+                    let contact_id = (!contact.identifier.trim().is_empty())
+                        .then(|| contact.identifier.clone());
+                    let updated = self.communication.update_contact(&UpdateContactInput {
+                        contact_id,
+                        query: Some(query_used),
+                        given_name: Self::arg_str(args, "given_name").map(str::to_string),
+                        family_name: Self::arg_str(args, "family_name").map(str::to_string),
+                        phone: Self::arg_str(args, "phone").map(str::to_string),
+                        email: Self::arg_str(args, "email").map(str::to_string),
+                        organization: Self::arg_str(args, "organization").map(str::to_string),
+                    })?;
+                    Ok(ToolExecutionOutcome::Executed(replies::msg(
+                        ar,
+                        format!("Updated contact '{}'.", updated.full_name),
+                        format!("تم تحديث جهة الاتصال '{}'.", updated.full_name),
+                    )))
+                }
+            };
+        }
         self.handle_manage_contacts(req, ar)
             .map(ToolExecutionOutcome::Executed)
     }
 
-    fn resolve_delete_contact_target(
+    fn resolve_contact_target(
         &self,
         req: &OsToolRequest,
         ar: bool,
+        op_name: &str,
+        verb_en: &str,
+        verb_ar: &str,
+        is_safe: bool,
     ) -> Result<Result<(ContactInfo, bool, String), AmbiguousToolPayload>, OsToolError> {
         let args = req.arguments.as_ref();
         if let Some(contact_id) = Self::arg_str(args, "contact_id") {
@@ -2029,7 +2079,7 @@ impl NativeOsToolExecutor {
         let q = Self::arg_str(args, "query")
             .or_else(|| Self::arg_str(args, "given_name"))
             .ok_or_else(|| {
-                OsToolError::InvalidInput("query is required for delete_contact".to_string())
+                OsToolError::InvalidInput(format!("query is required for {op_name}"))
             })?;
         let matches = self.communication.search_contacts(q, 10)?;
         if matches.is_empty() {
@@ -2046,25 +2096,29 @@ impl NativeOsToolExecutor {
         let candidates: Vec<OsToolCandidate> = matches
             .iter()
             .take(5)
-            .map(|c| OsToolCandidate {
-                label: contact_candidate_label(c),
-                score: None,
-                arguments: Some(json!({
-                    "operation": "delete_contact",
-                    "contact_id": c.identifier,
-                    "query": c.full_name,
-                })),
+            .map(|c| {
+                let mut cand_args = args.cloned().unwrap_or_else(|| json!({}));
+                if let Some(obj) = cand_args.as_object_mut() {
+                    obj.insert("operation".into(), json!(op_name));
+                    obj.insert("contact_id".into(), json!(c.identifier));
+                    obj.insert("query".into(), json!(c.full_name));
+                }
+                OsToolCandidate {
+                    label: contact_candidate_label(c),
+                    score: None,
+                    arguments: Some(cand_args),
+                }
             })
             .collect();
         let choice_labels: Vec<String> = candidates.iter().take(3).map(|c| c.label.clone()).collect();
         let question = if ar {
             format!(
-                "تم العثور على عدة جهات اتصال مطابقة لـ '{q}'. أيّها تريد حذفه: {}؟",
+                "تم العثور على عدة جهات اتصال مطابقة لـ '{q}'. أيّها تريد {verb_ar}: {}؟",
                 choice_labels.join("، ")
             )
         } else {
             format!(
-                "Multiple contacts matched '{q}'. Which one should I delete: {}?",
+                "Multiple contacts matched '{q}'. Which one should I {verb_en}: {}?",
                 choice_labels.join(", ")
             )
         };
@@ -2075,7 +2129,7 @@ impl NativeOsToolExecutor {
         };
         Ok(Err(AmbiguousToolPayload {
             summary,
-            is_safe: false,
+            is_safe,
             rankable: false,
             candidates,
             question: Some(question),
@@ -2301,7 +2355,7 @@ impl ToolExecutor for NativeOsToolExecutor {
         match (tool_lower.as_str(), op.as_str()) {
             ("manage_contacts", "delete_contact") => {
                 match self
-                    .resolve_delete_contact_target(request, ar)
+                    .resolve_contact_target(request, ar, "delete_contact", "delete", "حذفه", false)
                     .map_err(|e| replies::format_error(ar, e))?
                 {
                     Err(ambiguous) => Ok(Some(PreparedSensitiveTarget::Ambiguous(ambiguous))),
@@ -4207,7 +4261,23 @@ mod tests {
 
         struct DomainCommMock;
         impl CommunicationAdapter for DomainCommMock {
-            fn search_contacts(&self, _: &str, _: usize) -> Result<Vec<ContactInfo>, OsToolError> { Ok(vec![]) }
+            fn search_contacts(&self, q: &str, _: usize) -> Result<Vec<ContactInfo>, OsToolError> {
+                if q == "Alex" {
+                    Ok(vec![
+                        ContactInfo { identifier: "c-a".into(), full_name: "Alex Smith".into(), phones: vec!["+1".into()], emails: vec![], organization: None },
+                        ContactInfo { identifier: "c-b".into(), full_name: "Alex Jones".into(), phones: vec!["+2".into()], emails: vec![], organization: None },
+                    ])
+                } else {
+                    Ok(vec![])
+                }
+            }
+            fn find_contact_by_id(&self, id: &str) -> Result<Option<ContactInfo>, OsToolError> {
+                if id == "c-1" {
+                    Ok(Some(ContactInfo { identifier: "c-1".into(), full_name: "Alice".into(), phones: vec![], emails: vec![], organization: None }))
+                } else {
+                    Ok(None)
+                }
+            }
             fn create_contact(&self, i: &CreateContactInput) -> Result<ContactInfo, OsToolError> {
                 Ok(ContactInfo { identifier: "c-1".into(), full_name: i.given_name.clone(), phones: vec![], emails: vec![], organization: None })
             }
@@ -4332,5 +4402,28 @@ mod tests {
             arguments: Some(json!({"operation": "update_contact", "phone": "+15550199"})),
             ..Default::default()
         }).is_err());
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "uc-empty-fields".into(),
+            tool_name: "manage_contacts".into(),
+            operation: Some("update".into()),
+            arguments: Some(json!({"operation": "update", "contact_id": "c-1"})),
+            ..Default::default()
+        }).is_err());
+        let ambig = exec.execute_outcome(&OsToolRequest {
+            request_id: "uc-ambig".into(),
+            tool_name: "manage_contacts".into(),
+            operation: Some("update".into()),
+            arguments: Some(json!({"operation": "update", "query": "Alex", "phone": "+15550199"})),
+            ..Default::default()
+        }).unwrap();
+        assert!(matches!(ambig, ToolExecutionOutcome::Ambiguous(p) if p.is_safe && p.candidates.len() == 2 && p.candidates[0].arguments.as_ref().unwrap()["contact_id"] == "c-a"));
+        let resolved = exec.execute_outcome(&OsToolRequest {
+            request_id: "uc-res".into(),
+            tool_name: "manage_contacts".into(),
+            operation: Some("update".into()),
+            arguments: Some(json!({"operation": "update", "contact_id": "c-1", "phone": "+15550199"})),
+            ..Default::default()
+        }).unwrap();
+        assert!(matches!(resolved, ToolExecutionOutcome::Executed(msg) if msg.contains("Alice Updated")));
     }
 }

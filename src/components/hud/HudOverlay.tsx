@@ -62,7 +62,7 @@ export function HudOverlay() {
             onCancel={() => handleConfirmationDecision(false)}
           />
         ) : null}
-        {notice ? (
+        {notice?.trim() ? (
           <p
             dir="auto"
             className="mt-1.5 rounded-lg border border-amber-500/30 bg-amber-950/40 px-2.5 py-1 text-xs text-amber-200"

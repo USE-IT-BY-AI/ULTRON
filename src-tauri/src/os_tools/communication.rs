@@ -481,7 +481,6 @@ mod contacts_imp {
         }
 
         let store = unsafe { CNContactStore::new() };
-        ensure_authorized(&store)?;
         let target = if let Some(cid) = input
             .contact_id
             .as_deref()
@@ -497,6 +496,7 @@ mod contacts_imp {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            ensure_authorized(&store)?;
             let keys = fetch_keys();
             let ns_q = NSString::from_str(q);
             let pred = unsafe { CNContact::predicateForContactsMatchingName(&ns_q) };
@@ -512,7 +512,9 @@ mod contacts_imp {
                     "multiple contacts matched '{q}'; contact_id is required"
                 )));
             }
-            matches.firstObject().unwrap()
+            matches.firstObject().ok_or_else(|| {
+                OsToolError::Execution(format!("no contact matched '{q}'"))
+            })?
         } else {
             return Err(OsToolError::InvalidInput(
                 "contact_id or query is required to update a contact".to_string(),
@@ -544,21 +546,32 @@ mod contacts_imp {
         {
             unsafe { mutable.setOrganizationName(&NSString::from_str(org)) };
         }
+        // Preserve existing phone numbers/emails and labels (append if not already present)
+        // so a `Safe` update_contact never silently wipes multi-value contact entries.
         if let Some(phone) = input
             .phone
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let num = unsafe {
-                CNPhoneNumber::initWithStringValue(
-                    CNPhoneNumber::alloc(),
-                    &NSString::from_str(phone),
-                )
-            };
-            let labeled = unsafe { CNLabeledValue::labeledValueWithLabel_value(None, &*num) };
-            let arr = NSArray::from_retained_slice(&[labeled]);
-            unsafe { mutable.setPhoneNumbers(&arr) };
+            let existing = unsafe { mutable.phoneNumbers() };
+            let already_has = existing
+                .iter()
+                .any(|entry| unsafe { entry.value().stringValue().to_string().trim() } == phone);
+            if !already_has {
+                let mut items: Vec<Retained<CNLabeledValue<CNPhoneNumber>>> =
+                    existing.iter().collect();
+                let num = unsafe {
+                    CNPhoneNumber::initWithStringValue(
+                        CNPhoneNumber::alloc(),
+                        &NSString::from_str(phone),
+                    )
+                };
+                let labeled = unsafe { CNLabeledValue::labeledValueWithLabel_value(None, &*num) };
+                items.push(labeled);
+                let arr = NSArray::from_retained_slice(&items);
+                unsafe { mutable.setPhoneNumbers(&arr) };
+            }
         }
         if let Some(email) = input
             .email
@@ -566,10 +579,22 @@ mod contacts_imp {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let ns_email = NSString::from_str(email);
-            let labeled = unsafe { CNLabeledValue::labeledValueWithLabel_value(None, &*ns_email) };
-            let arr = NSArray::from_retained_slice(&[labeled]);
-            unsafe { mutable.setEmailAddresses(&arr) };
+            let existing = unsafe { mutable.emailAddresses() };
+            let already_has = existing.iter().any(|entry| {
+                unsafe { entry.value().to_string() }
+                    .trim()
+                    .eq_ignore_ascii_case(email)
+            });
+            if !already_has {
+                let mut items: Vec<Retained<CNLabeledValue<NSString>>> =
+                    existing.iter().collect();
+                let ns_email = NSString::from_str(email);
+                let labeled =
+                    unsafe { CNLabeledValue::labeledValueWithLabel_value(None, &*ns_email) };
+                items.push(labeled);
+                let arr = NSArray::from_retained_slice(&items);
+                unsafe { mutable.setEmailAddresses(&arr) };
+            }
         }
         let save_req = unsafe { CNSaveRequest::new() };
         unsafe { save_req.updateContact(&mutable) };

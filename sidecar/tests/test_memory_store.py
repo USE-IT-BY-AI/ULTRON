@@ -25,6 +25,8 @@ def test_session_memory_retains_turns_within_timeout_and_clears_after_expiry(
     db_path = tmp_path / "ultron_memory.db"
     store = MemoryStore(db_path=db_path, clock_ms=fake_clock_ms)
     assert DEFAULT_SESSION_TIMEOUT_SECONDS == 300
+    assert sanitize_audit_text("x-api-key: sk-secret-12345678") == "x-api-key=[REDACTED]"
+    assert sanitize_audit_text("x_api_key=sk-secret-87654321") == "x_api_key=[REDACTED]"
 
     store.append_session_turn(
         cmd_id="cmd-1",

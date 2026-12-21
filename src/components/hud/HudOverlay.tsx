@@ -33,8 +33,8 @@ export function HudOverlay() {
   };
 
   return (
-    <div className="flex h-screen w-screen items-center justify-center bg-transparent">
-      <div className="w-[480px] rounded-2xl border border-white/10 bg-zinc-950/90 px-5 py-3 text-sm text-zinc-100 shadow-2xl backdrop-blur-md">
+    <div className="flex h-screen w-screen items-center justify-center bg-transparent p-1.5">
+      <div className="max-h-[calc(100vh-12px)] w-[480px] overflow-y-auto rounded-2xl border border-white/10 bg-zinc-950/90 px-5 py-3 text-sm text-zinc-100 shadow-2xl backdrop-blur-md">
         <div className="flex items-center justify-between gap-3">
           <span className="font-semibold tracking-wide text-zinc-100">
             ULTRON

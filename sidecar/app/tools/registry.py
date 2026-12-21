@@ -737,7 +737,7 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
     ),
     ToolDefinition(
         name="manage_contacts",
-        description="Search or create macOS Contacts (Safe reads/creates; deleting contacts is Sensitive).",
+        description="Search, create, or update macOS Contacts (Safe reads/creates/updates; deleting contacts is Sensitive).",
         tier=2,
         domain="communication",
         safe_operations=frozenset(
@@ -749,6 +749,8 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                 "list",
                 "create_contact",
                 "create",
+                "update_contact",
+                "update",
             }
         ),
         parameters={
@@ -756,12 +758,12 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
             "properties": {
                 "operation": {
                     "type": "string",
-                    "description": "Operation: search_contacts, create_contact, delete_contact.",
+                    "description": "Operation: search_contacts, create_contact, update_contact, delete_contact.",
                 },
                 "query": {"type": "string"},
                 "contact_id": {
                     "type": "string",
-                    "description": "Unique contact identifier when deleting a specific disambiguated contact.",
+                    "description": "Unique contact identifier when updating or deleting a specific disambiguated contact.",
                 },
                 "given_name": {"type": "string"},
                 "family_name": {"type": "string"},
@@ -775,7 +777,7 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
     ),
     ToolDefinition(
         name="open_url",
-        description="Open a URL or web search in the default browser or inspect the active tab.",
+        description="Open a validated http/https URL or web search in the default browser.",
         tier=2,
         domain="web_browsing",
         safe_rankable=True,

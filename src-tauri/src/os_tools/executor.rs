@@ -5,7 +5,7 @@ use super::calendar::{
 };
 use super::communication::{
     CallKind, CommunicationAdapter, ContactInfo, CreateContactInput, EmailDraftInput,
-    EmailSummary, MacOsCommunicationAdapter, MessageService,
+    EmailSummary, MacOsCommunicationAdapter, MessageService, UpdateContactInput,
 };
 use super::files::{FileManagerAdapter, ImageConvertOptions, MacOsFileManager};
 use super::media::{
@@ -1926,6 +1926,28 @@ impl NativeOsToolExecutor {
                     ar,
                     format!("Created contact '{}'.", created.full_name),
                     format!("تم إنشاء جهة الاتصال '{}'.", created.full_name),
+                ))
+            }
+            "update" | "update_contact" => {
+                let input = UpdateContactInput {
+                    contact_id: Self::arg_str(args, "contact_id").map(str::to_string),
+                    query: Self::arg_str(args, "query").map(str::to_string),
+                    given_name: Self::arg_str(args, "given_name").map(str::to_string),
+                    family_name: Self::arg_str(args, "family_name").map(str::to_string),
+                    phone: Self::arg_str(args, "phone").map(str::to_string),
+                    email: Self::arg_str(args, "email").map(str::to_string),
+                    organization: Self::arg_str(args, "organization").map(str::to_string),
+                };
+                if input.contact_id.is_none() && input.query.is_none() {
+                    return Err(OsToolError::InvalidInput(
+                        "contact_id or query is required for update_contact".to_string(),
+                    ));
+                }
+                let updated = self.communication.update_contact(&input)?;
+                Ok(replies::msg(
+                    ar,
+                    format!("Updated contact '{}'.", updated.full_name),
+                    format!("تم تحديث جهة الاتصال '{}'.", updated.full_name),
                 ))
             }
             other => Err(OsToolError::InvalidInput(format!(
@@ -4189,6 +4211,16 @@ mod tests {
             fn create_contact(&self, i: &CreateContactInput) -> Result<ContactInfo, OsToolError> {
                 Ok(ContactInfo { identifier: "c-1".into(), full_name: i.given_name.clone(), phones: vec![], emails: vec![], organization: None })
             }
+            fn update_contact(&self, i: &UpdateContactInput) -> Result<ContactInfo, OsToolError> {
+                let id = i.contact_id.clone().unwrap_or_else(|| "c-query".into());
+                Ok(ContactInfo {
+                    identifier: id,
+                    full_name: i.given_name.clone().unwrap_or_else(|| "Alice Updated".into()),
+                    phones: i.phone.clone().into_iter().collect(),
+                    emails: i.email.clone().into_iter().collect(),
+                    organization: i.organization.clone(),
+                })
+            }
             fn delete_contact(&self, q: &str) -> Result<String, OsToolError> { Ok(q.into()) }
             fn send_message(&self, r: &str, _: &str, _: MessageService) -> Result<String, OsToolError> { Ok(r.into()) }
             fn open_chat(&self, r: &str, _: Option<&str>) -> Result<String, OsToolError> { Ok(r.into()) }
@@ -4286,5 +4318,19 @@ mod tests {
             arguments: Some(json!({"operation": "move_email", "message_id": "42", "destination_mailbox": "Projects"})),
             ..Default::default()
         }).unwrap().contains("Projects"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "uc1".into(),
+            tool_name: "manage_contacts".into(),
+            operation: Some("update_contact".into()),
+            arguments: Some(json!({"operation": "update_contact", "contact_id": "c-1", "phone": "+15550199"})),
+            ..Default::default()
+        }).unwrap().contains("Alice Updated"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "uc-err".into(),
+            tool_name: "manage_contacts".into(),
+            operation: Some("update_contact".into()),
+            arguments: Some(json!({"operation": "update_contact", "phone": "+15550199"})),
+            ..Default::default()
+        }).is_err());
     }
 }

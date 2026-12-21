@@ -48,30 +48,140 @@ impl MainThreadRunner for TauriMainThreadRunner {
     }
 }
 
-struct SystemVoiceConfirmationAnnouncer;
+type SpawnPromptFn = dyn Fn(&str) -> Option<std::process::Child> + Send + Sync;
 
-impl ConfirmationAnnouncer for SystemVoiceConfirmationAnnouncer {
-    fn announce(&self, pending: &PendingConfirmation) {
-        let has_arabic = pending
-            .action_label
+struct ProcessConfirmationAnnouncer {
+    state: Mutex<ActiveAnnouncement>,
+    cvar: std::sync::Condvar,
+    spawn_prompt: Box<SpawnPromptFn>,
+}
+
+struct ActiveAnnouncement {
+    generation: u64,
+    cancelled_gen: u64,
+    child: Option<std::process::Child>,
+}
+
+impl ProcessConfirmationAnnouncer {
+    fn new(spawn_prompt: impl Fn(&str) -> Option<std::process::Child> + Send + Sync + 'static) -> Self {
+        Self {
+            state: Mutex::new(ActiveAnnouncement {
+                generation: 0,
+                cancelled_gen: 0,
+                child: None,
+            }),
+            cvar: std::sync::Condvar::new(),
+            spawn_prompt: Box::new(spawn_prompt),
+        }
+    }
+
+    fn system_voice() -> Self {
+        Self::new(|prompt| {
+            #[cfg(target_os = "macos")]
+            {
+                std::process::Command::new("/usr/bin/say")
+                    .arg("--")
+                    .arg(prompt)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .ok()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = prompt;
+                None
+            }
+        })
+    }
+
+    fn format_prompt(action_label: &str) -> String {
+        let has_arabic = action_label
             .chars()
             .any(|c| ('\u{0600}'..='\u{06FF}').contains(&c));
-        let prompt = if has_arabic {
-            format!("تأكيد الإجراء: {}", pending.action_label)
+        if has_arabic {
+            format!("تأكيد الإجراء: {action_label}")
         } else {
-            format!("Confirm action: {}", pending.action_label)
-        };
-        #[cfg(target_os = "macos")]
-        {
-            let _ = std::process::Command::new("/usr/bin/say")
-                .arg(prompt)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+            format!("Confirm action: {action_label}")
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = prompt;
+    }
+}
+
+impl ConfirmationAnnouncer for ProcessConfirmationAnnouncer {
+    fn announce(&self, pending: &PendingConfirmation) {
+        self.stop();
+        let prompt = Self::format_prompt(&pending.action_label);
+        let child = (self.spawn_prompt)(&prompt);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.child = child;
+            self.cvar.notify_all();
+        }
+    }
+
+    fn blocks_mic_until_done(&self) -> bool {
+        true
+    }
+
+    fn wait_until_done(&self) -> bool {
+        let my_gen = match self.state.lock() {
+            Ok(guard) => {
+                if guard.child.is_none() {
+                    return guard.cancelled_gen != guard.generation;
+                }
+                guard.generation
+            }
+            Err(_) => return false,
+        };
+        loop {
+            let mut guard = match self.state.lock() {
+                Ok(g) => g,
+                Err(_) => return false,
+            };
+            if guard.generation != my_gen || guard.cancelled_gen == my_gen {
+                return false;
+            }
+            let Some(child) = guard.child.as_mut() else {
+                return true;
+            };
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    guard.child = None;
+                    self.cvar.notify_all();
+                    return guard.cancelled_gen != my_gen;
+                }
+                Ok(None) => {
+                    let _ = self.cvar.wait_timeout(guard, Duration::from_millis(25));
+                }
+                Err(_) => {
+                    guard.child = None;
+                    self.cvar.notify_all();
+                    return false;
+                }
+            }
+        }
+    }
+
+    fn stop(&self) {
+        let old_child = if let Ok(mut guard) = self.state.lock() {
+            guard.cancelled_gen = guard.generation;
+            let child = guard.child.take();
+            self.cvar.notify_all();
+            child
+        } else {
+            None
+        };
+        if let Some(mut child) = old_child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ProcessConfirmationAnnouncer {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -415,7 +525,7 @@ pub fn run() {
                 .with_settings(settings.clone())
                 .with_audit_store(Arc::new(SidecarCliAuditStore::new(memory_db_path)))
                 .with_audio_output(Arc::new(MacOsAudioOutputAdapter::new()))
-                .with_confirmation_announcer(Arc::new(SystemVoiceConfirmationAnnouncer))
+                .with_confirmation_announcer(Arc::new(ProcessConfirmationAnnouncer::system_voice()))
                 .with_os_executor(os_executor)
                 .with_tool_executor(tier1_executor),
             );
@@ -564,4 +674,44 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[cfg(unix)]
+    #[test]
+    fn process_confirmation_announcer_terminates_active_child_on_stop() {
+        let pending = PendingConfirmation {
+            action_id: "ann-1".to_string(),
+            action_label: "Delete file".to_string(),
+            reason: "File deletion".to_string(),
+            category: crate::safety::CategoryLock::FileDeletion,
+            touch_id_required: false,
+            timeout_ms: 15_000,
+        };
+
+        let quick = ProcessConfirmationAnnouncer::new(|_| {
+            std::process::Command::new("/usr/bin/true").spawn().ok()
+        });
+        quick.announce(&pending);
+        assert!(quick.wait_until_done());
+
+        let slow = Arc::new(ProcessConfirmationAnnouncer::new(|_| {
+            std::process::Command::new("/bin/sleep")
+                .arg("10")
+                .spawn()
+                .ok()
+        }));
+        slow.announce(&pending);
+        let slow_waiter = slow.clone();
+        let waiter = std::thread::spawn(move || slow_waiter.wait_until_done());
+        std::thread::sleep(Duration::from_millis(60));
+        let start = Instant::now();
+        slow.stop();
+        assert!(!waiter.join().unwrap());
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
 }

@@ -1,4 +1,4 @@
-use super::{run_checked_command, wait_slot_timeout, OsToolError};
+use super::{run_osascript, wait_slot_timeout, OsToolError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationRequest {
@@ -191,9 +191,9 @@ mod imp {
                 display notification bodyText with title titleText subtitle subText
             end if
         end run"#;
-        run_checked_command(
-            "/usr/bin/osascript",
-            &["-e", script, &req.body, &req.title, subtitle],
+        run_osascript(
+            script,
+            &[&req.body, &req.title, subtitle],
             "osascript notification failed",
         )?;
         Ok(NotificationDelivery {
@@ -284,5 +284,17 @@ mod tests {
             }),
             Err(OsToolError::InvalidInput(_))
         ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn osascript_separator_treats_leading_dash_body_as_argument() {
+        let out = run_osascript(
+            "on run argv\nreturn item 1 of argv\nend run",
+            &["-e-not-a-flag-body", "Title", "Subtitle"],
+            "leading dash test",
+        )
+        .expect("run_osascript must pass -- before argv");
+        assert_eq!(out, "-e-not-a-flag-body");
     }
 }

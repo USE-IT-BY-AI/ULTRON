@@ -2880,7 +2880,15 @@ def test_tier1_tool_registry_schemas_and_safe_rankable_guards() -> None:
     ).read_text(encoding="utf-8")
     assert '"create_contact"' in confirmation_rs
     assert '"create"' in confirmation_rs
+    assert '"update_contact"' in confirmation_rs
+    assert '"update"' in confirmation_rs
     assert '"open_url"' in confirmation_rs
+
+    assert reg.is_safe_rankable("manage_contacts", {"operation": "update_contact", "contact_id": "c-1"}) is True
+    assert reg.is_safe_rankable("manage_contacts", {"operation": "update", "query": "Alice"}) is True
+    open_url_tool = reg.get("open_url")
+    assert open_url_tool is not None
+    assert "active tab" not in open_url_tool.description.lower()
 
     # GLOSSARY alignment: BrainError.owner_message + canonical `operation` param on manage_window & media_control
     from app.brain.llm_client import BrainError

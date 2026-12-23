@@ -812,7 +812,16 @@ impl UltronHost {
             return Ok(false);
         };
 
-        match classify_spoken_confirmation_intent(spoken) {
+        let is_step_limit = self
+            .confirmation_engine()
+            .active_pending()
+            .is_some_and(|p| p.action_id == action_id && p.prompt_kind.as_deref() == Some("step_limit"));
+        let intent = if is_step_limit {
+            crate::safety::confirmation::classify_spoken_step_limit_intent(spoken)
+        } else {
+            classify_spoken_confirmation_intent(spoken)
+        };
+        match intent {
             SpokenConfirmationIntent::Reject => {
                 self.record_audit_event(AuditAppendRequest {
                     cmd_id: action_id.to_string(),
@@ -1321,6 +1330,22 @@ impl UltronHost {
                 GateOutcome::Confirmed { channel, .. } => {
                     announcer.stop();
                     self.audio_capture_controller().abort_capture();
+                    if self.is_aborted() {
+                        session.cancelled = true;
+                        let summary = if ar {
+                            format!("تم إيقاف التحكم بالشاشة بعد {steps_completed} خطوة.")
+                        } else {
+                            format!("Aborted Computer Use after {steps_completed} steps.")
+                        };
+                        return Ok(session.response(
+                            req,
+                            OsToolStatus::Rejected,
+                            summary,
+                            None,
+                            None,
+                            None,
+                        ));
+                    }
                     let _ = self.apply_hud_state_update(UiStateUpdate::new(
                         UltronState::Acting,
                         transcript,
@@ -7085,8 +7110,10 @@ mod tests {
         assert_eq!(p_lim.prompt_kind.as_deref(), Some("step_limit"));
         assert_eq!(p_lim.confirm_label.as_deref(), Some("Continue (+25)"));
         assert_eq!(p_lim.cancel_label.as_deref(), Some("Stop"));
-        assert!(matches!(classify_spoken_confirmation_intent("أكمل"), SpokenConfirmationIntent::Confirm));
-        assert!(matches!(classify_spoken_confirmation_intent("continue"), SpokenConfirmationIntent::Confirm));
+        assert!(matches!(classify_spoken_confirmation_intent("أكمل"), SpokenConfirmationIntent::Ambiguous));
+        assert!(matches!(classify_spoken_confirmation_intent("continue"), SpokenConfirmationIntent::Ambiguous));
+        assert!(matches!(crate::safety::confirmation::classify_spoken_step_limit_intent("أكمل"), SpokenConfirmationIntent::Confirm));
+        assert!(matches!(crate::safety::confirmation::classify_spoken_step_limit_intent("continue"), SpokenConfirmationIntent::Confirm));
         assert!(engine.submit_strict_voice(Some(&p_lim.action_id), true, false).unwrap());
         let lim_resp = j_lim.join().unwrap().unwrap();
         assert_eq!(lim_resp.status, OsToolStatus::Executed);

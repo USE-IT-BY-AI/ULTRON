@@ -328,6 +328,12 @@ impl MacOsWindowManager {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn list_windows_for_pid(pid: i32) -> Result<Vec<WindowInfo>, OsToolError> {
+    let all = imp::list_windows_cg(None)?;
+    Ok(all.into_iter().filter(|w| w.owner_pid == pid).collect())
+}
+
+#[cfg(target_os = "macos")]
 mod imp {
     use super::*;
     use crate::os_tools::apps::{activate_running_app, resolve_target_running_app};

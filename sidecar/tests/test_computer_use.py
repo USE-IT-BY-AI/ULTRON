@@ -88,8 +88,9 @@ def test_computer_use_agent_sends_ax_and_vision_every_step_and_verifies_next_ste
                 "summary": "Captured AX tree (1 element).",
                 "data": {
                     "snapshot_id": len(vision_calls) + 1,
+                    "focused_element_id": f"e{len(vision_calls) + 1}",
                     "focused_text_input": len(vision_calls) == 2,
-                    "elements": [{"element_id": "e1", "role": "AXButton", "label": "Compose"}],
+                    "elements": [{"element_id": "e1", "role": "AXButton", "label": f"Compose-{len(vision_calls)}"}],
                 },
             }
         if op == "capture_screen":
@@ -155,6 +156,8 @@ def test_computer_use_agent_sends_ax_and_vision_every_step_and_verifies_next_ste
         assert content[1]["image_url"]["url"].startswith("data:image/png;base64,")
         if idx > 0:
             assert obs["last_step_outcome"] is not None
+            assert obs["prior_action_verification"]["ax_changed"] is True
+        assert "step_limit" in obs and "step_budget" not in obs
 
     # element_id wins over raw (x, y) on first click; fallback uses screenshot_px on second click
     click_reqs = [r for r in os_requests if r["operation"] == "click"]
@@ -337,3 +340,90 @@ def test_computer_use_surfaces_screen_privacy_3801_recovery_over_ws(
     assert len(entries) == 1
     assert "-3801" in entries[0].reply_text
     assert "png_base64" not in (entries[0].action_summary or "")
+
+
+def test_computer_use_step_limit_pause_and_resume_over_ws(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    db_path = tmp_path / "memory_limit.db"
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "cu-limit-token")
+    monkeypatch.setenv("ULTRON_MEMORY_DB_PATH", str(db_path))
+
+    class StubRouter:
+        def abort_outcome(self, language: str = "en") -> Any:
+            raise NotImplementedError
+
+        async def handle_command(self, text: str, *args: object, **kwargs: object) -> Any:
+            from app.brain.llm_client import ToolCallStep
+            from app.router.hybrid_router import CommandOutcome
+
+            return CommandOutcome(
+                handled_by="router",
+                action="tool_call",
+                language="en",
+                reply="Starting Computer Use.",
+                tool_name="computer_use",
+                tool_arguments={"goal": text},
+                tool_tier=4,
+                slot_used="fast_router",
+                tool_steps=(ToolCallStep("computer_use", {"goal": text}, 4),),
+            )
+
+    step_count = 0
+
+    async def fake_vision(
+        slot: RuntimeSlotConfig,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, object]],
+    ) -> SimpleNamespace:
+        nonlocal step_count
+        step_count += 1
+        if step_count <= 6:
+            return _vision_tool_resp({"operation": "wait", "description": f"Step {step_count}", "ms": 1})
+        return _vision_tool_resp({"operation": "done", "description": "Done", "summary": "Finished via /ws resume."})
+
+    monkeypatch.setattr(main_mod, "_router", StubRouter())
+    monkeypatch.setattr(main_mod, "_computer_use", ComputerUseAgent(vision_call=fake_vision))
+
+    client = TestClient(main_mod.app)
+    with client.websocket_connect(
+        "/ws", headers={"Authorization": "Bearer cu-limit-token"}
+    ) as ws:
+        ws.send_json(
+            {
+                "type": "config.sync",
+                "fast_router": {"provider": "openai", "model": "gpt-4o-mini", "api_key": "sk-f"},
+                "vision_computer_use": {"provider": "openai", "model": "gpt-4o", "api_key": "sk-v"},
+                "capabilities": {"os_tool_bridge": True},
+                "computer_use_step_limit": 5,
+            }
+        )
+        assert ws.receive_json() == {"type": "config.synced"}
+        ws.send_json({"type": "command.execute", "id": "ws-cu-limit", "text": "Run long workflow"})
+
+        limit_seen = False
+        result_msg = None
+        for _ in range(40):
+            msg = ws.receive_json()
+            if msg.get("type") == "os.tool_request":
+                op = msg.get("operation")
+                if op == "confirm_step_limit":
+                    limit_seen = True
+                    assert msg["arguments"]["steps_completed"] == 5
+                    assert msg["arguments"]["additional_steps"] == 5
+                    ws.send_json({"type": "os.tool_response", "request_id": msg["request_id"], "status": "executed", "summary": "Approved"})
+                elif op == "get_ax_tree":
+                    ws.send_json({"type": "os.tool_response", "request_id": msg["request_id"], "status": "executed", "summary": "ok", "data": {"elements": []}})
+                elif op == "capture_screen":
+                    ws.send_json({"type": "os.tool_response", "request_id": msg["request_id"], "status": "executed", "summary": "ok", "data": {"png_base64": "iVBORw0KGgo=", "mime_type": "image/png", "metadata": {}}})
+                else:
+                    ws.send_json({"type": "os.tool_response", "request_id": msg["request_id"], "status": "executed", "summary": "waited"})
+            elif msg.get("type") == "command.result":
+                result_msg = msg
+                break
+
+        assert limit_seen
+        assert result_msg is not None
+        assert result_msg["action"] == "computer_use_done"
+        assert result_msg["reply"] == "Finished via /ws resume."
+        _ = ws.receive_json()

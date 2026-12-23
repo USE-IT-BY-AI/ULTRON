@@ -436,6 +436,12 @@ mod coreaudio_imp {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SckCaptureError {
+    pub code: Option<i64>,
+    pub message: String,
+}
+
 #[cfg(target_os = "macos")]
 mod media_priv {
     use super::*;
@@ -488,29 +494,41 @@ mod media_priv {
         Ok(label.to_string())
     }
 
-    type SckFrameSlot =
-        AsyncResultSlot<Result<ax_tree::ScreenCaptureFrame, (Option<i64>, String)>>;
+    type SckBytesSlot =
+        AsyncResultSlot<Result<(Vec<u8>, ax_tree::ScreenCaptureMetadata), SckCaptureError>>;
 
-    pub fn capture_screen_frame_via_sck(
-    ) -> Result<ax_tree::ScreenCaptureFrame, (Option<i64>, String)> {
-        use base64::Engine;
+    fn frontmost_window_center_quartz() -> Option<(f64, f64)> {
+        use objc2_app_kit::NSWorkspace;
+        let front = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+        let pid = front.processIdentifier();
+        let wins = super::super::windows::list_windows_for_pid(pid).ok()?;
+        let win = wins.into_iter().find(|w| w.is_onscreen && w.bounds.width > 0.0 && w.bounds.height > 0.0)?;
+        Some((
+            win.bounds.x + win.bounds.width / 2.0,
+            win.bounds.y + win.bounds.height / 2.0,
+        ))
+    }
+
+    pub fn capture_sck_png_bytes(
+    ) -> Result<(Vec<u8>, ax_tree::ScreenCaptureMetadata), SckCaptureError> {
         use objc2_core_graphics::CGDisplayBounds;
 
         let bundle_id = current_bundle_identifier();
         if bundle_id.is_none() {
-            return Err((
-                None,
-                "ScreenCaptureKit requires bundled .app context".to_string(),
-            ));
+            return Err(SckCaptureError {
+                code: None,
+                message: "ScreenCaptureKit requires bundled .app context".to_string(),
+            });
         }
 
-        let img_slot: SckFrameSlot = Arc::new((Mutex::new(None), Condvar::new()));
+        let target_center = frontmost_window_center_quartz();
+        let img_slot: SckBytesSlot = Arc::new((Mutex::new(None), Condvar::new()));
         let sc_slot = img_slot.clone();
         let sc_block = RcBlock::new(
             move |content: *mut SCShareableContent, err: *mut NSError| {
                 let publish_err = |code: Option<i64>, msg: String| {
                     if let Ok(mut guard) = sc_slot.0.lock() {
-                        *guard = Some(Err((code, msg)));
+                        *guard = Some(Err(SckCaptureError { code, message: msg }));
                         sc_slot.1.notify_all();
                     }
                 };
@@ -526,7 +544,19 @@ mod media_priv {
                 }
                 let content_ref = unsafe { &*content };
                 let displays = unsafe { content_ref.displays() };
-                let Some(display) = displays.firstObject() else {
+                // Select the display containing the frontmost window center for multi-display accuracy.
+                let selected_display = target_center
+                    .and_then(|(cx, cy)| {
+                        displays.iter().find(|d| {
+                            let b = CGDisplayBounds(unsafe { d.displayID() });
+                            cx >= b.origin.x
+                                && cx < b.origin.x + b.size.width
+                                && cy >= b.origin.y
+                                && cy < b.origin.y + b.size.height
+                        })
+                    })
+                    .or_else(|| displays.firstObject());
+                let Some(display) = selected_display else {
                     publish_err(None, "no display returned by ScreenCaptureKit".to_string());
                     return;
                 };
@@ -574,11 +604,9 @@ mod media_priv {
                             rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props)
                         };
                         match data {
-                            Some(d) => Ok(ax_tree::ScreenCaptureFrame {
-                                png_base64: base64::engine::general_purpose::STANDARD
-                                    .encode(d.to_vec()),
-                                mime_type: "image/png".to_string(),
-                                metadata: ax_tree::ScreenCaptureMetadata {
+                            Some(d) => Ok((
+                                d.to_vec(),
+                                ax_tree::ScreenCaptureMetadata {
                                     display_id,
                                     display_origin_x: bounds.origin.x,
                                     display_origin_y: bounds.origin.y,
@@ -589,17 +617,23 @@ mod media_priv {
                                     backing_scale_factor: scale,
                                     frontmost_bundle_id: None,
                                 },
+                            )),
+                            None => Err(SckCaptureError {
+                                code: None,
+                                message: "failed to encode PNG from CGImage".to_string(),
                             }),
-                            None => Err((None, "failed to encode PNG from CGImage".to_string())),
                         }
                     } else if !img_err.is_null() {
                         let e = unsafe { &*img_err };
-                        Err((Some(e.code() as i64), e.localizedDescription().to_string()))
+                        Err(SckCaptureError {
+                            code: Some(e.code() as i64),
+                            message: e.localizedDescription().to_string(),
+                        })
                     } else {
-                        Err((
-                            None,
-                            "ScreenCaptureKit screenshot returned null image".to_string(),
-                        ))
+                        Err(SckCaptureError {
+                            code: None,
+                            message: "ScreenCaptureKit screenshot returned null image".to_string(),
+                        })
                     };
                     if let Ok(mut guard) = img_cb_slot.0.lock() {
                         *guard = Some(outcome);
@@ -627,21 +661,30 @@ mod media_priv {
             Duration::from_secs(5),
             "ScreenCaptureKit screenshot timed out",
         )
-        .map_err(|e| (None, e.to_string()))?
+        .map_err(|e| SckCaptureError {
+            code: None,
+            message: e.to_string(),
+        })?
+    }
+
+    pub fn capture_screen_frame_via_sck() -> Result<ax_tree::ScreenCaptureFrame, SckCaptureError> {
+        use base64::Engine;
+        let (png_bytes, metadata) = capture_sck_png_bytes()?;
+        Ok(ax_tree::ScreenCaptureFrame {
+            png_base64: base64::engine::general_purpose::STANDARD.encode(png_bytes),
+            mime_type: "image/png".to_string(),
+            metadata,
+        })
     }
 
     pub fn capture_via_screen_capture_kit(output_path: &str) -> Result<String, OsToolError> {
-        use base64::Engine;
-        let frame = capture_screen_frame_via_sck().map_err(|(code, msg)| {
-            if ax_tree::is_screen_recording_reauth_error(code, &msg) {
+        let (png_bytes, _) = capture_sck_png_bytes().map_err(|err| {
+            if ax_tree::is_screen_recording_reauth_error(err.code, &err.message) {
                 OsToolError::PermissionDenied(ax_tree::screen_recording_reauth_message(false))
             } else {
-                OsToolError::Execution(msg)
+                OsToolError::Execution(err.message)
             }
         })?;
-        let png_bytes = base64::engine::general_purpose::STANDARD
-            .decode(&frame.png_base64)
-            .map_err(|e| OsToolError::Execution(format!("failed to decode PNG buffer: {e}")))?;
         std::fs::write(output_path, png_bytes)
             .map_err(|e| OsToolError::Execution(format!("failed to write screenshot: {e}")))?;
         Ok(output_path.to_string())
@@ -649,14 +692,17 @@ mod media_priv {
 }
 
 pub(crate) fn capture_screen_frame_via_sck(
-) -> Result<super::ax_tree::ScreenCaptureFrame, (Option<i64>, String)> {
+) -> Result<super::ax_tree::ScreenCaptureFrame, SckCaptureError> {
     #[cfg(target_os = "macos")]
     {
         media_priv::capture_screen_frame_via_sck()
     }
     #[cfg(not(target_os = "macos"))]
     {
-        Err((None, "ScreenCaptureKit is macOS only".to_string()))
+        Err(SckCaptureError {
+            code: None,
+            message: "ScreenCaptureKit is macOS only".to_string(),
+        })
     }
 }
 

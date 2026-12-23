@@ -8,7 +8,7 @@ from app.brain.llm_client import (
     BrainError,
     RuntimeLlmConfig,
     RuntimeSlotConfig,
-    classify_brain_exception,
+    classify_exception,
     validate_llm_slot,
 )
 from app.router.hybrid_router import CommandOutcome
@@ -150,7 +150,37 @@ async def _default_litellm_vision_call(
     try:
         return await litellm.acompletion(**kwargs)
     except Exception as exc:
-        raise classify_brain_exception(exc, effective_key) from exc
+        raise classify_exception(exc, effective_key) from exc
+
+
+def _build_prior_action_verification(
+    *,
+    previous_ax_snapshot: dict[str, object] | None,
+    current_ax_snapshot: dict[str, object],
+    last_step_outcome: str | None,
+) -> dict[str, object] | None:
+    if previous_ax_snapshot is None and last_step_outcome is None:
+        return None
+    prev_elements = previous_ax_snapshot.get("elements") if previous_ax_snapshot else None
+    cur_elements = current_ax_snapshot.get("elements")
+    prev_count = len(prev_elements) if isinstance(prev_elements, list) else 0
+    cur_count = len(cur_elements) if isinstance(cur_elements, list) else 0
+    prev_focused = previous_ax_snapshot.get("focused_element_id") if previous_ax_snapshot else None
+    cur_focused = current_ax_snapshot.get("focused_element_id")
+    ax_changed = (
+        prev_elements != cur_elements
+        or prev_focused != cur_focused
+        if previous_ax_snapshot is not None
+        else None
+    )
+    return {
+        "last_step_outcome": last_step_outcome,
+        "ax_changed": ax_changed,
+        "prev_element_count": prev_count,
+        "cur_element_count": cur_count,
+        "prev_focused_element_id": prev_focused,
+        "cur_focused_element_id": cur_focused,
+    }
 
 
 def _build_vision_messages(
@@ -158,8 +188,9 @@ def _build_vision_messages(
     goal: str,
     app_name: str | None,
     step_number: int,
-    current_budget: int,
+    current_step_limit: int,
     ax_snapshot: dict[str, object],
+    previous_ax_snapshot: dict[str, object] | None,
     capture_meta: dict[str, object],
     mime_type: str,
     png_base64: str,
@@ -170,8 +201,13 @@ def _build_vision_messages(
         "goal": goal,
         "app_name": app_name,
         "step": step_number,
-        "step_budget": current_budget,
+        "step_limit": current_step_limit,
         "last_step_outcome": last_step_outcome,
+        "prior_action_verification": _build_prior_action_verification(
+            previous_ax_snapshot=previous_ax_snapshot,
+            current_ax_snapshot=ax_snapshot,
+            last_step_outcome=last_step_outcome,
+        ),
         "completed_steps_count": len(completed_steps),
         "display": {
             "display_id": capture_meta.get("display_id"),
@@ -232,7 +268,7 @@ class ComputerUseAgent:
     ) -> CommandOutcome:
         lang = "ar" if language == "ar" else "en"
         batch_limit = normalize_step_limit(step_limit, DEFAULT_STEP_LIMIT)
-        current_budget = batch_limit
+        current_step_limit = batch_limit
         vision_slot = config.vision_computer_use
         if vision_slot is None:
             err = BrainError("not_configured", "Vision/Computer Use slot is not configured.")
@@ -249,6 +285,7 @@ class ComputerUseAgent:
 
         completed_steps: list[str] = []
         last_step_outcome: str | None = None
+        previous_ax_snapshot: dict[str, object] | None = None
         steps_taken = 0
         seq = 0
 
@@ -279,7 +316,7 @@ class ComputerUseAgent:
 
         while True:
             step_number = steps_taken + 1
-            if steps_taken >= current_budget:
+            if steps_taken >= current_step_limit:
                 prompt_text = (
                     f"هل تريد متابعة التحكم بالشاشة لـ {batch_limit} خطوة إضافية؟ (تم تنفيذ {steps_taken} خطوة)"
                     if lang == "ar"
@@ -304,7 +341,7 @@ class ComputerUseAgent:
                 )
                 limit_status = str(limit_resp.get("status", "rejected"))
                 if limit_status == "executed":
-                    current_budget += batch_limit
+                    current_step_limit += batch_limit
                     continue
                 if limit_status == "timed_out":
                     return _stopped(
@@ -369,8 +406,9 @@ class ComputerUseAgent:
                 goal=goal,
                 app_name=app_name,
                 step_number=step_number,
-                current_budget=current_budget,
+                current_step_limit=current_step_limit,
                 ax_snapshot=ax_snapshot,
+                previous_ax_snapshot=previous_ax_snapshot,
                 capture_meta=capture_meta,
                 mime_type=mime_type,
                 png_base64=png_base64,
@@ -423,7 +461,7 @@ class ComputerUseAgent:
                     error_code="invalid_tool_call",
                 )
 
-            await send_state("acting", transcript=goal, detail=f"[{step_number}/{current_budget}] {desc}")
+            await send_state("acting", transcript=goal, detail=f"[{step_number}/{current_step_limit}] {desc}")
 
             args: dict[str, object] = {"operation": op}
             payload: dict[str, object] = {
@@ -486,6 +524,7 @@ class ComputerUseAgent:
                 # Text-only discipline: never persist screenshot bytes in completed_steps/Audit Log.
                 text_record = f"Step {steps_taken}: {desc}"
                 completed_steps.append(text_record)
+                previous_ax_snapshot = ax_snapshot
                 last_step_outcome = step_summary
                 if on_step_completed is not None:
                     on_step_completed(text_record)

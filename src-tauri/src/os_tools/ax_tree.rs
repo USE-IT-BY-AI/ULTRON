@@ -512,21 +512,32 @@ impl MacOsAxTreeAdapter {
     }
 
     fn enforce_capture_privacy(&self, ar: bool) -> Result<Option<String>, OsToolError> {
-        let state = self.secure_input.check();
-        if state != SecureInputState::Clear {
-            let holder_pid = diagnostic_secure_input_pid();
-            return Err(OsToolError::PermissionDenied(secure_input_blocked_message(
-                &state, holder_pid, ar,
-            )));
-        }
         let frontmost = self.apps.frontmost_app().ok().flatten();
-        let frontmost_bundle = frontmost.and_then(|app| app.bundle_id);
+        let frontmost_bundle = frontmost.as_ref().and_then(|app| app.bundle_id.clone());
         if let Some(ref bid) = frontmost_bundle {
             if is_password_manager_bundle(bid) {
                 return Err(OsToolError::PermissionDenied(
                     password_manager_blocked_message(bid, ar),
                 ));
             }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(ref app) = frontmost {
+            // Wake lazy Electron/Chromium AX tree once per session before checking AXSecureTextField.
+            imp::wake_lazy_ax_for_app(
+                app.pid,
+                app.bundle_id.as_deref(),
+                Some(app.name.as_str()),
+                &self.electron_enabled_pids,
+                &self.chromium_enabled_pids,
+            );
+        }
+        let state = self.secure_input.check();
+        if state != SecureInputState::Clear {
+            let holder_pid = diagnostic_secure_input_pid();
+            return Err(OsToolError::PermissionDenied(secure_input_blocked_message(
+                &state, holder_pid, ar,
+            )));
         }
         Ok(frontmost_bundle)
     }
@@ -535,41 +546,27 @@ impl MacOsAxTreeAdapter {
 fn diagnostic_secure_input_pid() -> Option<i32> {
     #[cfg(target_os = "macos")]
     {
-        use core_foundation_sys::base::CFTypeRef;
-        use core_foundation_sys::dictionary::{CFDictionaryGetValue, CFDictionaryRef};
-        use core_foundation_sys::number::{kCFNumberSInt32Type, CFNumberGetValue, CFNumberRef};
-        use core_foundation_sys::string::CFStringRef;
+        use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType};
         extern "C" {
-            fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
+            fn CGSessionCopyCurrentDictionary() -> *const CFDictionary;
         }
-        let dict = unsafe { CGSessionCopyCurrentDictionary() };
-        if dict.is_null() {
+        let dict_ptr = unsafe { CGSessionCopyCurrentDictionary() };
+        if dict_ptr.is_null() {
             return None;
         }
-        let key = objc2_core_foundation::CFString::from_str("kCGSSessionSecureInputPID");
-        let raw = unsafe {
-            CFDictionaryGetValue(dict, (&*key as *const objc2_core_foundation::CFString).cast())
+        let dict = unsafe {
+            CFRetained::from_raw(core::ptr::NonNull::new_unchecked(
+                dict_ptr as *mut CFDictionary,
+            ))
         };
-        let mut pid: i32 = 0;
-        let ok = if !raw.is_null() {
-            unsafe {
-                CFNumberGetValue(
-                    raw as CFNumberRef,
-                    kCFNumberSInt32Type,
-                    (&mut pid as *mut i32).cast(),
-                )
-            }
-        } else {
-            false
-        };
-        unsafe { core_foundation_sys::base::CFRelease(dict as CFTypeRef) };
-        let _ = core_foundation_sys::string::kCFStringEncodingUTF8;
-        let _ = std::ptr::null::<CFStringRef>();
-        if ok && pid > 0 {
-            Some(pid)
-        } else {
-            None
+        let key = CFString::from_str("kCGSSessionSecureInputPID");
+        let raw = unsafe { dict.as_opaque().value((&*key as *const CFString).cast()) };
+        if raw.is_null() {
+            return None;
         }
+        let num = (unsafe { &*(raw as *const CFType) }).downcast_ref::<CFNumber>()?;
+        let pid = num.as_i32()?;
+        (pid > 0).then_some(pid)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -654,7 +651,10 @@ mod imp {
         ok.then_some(sz)
     }
 
-    fn copy_multiple_attributes(el: &AXUIElement, include_children: bool) -> BatchedAttributes {
+    fn copy_multiple_attributes(
+        el: &AXUIElement,
+        include_children: bool,
+    ) -> Result<BatchedAttributes, AXError> {
         let _ = unsafe { el.set_messaging_timeout(AX_MESSAGING_TIMEOUT_SECS) };
         let mut keys: Vec<CFRetained<CFString>> = vec![
             CFString::from_str("AXRole"),
@@ -681,6 +681,13 @@ mod imp {
                 NonNull::from(&mut values_ptr),
             )
         };
+        if err != AXError::Success || values_ptr.is_null() {
+            return Err(if err == AXError::Success {
+                AXError::NoValue
+            } else {
+                err
+            });
+        }
         let mut out = BatchedAttributes {
             role: None,
             subrole: None,
@@ -694,9 +701,6 @@ mod imp {
             focused: None,
             children: Vec::new(),
         };
-        if err != AXError::Success || values_ptr.is_null() {
-            return out;
-        }
         let values_cf =
             unsafe { CFRetained::from_raw(NonNull::new_unchecked(values_ptr as *mut CFArray)) };
         let get_at = |idx: usize| -> Option<&CFType> {
@@ -737,7 +741,50 @@ mod imp {
                 get_at(11).map(copy_children_from_cf).unwrap_or_default()
             };
         }
-        out
+        Ok(out)
+    }
+
+    fn poll_children_briefly(ax_app: &AXUIElement) {
+        let key = CFString::from_str("AXChildren");
+        for _ in 0..10 {
+            let mut raw_ptr: *const CFType = core::ptr::null();
+            let err = unsafe { ax_app.copy_attribute_value(&key, NonNull::from(&mut raw_ptr)) };
+            if err == AXError::Success && !raw_ptr.is_null() {
+                let val =
+                    unsafe { CFRetained::from_raw(NonNull::new_unchecked(raw_ptr as *mut CFType)) };
+                if val.downcast_ref::<CFArray>().is_some_and(|a| !a.is_empty()) {
+                    return;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    pub fn wake_lazy_ax_for_app(
+        pid: i32,
+        bundle_id: Option<&str>,
+        app_name: Option<&str>,
+        electron_enabled_pids: &Mutex<HashSet<i32>>,
+        chromium_enabled_pids: &Mutex<HashSet<i32>>,
+    ) {
+        if !unsafe { AXIsProcessTrusted() } {
+            return;
+        }
+        if !is_electron_bundle_or_name(bundle_id, app_name)
+            && !is_chromium_bundle_or_name(bundle_id, app_name)
+        {
+            return;
+        }
+        let ax_app = unsafe { AXUIElement::new_application(pid) };
+        let _ = unsafe { ax_app.set_messaging_timeout(AX_MESSAGING_TIMEOUT_SECS) };
+        ensure_lazy_ax_tree_active(
+            &ax_app,
+            pid,
+            bundle_id,
+            app_name,
+            electron_enabled_pids,
+            chromium_enabled_pids,
+        );
     }
 
     fn read_ax_bool_attr(el: &AXUIElement, attr: &str) -> Option<bool> {
@@ -772,8 +819,7 @@ mod imp {
                 .unwrap_or(false);
             if should_enable {
                 set_ax_bool_attr(ax_app, "AXManualAccessibility", true);
-                // Electron 28+ multi-renderer initialization can lag slightly on first wake.
-                std::thread::sleep(std::time::Duration::from_millis(80));
+                poll_children_briefly(ax_app);
             }
             return;
         }
@@ -785,7 +831,7 @@ mod imp {
             if should_check && read_ax_bool_attr(ax_app, "AXEnhancedUserInterface") != Some(true) {
                 // Enable once per session PID only; never rapidly toggle off/on (Chromium #40865608).
                 set_ax_bool_attr(ax_app, "AXEnhancedUserInterface", true);
-                std::thread::sleep(std::time::Duration::from_millis(80));
+                poll_children_briefly(ax_app);
             }
         }
     }
@@ -817,7 +863,7 @@ mod imp {
     }
 
     fn node_from_ax_element(el: &AXUIElement, id: &str) -> Option<AxElementNode> {
-        let attrs = copy_multiple_attributes(el, false);
+        let attrs = copy_multiple_attributes(el, false).ok()?;
         let raw = to_raw_node(&attrs, 0);
         sanitize_raw_node(raw, id.to_string())
     }
@@ -843,6 +889,13 @@ mod imp {
         let pid = front_app.processIdentifier();
         let app_name = front_app.localizedName().map(|s| s.to_string());
         let bundle_id = front_app.bundleIdentifier().map(|s| s.to_string());
+        if let Some(ref bid) = bundle_id {
+            if is_password_manager_bundle(bid) {
+                return Err(OsToolError::PermissionDenied(
+                    password_manager_blocked_message(bid, false),
+                ));
+            }
+        }
 
         let ax_app = unsafe { AXUIElement::new_application(pid) };
         let _ = unsafe { ax_app.set_messaging_timeout(AX_MESSAGING_TIMEOUT_SECS) };
@@ -860,15 +913,36 @@ mod imp {
         let visit_cap = elem_cap.saturating_mul(6).max(500);
         let mut raw_nodes = Vec::new();
         let mut queue: Vec<(CFRetained<AXUIElement>, usize)> = vec![(ax_app, 0)];
+        let mut visited_hashes: HashSet<u64> = HashSet::new();
         let mut visited = 0usize;
+        let mut consecutive_timeouts = 0usize;
 
         while let Some((el, depth)) = queue.pop() {
             if visited >= visit_cap {
                 break;
             }
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&el, &mut hasher);
+            if !visited_hashes.insert(std::hash::Hasher::finish(&hasher)) {
+                continue;
+            }
             visited += 1;
             let include_children = depth < depth_cap;
-            let attrs = copy_multiple_attributes(&el, include_children);
+            let attrs = match copy_multiple_attributes(&el, include_children) {
+                Ok(a) => {
+                    consecutive_timeouts = 0;
+                    a
+                }
+                Err(AXError::CannotComplete) => {
+                    consecutive_timeouts += 1;
+                    // Bail promptly if the app/renderer is unresponsive instead of stalling.
+                    if depth == 0 || consecutive_timeouts >= 2 {
+                        break;
+                    }
+                    continue;
+                }
+                Err(_) => continue,
+            };
             if depth > 0 {
                 raw_nodes.push(to_raw_node(&attrs, depth));
             }
@@ -990,11 +1064,11 @@ impl AxTreeAdapter for MacOsAxTreeAdapter {
     fn capture_screen_for_computer_use(&self, ar: bool) -> Result<ScreenCaptureFrame, OsToolError> {
         let frontmost_bundle = self.enforce_capture_privacy(ar)?;
         let mut frame =
-            super::media::capture_screen_frame_via_sck().map_err(|(code, msg)| {
-                if is_screen_recording_reauth_error(code, &msg) {
+            super::media::capture_screen_frame_via_sck().map_err(|err| {
+                if is_screen_recording_reauth_error(err.code, &err.message) {
                     OsToolError::PermissionDenied(screen_recording_reauth_message(ar))
                 } else {
-                    OsToolError::Execution(msg)
+                    OsToolError::Execution(err.message)
                 }
             })?;
         frame.metadata.frontmost_bundle_id = frontmost_bundle;

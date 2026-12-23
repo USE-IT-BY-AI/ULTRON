@@ -3056,6 +3056,28 @@ impl ToolExecutor for NativeOsToolExecutor {
                     .or_else(|| args.and_then(|a| a.get("text")).and_then(|v| v.as_str()))
                     .unwrap_or("")
                     .to_string();
+                // Embedded newlines in `type` submit forms/messages just like pressing Return.
+                if text.contains('\n') || text.contains('\r') {
+                    let snapshot_focused = self
+                        .last_ax_snapshot
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|s| s.focused_text_input))
+                        .unwrap_or(false);
+                    let live_focused = self
+                        .ax_tree
+                        .focused_element()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|el| el.is_text_input);
+                    let text_input_focused =
+                        request.text_input_focused || snapshot_focused || live_focused;
+                    return Ok(Some(SensitiveActionTarget::ComputerUseKeystroke {
+                        key: "return".to_string(),
+                        modifiers: Vec::new(),
+                        text_input_focused,
+                    }));
+                }
                 Ok(Some(SensitiveActionTarget::ComputerUseTypeText { text }))
             }
             _ => Ok(None),
@@ -5882,6 +5904,63 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+
+        // 6) Embedded newline in `type` escalates to Return-key gate when a text input is focused
+        let newline_target = exec
+            .resolve_action_target(&OsToolRequest {
+                request_id: "cu-type-nl".into(),
+                tool_name: "computer_use".into(),
+                operation: Some("type".into()),
+                text: Some("hello\n".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            classify_action_risk(&newline_target),
+            ActionRisk::Sensitive {
+                category: CategoryLock::MessagingAndEmail,
+                ..
+            }
+        ));
+
+        // 7) -3801 Screen Recording re-authorization surfaces cleanly through executor seam
+        struct ReauthAx;
+        impl AxTreeAdapter for ReauthAx {
+            fn extract_frontmost_ax_tree(&self, _: usize, _: usize) -> Result<AxTreeSnapshot, OsToolError> {
+                unreachable!()
+            }
+            fn hit_test_element(&self, _: f64, _: f64) -> Result<Option<AxElementNode>, OsToolError> {
+                Ok(None)
+            }
+            fn focused_element(&self) -> Result<Option<AxElementNode>, OsToolError> {
+                Ok(None)
+            }
+            fn capture_screen_for_computer_use(&self, ar: bool) -> Result<ScreenCaptureFrame, OsToolError> {
+                Err(OsToolError::PermissionDenied(
+                    crate::os_tools::ax_tree::screen_recording_reauth_message(ar),
+                ))
+            }
+        }
+        let reauth_exec = NativeOsToolExecutor::new(
+            Arc::new(MockApps::default()),
+            Arc::new(MockWindows::default()),
+            Arc::new(MockFiles::default()),
+            Arc::new(MockUtilities::default()),
+            None,
+            Arc::new(StaticSecureInput(SecureInputState::Clear)),
+        )
+        .with_ax_tree(Arc::new(ReauthAx));
+        let reauth_err = reauth_exec
+            .execute_outcome(&OsToolRequest {
+                request_id: "cu-3801".into(),
+                tool_name: "computer_use".into(),
+                operation: Some("capture_screen".into()),
+                language: Some("ar".into()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(reauth_err.contains("-3801") && reauth_err.contains("تسجيل الشاشة"));
 
         let events = log.lock().unwrap();
         assert_eq!(events[0], (nonce, OsAction::MoveMouseAbs { x: 350, y: 420 }));

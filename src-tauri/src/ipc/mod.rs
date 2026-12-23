@@ -242,10 +242,7 @@ impl OsToolRequest {
                 .effective_operation()
                 .unwrap_or_default()
                 .to_lowercase();
-            if matches!(
-                op_lower.as_str(),
-                "get_ax_tree" | "capture_screen" | "scroll" | "wait" | "confirm_step_limit"
-            ) {
+            if crate::safety::confirmation::is_safe_computer_use_op(&op_lower) {
                 return SensitiveActionTarget::Tool {
                     name: "computer_use".to_string(),
                     operation: Some(op_lower),

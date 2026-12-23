@@ -51,6 +51,12 @@ export function isActiveStatus(status: HudStatus): boolean {
   return ACTIVE_STATUSES.has(status);
 }
 
+function readNonEmptyString(raw: unknown): string | undefined {
+  return typeof raw === "string" && raw.trim().length > 0
+    ? raw.trim()
+    : undefined;
+}
+
 function parseConfirmationPayload(
   raw: unknown
 ): ConfirmationPromptPayload | undefined {
@@ -58,15 +64,12 @@ function parseConfirmationPayload(
     return undefined;
   }
   const obj = raw as Record<string, unknown>;
-  if (
-    typeof obj.action_id !== "string" ||
-    obj.action_id.trim().length === 0 ||
-    typeof obj.action_label !== "string"
-  ) {
+  const actionId = readNonEmptyString(obj.action_id);
+  if (!actionId || typeof obj.action_label !== "string") {
     return undefined;
   }
   const payload: ConfirmationPromptPayload = {
-    action_id: obj.action_id.trim(),
+    action_id: actionId,
     action_label: obj.action_label,
     category: typeof obj.category === "string" ? obj.category : "sensitive",
     reason: typeof obj.reason === "string" ? obj.reason : "",
@@ -78,24 +81,12 @@ function parseConfirmationPayload(
         ? obj.timeout_ms
         : 15_000,
   };
-  if (
-    typeof obj.prompt_kind === "string" &&
-    obj.prompt_kind.trim().length > 0
-  ) {
-    payload.prompt_kind = obj.prompt_kind.trim();
-  }
-  if (
-    typeof obj.confirm_label === "string" &&
-    obj.confirm_label.trim().length > 0
-  ) {
-    payload.confirm_label = obj.confirm_label.trim();
-  }
-  if (
-    typeof obj.cancel_label === "string" &&
-    obj.cancel_label.trim().length > 0
-  ) {
-    payload.cancel_label = obj.cancel_label.trim();
-  }
+  const promptKind = readNonEmptyString(obj.prompt_kind);
+  const confirmLabel = readNonEmptyString(obj.confirm_label);
+  const cancelLabel = readNonEmptyString(obj.cancel_label);
+  if (promptKind) payload.prompt_kind = promptKind;
+  if (confirmLabel) payload.confirm_label = confirmLabel;
+  if (cancelLabel) payload.cancel_label = cancelLabel;
   return payload;
 }
 
@@ -119,10 +110,7 @@ export function parseUiStateUpdate(raw: unknown): UiStateUpdatePayload | null {
     transcript:
       typeof record.transcript === "string" ? record.transcript : undefined,
     detail: typeof record.detail === "string" ? record.detail : undefined,
-    notice:
-      typeof record.notice === "string" && record.notice.trim().length > 0
-        ? record.notice.trim()
-        : undefined,
+    notice: readNonEmptyString(record.notice),
     confirmation: parseConfirmationPayload(record.confirmation),
   };
 }

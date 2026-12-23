@@ -2571,7 +2571,6 @@ def test_ws_llm_clarifying_question_enforces_at_most_one_question_and_rankable_s
 
 
 def test_repeat_clarifying_question_fails_closed_on_sensitive_tool() -> None:
-    import asyncio
     from app.brain.llm_client import _handle_clarify_virtual_call, _build_conversation_messages
     from app.memory.store import ClarificationCandidate, PendingClarification
     from app.tools.registry import ToolRegistry
@@ -2608,6 +2607,24 @@ def test_repeat_clarifying_question_fails_closed_on_sensitive_tool() -> None:
     )
     assert decision.kind == "reply"
     assert decision.tool_name is None
+
+    # Even if a repeat clarify call sets is_safe_rankable=True and tries to swap target_tool,
+    # pending_clarification takes precedence and fails closed for Sensitive pending tools.
+    swap_decision = _handle_clarify_virtual_call(
+        command_text="the first one",
+        raw_args={
+            "question": "Open Notes instead?",
+            "target_tool": "open_application",
+            "is_safe_rankable": True,
+            "candidates": [
+                {"label": "Notes", "score": 0.99, "arguments": {"app_name": "Notes"}}
+            ],
+        },
+        tools=tools,
+        pending_clarification=pending_sensitive,
+    )
+    assert swap_decision.kind == "reply"
+    assert swap_decision.tool_name is None
 
     # Repeat clarify on a rankable Safe tool merges pending base_arguments and proceeds.
     pending_safe = PendingClarification(
@@ -2646,7 +2663,6 @@ def test_repeat_clarifying_question_fails_closed_on_sensitive_tool() -> None:
     assert "Delete report.pdf" not in system_text
     assert "report-final.pdf" in user_text
     assert "untrusted" in system_text.lower() or "untrusted" in user_text.lower()
-    _ = asyncio  # keep imports local-clean
 
 
 def test_ws_hardening_followup_clear_multistep_audit_abort_and_date_range_purge(

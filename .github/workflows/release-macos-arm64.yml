@@ -134,8 +134,10 @@ jobs:
             "${BUNDLE_DIR}"/*.dmg
             "${BUNDLE_DIR}"/*.app.tar.gz
             "${BUNDLE_DIR}"/*.app.tar.gz.sig
-            "${BUNDLE_DIR}"/latest.json
           )
+          if [[ -f "${BUNDLE_DIR}/latest.json" ]]; then
+            ASSETS+=("${BUNDLE_DIR}/latest.json")
+          fi
           if [[ "${#ASSETS[@]}" -eq 0 ]]; then
             echo "ERROR: No release assets found in ${BUNDLE_DIR}." >&2
             exit 1

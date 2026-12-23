@@ -3,8 +3,20 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import re
 
-_MIN_BASE64_BLOB_CHARS = 48
-_AR_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
+_MIN_BASE64_BLOB_CHARS = 32
+_AR_DIACRITICS_CLASS = r"[\u064B-\u065F\u0670\u0640]*"
+
+
+def _ar_phrase(phrase: str) -> str:
+    parts: list[str] = []
+    for ch in phrase:
+        if ch == " ":
+            parts.append(r"\s+")
+        elif "\u0621" <= ch <= "\u064A":
+            parts.append(re.escape(ch) + _AR_DIACRITICS_CLASS)
+        else:
+            parts.append(re.escape(ch))
+    return "".join(parts)
 
 _SENSITIVE_KEY_NAMES = frozenset(
     {
@@ -59,8 +71,24 @@ _URL_QUERY_SECRET_RE = re.compile(
 _SPOKEN_SECRET_EN_RE = re.compile(
     r"(?i)\b((?:my\s+)?(?:wi-?fi\s+password|password|passcode|pin|api\s+key|secret\s+key)\s+is)\s+([^,;.!?\r\n]+)"
 )
+_AR_SECRET_LABELS = "|".join(
+    _ar_phrase(p)
+    for p in (
+        "كلمة السر",
+        "كلمة المرور",
+        "كلمة سر الواي فاي",
+        "كلمه السر",
+        "كلمه المرور",
+        "الرقم السري",
+        "الباسوورد",
+        "باسوورد",
+        "الباسورد",
+        "باسورد",
+        "مفتاح api",
+    )
+)
 _SPOKEN_SECRET_AR_RE = re.compile(
-    r"((?:كلمة\s+(?:السر|المرور|سر\s+الواي\s+فاي)|كلمه\s+(?:السر|المرور)|الرقم\s+السري|الباسوورد|باسوورد|الباسورد|باسورد|مفتاح\s+api)(?:\s+(?:هي|هو))?)\s+([^,،;.!؟\r\n]+)",
+    rf"((?:{_AR_SECRET_LABELS})(?:\s+(?:{_ar_phrase('هي')}|{_ar_phrase('هو')}))?)\s+([^,،;.!؟\r\n]+)",
     re.IGNORECASE,
 )
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-+/=]{8,}")
@@ -119,9 +147,7 @@ def sanitize_audit_text(value: object) -> str:
         text,
     )
     text = _SPOKEN_SECRET_EN_RE.sub(r"\1 [REDACTED]", text)
-    normalized_ar = _AR_DIACRITICS_RE.sub("", text)
-    if _SPOKEN_SECRET_AR_RE.search(normalized_ar):
-        text = _SPOKEN_SECRET_AR_RE.sub(r"\1 [REDACTED]", normalized_ar)
+    text = _SPOKEN_SECRET_AR_RE.sub(r"\1 [REDACTED]", text)
     text = _BEARER_RE.sub("Bearer [REDACTED]", text)
     text = _KNOWN_KEY_PREFIX_RE.sub("[REDACTED_KEY]", text)
     text = _WRAPPED_BASE64_RE.sub("[BINARY_OMITTED]", text)

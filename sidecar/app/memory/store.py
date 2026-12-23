@@ -82,7 +82,7 @@ def _validate_positive_timeout_ms(idle_timeout_seconds: float) -> int:
 def _enforce_private_permissions(db_path: Path, *, chmod_parent: bool = False) -> None:
     if os.name != "posix":
         return
-    if chmod_parent and db_path.parent.exists():
+    if chmod_parent and db_path.parent.exists() and not db_path.parent.is_symlink():
         try:
             os.chmod(db_path.parent, 0o700)
         except OSError:
@@ -92,7 +92,7 @@ def _enforce_private_permissions(db_path: Path, *, chmod_parent: bool = False) -
         Path(f"{db_path}-wal"),
         Path(f"{db_path}-shm"),
     ):
-        if candidate.exists():
+        if candidate.exists() and not candidate.is_symlink():
             try:
                 os.chmod(candidate, 0o600)
             except OSError:

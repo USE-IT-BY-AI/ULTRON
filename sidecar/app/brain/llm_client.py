@@ -479,19 +479,10 @@ def _handle_clarify_virtual_call(
     is_safe_rankable = bool(parsed.get("is_safe_rankable"))
     tool_def = tools.get(target_tool) if target_tool else None
 
-    # Rankable Safe targets execute top candidate directly and state which target was chosen.
-    top = pick_top_candidate(candidates)
-    if (
-        is_safe_rankable
-        and tool_def is not None
-        and top is not None
-        and tools.is_safe_rankable(tool_def.name, top.arguments)
-    ):
-        return _build_candidate_tool_decision(
-            top, tool_def, reply_prefix="Chosen top match"
-        )
-
     # At most one Clarifying Question is permitted for a command.
+    # Check pending_clarification FIRST so a repeat clarify call cannot bypass the pending
+    # tool or base_arguments by passing is_safe_rankable=True for another tool.
+    top = pick_top_candidate(candidates)
     if pending_clarification is not None:
         resolved_tool_name = pending_clarification.tool_name or target_tool
         resolved_tool_def = tools.get(resolved_tool_name) if resolved_tool_name else None
@@ -512,6 +503,17 @@ def _handle_clarify_virtual_call(
             kind="reply",
             reply="Please specify the exact target you want to use before I continue.",
             slot_used="fast_router",
+        )
+
+    # Rankable Safe targets execute top candidate directly and state which target was chosen.
+    if (
+        is_safe_rankable
+        and tool_def is not None
+        and top is not None
+        and tools.is_safe_rankable(tool_def.name, top.arguments)
+    ):
+        return _build_candidate_tool_decision(
+            top, tool_def, reply_prefix="Chosen top match"
         )
 
     clarification = PendingClarification(

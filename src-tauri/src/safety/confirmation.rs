@@ -1609,11 +1609,15 @@ impl DeviceAuthenticator for LocalAuthenticationAuthenticator {
         use objc2_foundation::{NSError, NSString};
         use objc2_local_authentication::{LAContext, LAError};
 
-        if self.state.lock().is_ok_and(|g| g.cancelled) {
-            if let Ok(mut g) = self.state.lock() {
-                g.cancelled = false;
+        {
+            let mut active_guard = self
+                .state
+                .lock()
+                .map_err(|_| DeviceAuthError::Failed("auth state mutex poisoned".to_string()))?;
+            if active_guard.cancelled {
+                active_guard.cancelled = false;
+                return Err(DeviceAuthError::Cancelled);
             }
-            return Err(DeviceAuthError::Cancelled);
         }
 
         let context = unsafe { LAContext::new() };
@@ -1783,7 +1787,6 @@ pub struct ConfirmationGateEngine {
     pending: Mutex<Option<PendingWaitSlot>>,
     cv: Condvar,
     next_id: AtomicU64,
-    touch_id_active: AtomicBool,
     touch_id_cancelled: AtomicBool,
 }
 
@@ -1799,7 +1802,6 @@ impl ConfirmationGateEngine {
             pending: Mutex::new(None),
             cv: Condvar::new(),
             next_id: AtomicU64::new(1),
-            touch_id_active: AtomicBool::new(false),
             touch_id_cancelled: AtomicBool::new(false),
         }
     }
@@ -1974,7 +1976,6 @@ impl ConfirmationGateEngine {
                         if let Some(res) = slot.resolution.clone() {
                             if touch_id_enabled && matches!(res, PendingResolution::Approved(_)) {
                                 self.touch_id_cancelled.store(false, Ordering::SeqCst);
-                                self.touch_id_active.store(true, Ordering::SeqCst);
                                 self.authenticator.arm_cancellable_auth();
                             }
                             *guard = None;
@@ -2014,11 +2015,11 @@ impl ConfirmationGateEngine {
                 if touch_id_enabled {
                     let prompt = format!("confirm {}", info.action_label);
                     let auth_res = if self.touch_id_cancelled.load(Ordering::SeqCst) {
+                        self.authenticator.arm_cancellable_auth();
                         Err(DeviceAuthError::Cancelled)
                     } else {
                         self.authenticator.authenticate_owner(&prompt)
                     };
-                    self.touch_id_active.store(false, Ordering::SeqCst);
                     self.touch_id_cancelled.store(false, Ordering::SeqCst);
                     match auth_res {
                         Ok(()) => GateOutcome::Confirmed {

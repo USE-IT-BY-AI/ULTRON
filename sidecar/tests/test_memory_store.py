@@ -33,6 +33,7 @@ def test_session_memory_retains_turns_within_timeout_and_clears_after_expiry(
     assert "querySecret88" not in sanitize_audit_text("https://example.com/v1?a=1&key=querySecret88")
     assert "phrase" not in sanitize_audit_text("my password is correct horse battery staple.")
     assert "سريجدا" not in sanitize_audit_text("كَلِمَةُ السِّرِّ هِيَ سريجدا 12345.")
+    assert "مَرْحَبًا" in sanitize_audit_text("مَرْحَبًا، كَلِمَةُ السِّرِّ هِيَ سريجدا.")
     assert "باسوردسري" not in sanitize_audit_text("باسوورد باسوردسري")
     assert "998877" not in sanitize_audit_text("الرقم السري 998877")
     assert "كلمهالسر" not in sanitize_audit_text("كلمه السر كلمهالسر")
@@ -165,6 +166,11 @@ def test_elevenlabs_voice_id_is_url_encoded(monkeypatch: pytest.MonkeyPatch) -> 
     asyncio.run(client.synthesize("hello", language="en", config=cfg))
     assert len(captured_urls) == 1
     assert "/text-to-speech/..%2Fevil%3Fx%3D1%23frag?output_format=pcm_22050" in captured_urls[0]
+
+    # Whitespace voice ID falls back to default ElevenLabs voice safely.
+    ws_cfg = RuntimeTtsConfig(provider="elevenlabs", voice="   ", api_key="xi-test-key")
+    asyncio.run(client.synthesize("hello", language="en", config=ws_cfg))
+    assert "/text-to-speech/21m00Tcm4TlvDq8ikWAM?output_format=pcm_22050" in captured_urls[1]
 
 
 def test_pending_clarification_expires_after_followup_window_while_retaining_session_turns(

@@ -74,6 +74,14 @@ fn ensure_exists(path: &Path) -> Result<(), OsToolError> {
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path, overwrite: bool) -> Result<(), OsToolError> {
+    if let Ok(meta) = fs::symlink_metadata(src) {
+        if meta.file_type().is_symlink() {
+            return Err(OsToolError::InvalidInput(format!(
+                "refusing to follow root symlink during recursive copy: {}",
+                src.display()
+            )));
+        }
+    }
     if let Ok(canon_src) = fs::canonicalize(src) {
         let candidate = dst
             .parent()
@@ -122,6 +130,14 @@ fn copy_dir_recursive(src: &Path, dst: &Path, overwrite: bool) -> Result<(), OsT
         if meta.is_dir() {
             copy_dir_recursive(&src_child, &dst_child, overwrite)?;
         } else {
+            if let Ok(dst_meta) = fs::symlink_metadata(&dst_child) {
+                if dst_meta.file_type().is_symlink() {
+                    return Err(OsToolError::InvalidInput(format!(
+                        "refusing to overwrite symlink destination: {}",
+                        dst_child.display()
+                    )));
+                }
+            }
             if dst_child.exists() && !overwrite {
                 return Err(OsToolError::InvalidInput(format!(
                     "destination already exists: {}",

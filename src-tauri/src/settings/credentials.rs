@@ -190,8 +190,14 @@ fn redact_jwt_tokens(input: &str) -> String {
             }
             end += 1;
         }
-        let seg_count = input[start..end].split('.').filter(|s| s.len() >= 8).count();
-        if is_boundary && dots == 2 && seg_count == 3 {
+        let segs: Vec<&str> = input[start..end].split('.').collect();
+        if is_boundary
+            && dots == 2
+            && segs.len() == 3
+            && segs[0].len() >= 8
+            && segs[1].len() >= 8
+            && segs[2].len() >= 4
+        {
             out.push_str(&input[cursor..start]);
             out.push_str("[REDACTED]");
             cursor = end;

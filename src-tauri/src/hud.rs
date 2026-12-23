@@ -100,6 +100,9 @@ mod tests {
             category: crate::safety::CategoryLock::FileDeletion,
             touch_id_required: false,
             timeout_ms: 15_000,
+            prompt_kind: None,
+            confirm_label: None,
+            cancel_label: None,
         }
     }
 

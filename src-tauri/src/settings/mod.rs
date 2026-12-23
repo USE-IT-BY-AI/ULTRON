@@ -14,9 +14,16 @@ use std::sync::Mutex;
 pub const DEFAULT_SESSION_TIMEOUT_SECONDS: u64 = 300;
 pub const MIN_SESSION_TIMEOUT_SECONDS: u64 = 1;
 pub const MAX_SESSION_TIMEOUT_SECONDS: u64 = 86_400;
+pub const DEFAULT_COMPUTER_USE_STEP_LIMIT: u32 = 25;
+pub const MIN_COMPUTER_USE_STEP_LIMIT: u32 = 5;
+pub const MAX_COMPUTER_USE_STEP_LIMIT: u32 = 100;
 
 fn default_session_timeout_seconds() -> u64 {
     DEFAULT_SESSION_TIMEOUT_SECONDS
+}
+
+fn default_computer_use_step_limit() -> u32 {
+    DEFAULT_COMPUTER_USE_STEP_LIMIT
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -209,6 +216,8 @@ struct ByokPersistedSettings {
     strict_threshold: f32,
     #[serde(default = "default_kill_switch_hotkey")]
     kill_switch_hotkey: String,
+    #[serde(default = "default_computer_use_step_limit")]
+    computer_use_step_limit: u32,
     #[serde(default = "default_session_timeout_seconds")]
     session_timeout_seconds: u64,
 }
@@ -225,6 +234,8 @@ pub struct SafetySettingsSnapshot {
     pub strict_threshold: f32,
     #[serde(default = "default_kill_switch_hotkey")]
     pub kill_switch_hotkey: String,
+    #[serde(default = "default_computer_use_step_limit")]
+    pub computer_use_step_limit: u32,
 }
 
 impl Default for SafetySettingsSnapshot {
@@ -236,6 +247,7 @@ impl Default for SafetySettingsSnapshot {
             standard_threshold: DEFAULT_STANDARD_THRESHOLD,
             strict_threshold: DEFAULT_STRICT_THRESHOLD,
             kill_switch_hotkey: DEFAULT_KILL_SWITCH_HOTKEY.to_string(),
+            computer_use_step_limit: DEFAULT_COMPUTER_USE_STEP_LIMIT,
         }
     }
 }
@@ -275,6 +287,7 @@ impl Default for ByokPersistedSettings {
             standard_threshold: DEFAULT_STANDARD_THRESHOLD,
             strict_threshold: DEFAULT_STRICT_THRESHOLD,
             kill_switch_hotkey: DEFAULT_KILL_SWITCH_HOTKEY.to_string(),
+            computer_use_step_limit: DEFAULT_COMPUTER_USE_STEP_LIMIT,
             session_timeout_seconds: DEFAULT_SESSION_TIMEOUT_SECONDS,
         }
     }
@@ -363,6 +376,8 @@ pub struct RuntimeConfig {
     pub tts: RuntimeTtsConfig,
     #[serde(default = "default_session_timeout_seconds")]
     pub session_timeout_seconds: u64,
+    #[serde(default = "default_computer_use_step_limit")]
+    pub computer_use_step_limit: u32,
 }
 
 impl fmt::Debug for RuntimeConfig {
@@ -373,6 +388,7 @@ impl fmt::Debug for RuntimeConfig {
             .field("stt", &self.stt)
             .field("tts", &self.tts)
             .field("session_timeout_seconds", &self.session_timeout_seconds)
+            .field("computer_use_step_limit", &self.computer_use_step_limit)
             .finish()
     }
 }
@@ -539,6 +555,14 @@ pub fn normalize_and_validate_safety(
         }
     }
 
+    if !(MIN_COMPUTER_USE_STEP_LIMIT..=MAX_COMPUTER_USE_STEP_LIMIT)
+        .contains(&safety.computer_use_step_limit)
+    {
+        return Err(SettingsError::Validation(format!(
+            "Computer Use Step Limit must be between {MIN_COMPUTER_USE_STEP_LIMIT} and {MAX_COMPUTER_USE_STEP_LIMIT}"
+        )));
+    }
+
     Ok(SafetySettingsSnapshot {
         category_locks: safety.category_locks,
         touch_id_enabled: safety.touch_id_enabled,
@@ -546,6 +570,7 @@ pub fn normalize_and_validate_safety(
         standard_threshold: safety.standard_threshold,
         strict_threshold: safety.strict_threshold,
         kill_switch_hotkey,
+        computer_use_step_limit: safety.computer_use_step_limit,
     })
 }
 
@@ -587,6 +612,7 @@ impl ByokSettingsManager {
                 standard_threshold: parsed.standard_threshold,
                 strict_threshold: parsed.strict_threshold,
                 kill_switch_hotkey: parsed.kill_switch_hotkey,
+                computer_use_step_limit: parsed.computer_use_step_limit,
             })?;
             ByokPersistedSettings {
                 version: parsed.version,
@@ -600,6 +626,7 @@ impl ByokSettingsManager {
                 standard_threshold: validated_safety.standard_threshold,
                 strict_threshold: validated_safety.strict_threshold,
                 kill_switch_hotkey: validated_safety.kill_switch_hotkey,
+                computer_use_step_limit: validated_safety.computer_use_step_limit,
                 session_timeout_seconds: normalize_and_validate_session_timeout(
                     parsed.session_timeout_seconds,
                 )?,
@@ -709,6 +736,7 @@ impl ByokSettingsManager {
             standard_threshold: guard.standard_threshold,
             strict_threshold: guard.strict_threshold,
             kill_switch_hotkey: guard.kill_switch_hotkey.clone(),
+            computer_use_step_limit: guard.computer_use_step_limit,
         })
     }
 
@@ -725,6 +753,7 @@ impl ByokSettingsManager {
             standard_threshold: normalized.standard_threshold,
             strict_threshold: normalized.strict_threshold,
             kill_switch_hotkey: normalized.kill_switch_hotkey.clone(),
+            computer_use_step_limit: normalized.computer_use_step_limit,
             ..guard.clone()
         };
         self.persist_settings(&mut guard, next)?;
@@ -821,6 +850,7 @@ impl ByokSettingsManager {
                     api_key: tts_key,
                 },
                 session_timeout_seconds: guard.session_timeout_seconds,
+                computer_use_step_limit: guard.computer_use_step_limit,
             },
         ))
     }
@@ -1135,6 +1165,7 @@ mod tests {
                 api_key: Some("el-super-secret-tts-000".to_string()),
             },
             session_timeout_seconds: DEFAULT_SESSION_TIMEOUT_SECONDS,
+            computer_use_step_limit: DEFAULT_COMPUTER_USE_STEP_LIMIT,
         };
 
         let formatted = format!("{cfg:?}");
@@ -1203,8 +1234,10 @@ mod tests {
                 standard_threshold: 0.55,
                 strict_threshold: 0.85,
                 kill_switch_hotkey: "opt + control + k".to_string(),
+                computer_use_step_limit: 40,
             })
             .expect("valid custom safety settings");
+        assert_eq!(updated.computer_use_step_limit, 40);
         assert_eq!(
             updated.custom_sensitive_keywords,
             vec!["production deploy".to_string(), "wire transfer".to_string()]
@@ -1236,6 +1269,20 @@ mod tests {
         assert!(matches!(
             mgr.update_safety_settings(SafetySettingsSnapshot {
                 kill_switch_hotkey: "Escape".to_string(),
+                ..SafetySettingsSnapshot::default()
+            }),
+            Err(SettingsError::Validation(_))
+        ));
+        assert!(matches!(
+            mgr.update_safety_settings(SafetySettingsSnapshot {
+                computer_use_step_limit: 4,
+                ..SafetySettingsSnapshot::default()
+            }),
+            Err(SettingsError::Validation(_))
+        ));
+        assert!(matches!(
+            mgr.update_safety_settings(SafetySettingsSnapshot {
+                computer_use_step_limit: 101,
                 ..SafetySettingsSnapshot::default()
             }),
             Err(SettingsError::Validation(_))

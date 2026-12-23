@@ -11,7 +11,8 @@ use crate::os_tools::OsExecutor;
 use crate::safety::{
     classify_action_risk_with_custom_keywords, classify_spoken_confirmation_intent, ActionRisk,
     ConfirmationChannel, ConfirmationGateEngine, CustomKeywordFilter, GateOutcome, HidEventSource,
-    LocalAuthenticationAuthenticator, PendingConfirmation, SpokenConfirmationIntent,
+    LocalAuthenticationAuthenticator, PendingConfirmation, SensitiveActionTarget,
+    SpokenConfirmationIntent,
 };
 use crate::settings::audit::{
     AuditAppendRequest, AuditLogPage, AuditLogQuery, AuditLogStore, AuditOutcomeKind,
@@ -144,6 +145,10 @@ pub struct AmbiguousToolPayload {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToolExecutionOutcome {
     Executed(String),
+    ExecutedWithData {
+        summary: String,
+        data: serde_json::Value,
+    },
     Ambiguous(AmbiguousToolPayload),
 }
 
@@ -154,6 +159,13 @@ pub enum PreparedSensitiveTarget {
 }
 
 pub trait ToolExecutor: Send + Sync {
+    fn resolve_action_target(
+        &self,
+        _request: &OsToolRequest,
+    ) -> Result<Option<SensitiveActionTarget>, String> {
+        Ok(None)
+    }
+
     fn prepare_sensitive_target(
         &self,
         _request: &OsToolRequest,
@@ -1105,6 +1117,62 @@ impl UltronHost {
         result
     }
 
+    fn present_confirmation_prompt(
+        &self,
+        transcript: &str,
+        announcer: &Arc<dyn ConfirmationAnnouncer>,
+        pending: &PendingConfirmation,
+    ) {
+        if self.is_aborted() {
+            return;
+        }
+        let _ = self.apply_hud_state_update(UiStateUpdate::confirming(
+            transcript.to_string(),
+            if pending.prompt_kind.as_deref() == Some("step_limit") {
+                pending.action_label.clone()
+            } else {
+                format!("Confirm action: {}", pending.action_label)
+            },
+            pending.clone(),
+        ));
+        if self.is_aborted() {
+            return;
+        }
+        announcer.announce(pending);
+        if announcer.blocks_mic_until_done() {
+            let waiter_announcer = announcer.clone();
+            let waiter_engine = self.confirmation_engine();
+            let waiter_capture = self.audio_capture_controller();
+            let waiter_abort = self.abort_signal.clone();
+            let pending_id = pending.action_id.clone();
+            if let Err(err) = std::thread::Builder::new()
+                .name("ultron-confirm-listen".to_string())
+                .spawn(move || {
+                    if !waiter_announcer.wait_until_done() {
+                        return;
+                    }
+                    if waiter_abort.0.lock().is_ok_and(|flag| *flag) {
+                        return;
+                    }
+                    let Some((active, remaining)) = waiter_engine.active_pending_with_remaining()
+                    else {
+                        return;
+                    };
+                    if active.action_id != pending_id || remaining.is_zero() {
+                        return;
+                    }
+                    let _ = waiter_capture.begin_confirmation_window(remaining);
+                })
+            {
+                eprintln!("[ultron] failed to spawn confirmation listener thread: {err}");
+            }
+        } else {
+            let _ = self
+                .audio_capture_controller()
+                .begin_confirmation_window(Duration::from_millis(pending.timeout_ms));
+        }
+    }
+
     fn execute_allowed_tool(
         &self,
         req: &OsToolRequest,
@@ -1132,6 +1200,18 @@ impl UltronHost {
                     confirmed_by,
                     touch_id_verified,
                 )
+            }
+            Ok(ToolExecutionOutcome::ExecutedWithData { summary, data }) => {
+                let mut resp = session.response(
+                    req,
+                    OsToolStatus::Executed,
+                    summary,
+                    None,
+                    confirmed_by,
+                    touch_id_verified,
+                );
+                resp.data = Some(data);
+                resp
             }
             Ok(ToolExecutionOutcome::Ambiguous(ambiguous)) => {
                 session.ambiguous_response(req, ambiguous)
@@ -1188,9 +1268,144 @@ impl UltronHost {
             Some(mgr) => mgr.get_safety_settings()?,
             None => SafetySettingsSnapshot::default(),
         };
-        let target = req.to_action_target();
-        let arguments_context = format_request_arguments_context(req.arguments.as_ref());
+        let op_lower = req
+            .effective_operation()
+            .unwrap_or_default()
+            .to_lowercase();
+        let is_step_limit_prompt = req.tool_name.trim().eq_ignore_ascii_case("computer_use")
+            && op_lower == "confirm_step_limit";
         let mut effective_label = req.action_label.clone();
+
+        if is_step_limit_prompt {
+            let additional_steps = req
+                .arguments
+                .as_ref()
+                .and_then(|a| a.get("additional_steps"))
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(safety.computer_use_step_limit);
+            let steps_completed = req
+                .arguments
+                .as_ref()
+                .and_then(|a| a.get("steps_completed"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(u64::from(additional_steps));
+            if effective_label.trim().is_empty() {
+                effective_label = if ar {
+                    format!(
+                        "هل تريد متابعة التحكم بالشاشة لـ {additional_steps} خطوة إضافية؟ (تم تنفيذ {steps_completed} خطوة)"
+                    )
+                } else {
+                    format!(
+                        "Continue Computer Use for another {additional_steps} steps? ({steps_completed} steps completed)"
+                    )
+                };
+            }
+            let reason = if ar {
+                format!("تم الوصول إلى حد الخطوات ({steps_completed}).")
+            } else {
+                format!("Reached Step Limit ({steps_completed} steps).")
+            };
+            let transcript = self.current_state().transcript;
+            let announcer = self.confirmation_announcer();
+            let gate_outcome = self.confirmation_engine().await_step_limit_decision(
+                &effective_label,
+                &reason,
+                additional_steps,
+                ar,
+                |pending| {
+                    self.present_confirmation_prompt(&transcript, &announcer, pending);
+                },
+            );
+            return Ok(match gate_outcome {
+                GateOutcome::Confirmed { channel, .. } => {
+                    announcer.stop();
+                    self.audio_capture_controller().abort_capture();
+                    let _ = self.apply_hud_state_update(UiStateUpdate::new(
+                        UltronState::Acting,
+                        transcript,
+                        effective_label.clone(),
+                    ));
+                    let summary = if ar {
+                        format!("تمت الموافقة على متابعة التحكم بالشاشة لـ {additional_steps} خطوة إضافية.")
+                    } else {
+                        format!("Approved continuing Computer Use for another {additional_steps} steps.")
+                    };
+                    session.response(
+                        req,
+                        OsToolStatus::Executed,
+                        summary,
+                        None,
+                        Some(channel),
+                        Some(false),
+                    )
+                }
+                GateOutcome::TimedOut { .. } => {
+                    announcer.stop();
+                    self.audio_capture_controller().abort_capture();
+                    session.cancelled = true;
+                    let summary = if ar {
+                        format!("انتهت مهلة السؤال عند حد الخطوات ({steps_completed}).")
+                    } else {
+                        format!("Step Limit prompt timed out after {steps_completed} steps.")
+                    };
+                    session.response(req, OsToolStatus::TimedOut, summary, None, None, None)
+                }
+                GateOutcome::Rejected { .. }
+                | GateOutcome::SafeAllowed
+                | GateOutcome::CategoryLocked { .. } => {
+                    announcer.stop();
+                    self.audio_capture_controller().abort_capture();
+                    session.cancelled = true;
+                    let summary = if ar {
+                        format!("تم إيقاف التحكم بالشاشة بعد {steps_completed} خطوة.")
+                    } else {
+                        format!("Stopped Computer Use after {steps_completed} steps.")
+                    };
+                    session.response(req, OsToolStatus::Rejected, summary, None, None, None)
+                }
+            });
+        }
+
+        let target = match self.tool_executor().resolve_action_target(req) {
+            Ok(Some(resolved)) => {
+                if let SensitiveActionTarget::ComputerUseClick {
+                    ref element_label,
+                    ref element_role,
+                } = resolved
+                {
+                    if !element_label.trim().is_empty() {
+                        effective_label = format!("Click {element_role} '{element_label}'");
+                    }
+                }
+                resolved
+            }
+            Ok(None) => req.to_action_target(),
+            Err(err) => {
+                session.cancelled = true;
+                let completed = session.completed_label_localized(ar);
+                let summary = if ar {
+                    format!(
+                        "فشل التحقق من هدف '{}': {err}. ما اكتمل قبل التوقف: {completed}",
+                        req.action_label
+                    )
+                } else {
+                    format!(
+                        "Could not verify target for '{}': {err}. Completed before stopping: {completed}",
+                        req.action_label
+                    )
+                };
+                return Ok(session.response(
+                    req,
+                    OsToolStatus::Error,
+                    summary,
+                    None,
+                    None,
+                    None,
+                ));
+            }
+        };
+        let arguments_context = format_request_arguments_context(req.arguments.as_ref());
         if let ActionRisk::Sensitive { category, reason } = classify_action_risk_with_custom_keywords(
             &target,
             &effective_label,
@@ -1250,53 +1465,8 @@ impl UltronHost {
                     extra_context: arguments_context.as_deref(),
                 },
                 |pending| {
-                if !self.is_aborted() {
-                    let _ = self.apply_hud_state_update(UiStateUpdate::confirming(
-                        transcript.clone(),
-                        format!("Confirm action: {}", pending.action_label),
-                        pending.clone(),
-                    ));
-                    if self.is_aborted() {
-                        return;
-                    }
-                    announcer.announce(pending);
-                    if announcer.blocks_mic_until_done() {
-                        let waiter_announcer = announcer.clone();
-                        let waiter_engine = self.confirmation_engine();
-                        let waiter_capture = self.audio_capture_controller();
-                        let waiter_abort = self.abort_signal.clone();
-                        let pending_id = pending.action_id.clone();
-                        if let Err(err) = std::thread::Builder::new()
-                            .name("ultron-confirm-listen".to_string())
-                            .spawn(move || {
-                                if !waiter_announcer.wait_until_done() {
-                                    return;
-                                }
-                                if waiter_abort.0.lock().is_ok_and(|flag| *flag) {
-                                    return;
-                                }
-                                let Some((active, remaining)) =
-                                    waiter_engine.active_pending_with_remaining()
-                                else {
-                                    return;
-                                };
-                                if active.action_id != pending_id || remaining.is_zero() {
-                                    return;
-                                }
-                                let _ = waiter_capture.begin_confirmation_window(remaining);
-                            })
-                        {
-                            eprintln!(
-                                "[ultron] failed to spawn confirmation listener thread: {err}"
-                            );
-                        }
-                    } else {
-                        let _ = self
-                            .audio_capture_controller()
-                            .begin_confirmation_window(Duration::from_millis(pending.timeout_ms));
-                    }
-                }
-            },
+                    self.present_confirmation_prompt(&transcript, &announcer, pending);
+                },
         );
 
         match gate_outcome {
@@ -1726,6 +1896,7 @@ impl UltronHost {
                 os_tool_bridge: true,
             }),
             session_timeout_seconds: runtime_cfg.session_timeout_seconds,
+            computer_use_step_limit: runtime_cfg.computer_use_step_limit,
         })?;
 
         loop {
@@ -2007,6 +2178,7 @@ impl ToolSessionState {
             rankable: Some(payload.rankable),
             candidates: payload.candidates,
             question: payload.question,
+            data: None,
         }
     }
 
@@ -2031,6 +2203,7 @@ impl ToolSessionState {
             rankable: None,
             candidates: Vec::new(),
             question: None,
+            data: None,
         }
     }
 }
@@ -5422,6 +5595,7 @@ mod tests {
                         tts,
                         capabilities,
                         session_timeout_seconds,
+                        computer_use_step_limit,
                     } => {
                         let mut stt_mod = (**stt).clone();
                         stt_mod.base_url = Some(self.stt_base_url.clone());
@@ -5432,6 +5606,7 @@ mod tests {
                             tts: tts.clone(),
                             capabilities: capabilities.clone(),
                             session_timeout_seconds: *session_timeout_seconds,
+                            computer_use_step_limit: *computer_use_step_limit,
                         })
                     }
                     other => self.inner.send(other),
@@ -6629,5 +6804,291 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         let _ = srv_handle.join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue25_host_preclick_gating_return_key_and_step_limit_pause_resume() {
+        use crate::os_tools::ax_tree::{
+            AxElementNode, AxTreeAdapter, AxTreeSnapshot, ScreenCaptureFrame, ScreenCaptureMetadata,
+        };
+        use crate::os_tools::apps::{AppManagerAdapter, LaunchAppOptions, RunningAppInfo};
+        use crate::os_tools::files::{FileManagerAdapter, FileMetadataInfo, ImageConvertOptions};
+        use crate::os_tools::secure_input::{SecureInputGuard, SecureInputState};
+        use crate::os_tools::utilities::{NotificationRequest, UtilityAdapter};
+        use crate::os_tools::windows::{ScreenRect, SnapPreset, SpacesView, WindowInfo, WindowManagerAdapter, WindowTarget};
+        use crate::os_tools::OsToolError;
+        use crate::safety::override_monitor::{generate_session_nonce, InputOverrideConfig, PhysicalInputOverrideMonitor};
+        use crate::safety::DeviceAuthenticator;
+        use crate::safety::DeviceAuthError;
+        use crate::os_tools::{InputSimulatorAdapter, InputSimulatorFactory, OsAction};
+        use serde_json::json;
+
+        struct OkAuth;
+        impl DeviceAuthenticator for OkAuth {
+            fn authenticate_owner(&self, _: &str) -> Result<(), DeviceAuthError> { Ok(()) }
+        }
+        struct ClearGuard;
+        impl SecureInputGuard for ClearGuard {
+            fn check(&self) -> SecureInputState { SecureInputState::Clear }
+        }
+        struct DummyApps;
+        impl AppManagerAdapter for DummyApps {
+            fn launch_app(&self, _: &LaunchAppOptions) -> Result<String, OsToolError> { Ok("".into()) }
+            fn quit_app(&self, _: Option<&str>, _: Option<&str>, _: Option<i32>, _: bool) -> Result<String, OsToolError> { Ok("".into()) }
+            fn set_app_visible(&self, _: &str, _: bool) -> Result<String, OsToolError> { Ok("".into()) }
+            fn hide_other_apps(&self, _: Option<&str>) -> Result<usize, OsToolError> { Ok(0) }
+            fn list_running_apps(&self) -> Result<Vec<RunningAppInfo>, OsToolError> { Ok(vec![]) }
+            fn frontmost_app(&self) -> Result<Option<RunningAppInfo>, OsToolError> { Ok(None) }
+            fn list_installed_apps(&self, _: Option<&str>) -> Result<Vec<String>, OsToolError> { Ok(vec![]) }
+            fn list_login_items(&self) -> Result<Vec<String>, OsToolError> { Ok(vec![]) }
+            fn add_login_item(&self, _: &str, _: bool) -> Result<String, OsToolError> { Ok("".into()) }
+            fn remove_login_item(&self, _: &str) -> Result<String, OsToolError> { Ok("".into()) }
+        }
+        struct DummyWins;
+        impl WindowManagerAdapter for DummyWins {
+            fn list_windows(&self, _: Option<&str>) -> Result<Vec<WindowInfo>, OsToolError> { Ok(vec![]) }
+            fn focus_window(&self, _: &WindowTarget) -> Result<String, OsToolError> { Ok("".into()) }
+            fn snap_window(&self, _: &WindowTarget, _: SnapPreset) -> Result<String, OsToolError> { Ok("".into()) }
+            fn move_resize_window(&self, _: &WindowTarget, _: ScreenRect) -> Result<String, OsToolError> { Ok("".into()) }
+            fn tile_two_up(&self, _: &str, _: &str) -> Result<(String, String), OsToolError> { Ok(("".into(), "".into())) }
+            fn set_minimized(&self, _: &WindowTarget, _: bool) -> Result<String, OsToolError> { Ok("".into()) }
+            fn close_window(&self, _: &WindowTarget) -> Result<String, OsToolError> { Ok("".into()) }
+            fn toggle_fullscreen(&self, _: &WindowTarget) -> Result<(String, bool), OsToolError> { Ok(("".into(), false)) }
+            fn trigger_spaces_view(&self, v: SpacesView) -> Result<SpacesView, OsToolError> { Ok(v) }
+            fn set_stage_manager(&self, e: bool) -> Result<bool, OsToolError> { Ok(e) }
+        }
+        struct DummyFiles;
+        impl FileManagerAdapter for DummyFiles {
+            fn search_files(&self, _: &str, _: Option<&str>, _: Option<&str>, _: bool, _: usize) -> Result<Vec<String>, OsToolError> { Ok(vec![]) }
+            fn file_metadata(&self, _: &str) -> Result<FileMetadataInfo, OsToolError> { Err(OsToolError::Execution("unused".into())) }
+            fn open_path(&self, _: &str, _: Option<&str>) -> Result<String, OsToolError> { Ok("".into()) }
+            fn reveal_in_finder(&self, _: &str) -> Result<String, OsToolError> { Ok("".into()) }
+            fn create_folder(&self, _: Option<&str>, _: &str) -> Result<String, OsToolError> { Ok("".into()) }
+            fn copy_path(&self, _: &str, _: &str, _: bool) -> Result<String, OsToolError> { Ok("".into()) }
+            fn move_or_rename(&self, _: &str, _: &str) -> Result<String, OsToolError> { Ok("".into()) }
+            fn trash_paths(&self, _: &[String]) -> Result<Vec<String>, OsToolError> { Ok(vec![]) }
+            fn empty_trash(&self) -> Result<String, OsToolError> { Ok("".into()) }
+            fn compress_paths(&self, _: &[String], _: &str, _: bool) -> Result<String, OsToolError> { Ok("".into()) }
+            fn convert_image(&self, _: &ImageConvertOptions) -> Result<String, OsToolError> { Ok("".into()) }
+            fn convert_document(&self, _: &str, _: &str, _: Option<&str>, _: bool) -> Result<String, OsToolError> { Ok("".into()) }
+        }
+        struct DummyUtil;
+        impl UtilityAdapter for DummyUtil {
+            fn read_clipboard(&self) -> Result<Option<String>, OsToolError> { Ok(None) }
+            fn write_clipboard(&self, _: &str) -> Result<(), OsToolError> { Ok(()) }
+            fn send_notification(&self, _: &NotificationRequest) -> Result<crate::os_tools::utilities::NotificationDelivery, OsToolError> {
+                Ok(crate::os_tools::utilities::NotificationDelivery {
+                    backend: crate::os_tools::utilities::NotificationBackend::OsascriptUnbundledFallback,
+                })
+            }
+        }
+        struct UnusedIpcTransport;
+        impl IpcTransport for UnusedIpcTransport {
+            fn connect(&self, _: u16, _: &str) -> Result<IpcConnection, IpcError> {
+                Err(IpcError::Transport("unused".into()))
+            }
+        }
+        struct FakeAx;
+        impl AxTreeAdapter for FakeAx {
+            fn extract_frontmost_ax_tree(&self, _: usize, _: usize) -> Result<AxTreeSnapshot, OsToolError> {
+                Ok(AxTreeSnapshot {
+                    snapshot_id: 1,
+                    app_name: Some("Mail".into()),
+                    bundle_id: Some("com.apple.mail".into()),
+                    pid: Some(10),
+                    focused_element_id: Some("e2".into()),
+                    focused_text_input: true,
+                    truncated: false,
+                    elements: vec![
+                        AxElementNode {
+                            element_id: "e1".into(),
+                            role: "AXButton".into(),
+                            subrole: None,
+                            title: Some("Delete".into()),
+                            description: None,
+                            label: "Delete".into(),
+                            value: None,
+                            enabled: true,
+                            focused: false,
+                            is_text_input: false,
+                            is_secure: false,
+                            bounds: ScreenRect { x: 100.0, y: 100.0, width: 80.0, height: 30.0 },
+                            depth: 1,
+                        },
+                        AxElementNode {
+                            element_id: "e2".into(),
+                            role: "AXTextField".into(),
+                            subrole: None,
+                            title: Some("Reply".into()),
+                            description: None,
+                            label: "Reply".into(),
+                            value: None,
+                            enabled: true,
+                            focused: true,
+                            is_text_input: true,
+                            is_secure: false,
+                            bounds: ScreenRect { x: 10.0, y: 10.0, width: 200.0, height: 30.0 },
+                            depth: 1,
+                        },
+                    ],
+                })
+            }
+            fn hit_test_element(&self, _: f64, _: f64) -> Result<Option<AxElementNode>, OsToolError> { Ok(None) }
+            fn focused_element(&self) -> Result<Option<AxElementNode>, OsToolError> { Ok(None) }
+            fn capture_screen_for_computer_use(&self, _: bool) -> Result<ScreenCaptureFrame, OsToolError> {
+                Ok(ScreenCaptureFrame {
+                    png_base64: "RAWBASE64SCREENSHOT".into(),
+                    mime_type: "image/png".into(),
+                    metadata: ScreenCaptureMetadata {
+                        display_id: 1,
+                        display_origin_x: 0.0,
+                        display_origin_y: 0.0,
+                        logical_width: 1440.0,
+                        logical_height: 900.0,
+                        pixel_width: 2880,
+                        pixel_height: 1800,
+                        backing_scale_factor: 2.0,
+                        frontmost_bundle_id: Some("com.apple.mail".into()),
+                    },
+                })
+            }
+        }
+        struct NoopSim(i64);
+        impl InputSimulatorAdapter for NoopSim {
+            fn session_nonce(&self) -> i64 { self.0 }
+            fn perform(&mut self, _: &OsAction) -> Result<(), OsToolError> { Ok(()) }
+        }
+        struct NoopFactory;
+        impl InputSimulatorFactory for NoopFactory {
+            fn create(&self, nonce: i64) -> Result<Box<dyn InputSimulatorAdapter>, OsToolError> {
+                Ok(Box::new(NoopSim(nonce)))
+            }
+        }
+
+        let engine = Arc::new(ConfirmationGateEngine::with_timeout(Duration::from_secs(3), Arc::new(OkAuth)));
+        let nonce = generate_session_nonce().unwrap();
+        let monitor = Arc::new(PhysicalInputOverrideMonitor::new(nonce, 1, InputOverrideConfig::default()));
+        let os_exec = Arc::new(OsExecutor::new(monitor, Arc::new(NoopFactory)));
+        let exec = Arc::new(
+            crate::os_tools::executor::NativeOsToolExecutor::new(
+                Arc::new(DummyApps),
+                Arc::new(DummyWins),
+                Arc::new(DummyFiles),
+                Arc::new(DummyUtil),
+                Some(os_exec),
+                Arc::new(ClearGuard),
+            )
+            .with_ax_tree(Arc::new(FakeAx)),
+        );
+        let sidecar = SidecarManager::new(Arc::new(FakeLauncher::new()), Arc::new(FakeClock::new()));
+        let host = Arc::new(
+            UltronHost::new(sidecar, Arc::new(UnusedIpcTransport), Arc::new(FakeHudHost::new()))
+                .with_confirmation_engine(engine.clone())
+                .with_tool_executor(exec),
+        );
+        let mut session = ToolSessionState::default();
+
+        // 1) get_ax_tree & capture_screen return data without polluting completed_steps with base64
+        let ax_resp = host
+            .handle_tool_request(
+                &OsToolRequest {
+                    request_id: "r-ax".into(),
+                    tool_name: "computer_use".into(),
+                    operation: Some("get_ax_tree".into()),
+                    ..Default::default()
+                },
+                &mut session,
+            )
+            .unwrap();
+        assert_eq!(ax_resp.status, OsToolStatus::Executed);
+        assert!(ax_resp.data.is_some());
+
+        let cap_resp = host
+            .handle_tool_request(
+                &OsToolRequest {
+                    request_id: "r-cap".into(),
+                    tool_name: "computer_use".into(),
+                    operation: Some("capture_screen".into()),
+                    ..Default::default()
+                },
+                &mut session,
+            )
+            .unwrap();
+        assert_eq!(cap_resp.status, OsToolStatus::Executed);
+        assert_eq!(cap_resp.data.unwrap()["png_base64"], "RAWBASE64SCREENSHOT");
+        assert!(session.completed_steps.iter().all(|s| !s.contains("RAWBASE64SCREENSHOT")));
+
+        // 2) Normal text typing bypasses Confirmation Gate
+        let type_resp = host
+            .handle_tool_request(
+                &OsToolRequest {
+                    request_id: "r-type".into(),
+                    tool_name: "computer_use".into(),
+                    operation: Some("type".into()),
+                    text: Some("hello".into()),
+                    ..Default::default()
+                },
+                &mut session,
+            )
+            .unwrap();
+        assert_eq!(type_resp.status, OsToolStatus::Executed);
+        assert!(type_resp.confirmed_by.is_none());
+
+        // 3) Click on "Delete" with omitted element_label MUST trigger Confirmation Gate
+        let h_click = host.clone();
+        let mut sess_click = ToolSessionState::default();
+        let j_click = std::thread::spawn(move || {
+            h_click.handle_tool_request(
+                &OsToolRequest {
+                    request_id: "r-del".into(),
+                    tool_name: "computer_use".into(),
+                    operation: Some("click".into()),
+                    arguments: Some(json!({"operation": "click", "element_id": "e1"})),
+                    ..Default::default()
+                },
+                &mut sess_click,
+            )
+        });
+        let dl = std::time::Instant::now() + Duration::from_secs(2);
+        let p_click = loop {
+            if let Some(p) = engine.active_pending() { break p; }
+            assert!(std::time::Instant::now() < dl);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(p_click.action_label.contains("Delete"));
+        assert!(engine.submit_hud_decision(&p_click.action_id, true).unwrap());
+        let del_resp = j_click.join().unwrap().unwrap();
+        assert_eq!(del_resp.status, OsToolStatus::Executed);
+        assert_eq!(del_resp.confirmed_by, Some(ConfirmationChannel::HudButton));
+
+        // 4) Step Limit prompt surfaces prompt_kind="step_limit" and Continue/Stop labels
+        let h_lim = host.clone();
+        let mut sess_lim = ToolSessionState::default();
+        let j_lim = std::thread::spawn(move || {
+            h_lim.handle_tool_request(
+                &OsToolRequest {
+                    request_id: "r-limit".into(),
+                    tool_name: "computer_use".into(),
+                    operation: Some("confirm_step_limit".into()),
+                    arguments: Some(json!({"operation": "confirm_step_limit", "steps_completed": 25, "additional_steps": 25})),
+                    ..Default::default()
+                },
+                &mut sess_lim,
+            )
+        });
+        let dl2 = std::time::Instant::now() + Duration::from_secs(2);
+        let p_lim = loop {
+            if let Some(p) = engine.active_pending() { break p; }
+            assert!(std::time::Instant::now() < dl2);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(p_lim.prompt_kind.as_deref(), Some("step_limit"));
+        assert_eq!(p_lim.confirm_label.as_deref(), Some("Continue (+25)"));
+        assert_eq!(p_lim.cancel_label.as_deref(), Some("Stop"));
+        assert!(matches!(classify_spoken_confirmation_intent("أكمل"), SpokenConfirmationIntent::Confirm));
+        assert!(matches!(classify_spoken_confirmation_intent("continue"), SpokenConfirmationIntent::Confirm));
+        assert!(engine.submit_strict_voice(Some(&p_lim.action_id), true, false).unwrap());
+        let lim_resp = j_lim.join().unwrap().unwrap();
+        assert_eq!(lim_resp.status, OsToolStatus::Executed);
     }
 }

@@ -8,6 +8,9 @@ export interface ConfirmationPromptPayload {
   reason: string;
   touch_id_required: boolean;
   timeout_ms: number;
+  prompt_kind?: string;
+  confirm_label?: string;
+  cancel_label?: string;
 }
 
 export interface HudViewState {
@@ -62,7 +65,7 @@ function parseConfirmationPayload(
   ) {
     return undefined;
   }
-  return {
+  const payload: ConfirmationPromptPayload = {
     action_id: obj.action_id.trim(),
     action_label: obj.action_label,
     category: typeof obj.category === "string" ? obj.category : "sensitive",
@@ -75,6 +78,25 @@ function parseConfirmationPayload(
         ? obj.timeout_ms
         : 15_000,
   };
+  if (
+    typeof obj.prompt_kind === "string" &&
+    obj.prompt_kind.trim().length > 0
+  ) {
+    payload.prompt_kind = obj.prompt_kind.trim();
+  }
+  if (
+    typeof obj.confirm_label === "string" &&
+    obj.confirm_label.trim().length > 0
+  ) {
+    payload.confirm_label = obj.confirm_label.trim();
+  }
+  if (
+    typeof obj.cancel_label === "string" &&
+    obj.cancel_label.trim().length > 0
+  ) {
+    payload.cancel_label = obj.cancel_label.trim();
+  }
+  return payload;
 }
 
 export function parseUiStateUpdate(raw: unknown): UiStateUpdatePayload | null {

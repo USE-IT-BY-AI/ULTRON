@@ -58,6 +58,9 @@ export function HudOverlay() {
             actionLabel={confirmation.action_label}
             reason={confirmation.reason}
             touchIdRequired={confirmation.touch_id_required}
+            promptKind={confirmation.prompt_kind}
+            confirmLabel={confirmation.confirm_label}
+            cancelLabel={confirmation.cancel_label}
             onConfirm={() => handleConfirmationDecision(true)}
             onCancel={() => handleConfirmationDecision(false)}
           />

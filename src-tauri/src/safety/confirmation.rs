@@ -1367,6 +1367,12 @@ pub fn classify_action_risk(target: &SensitiveActionTarget) -> ActionRisk {
                     }
                 }
                 "computer_use" => {
+                    if matches!(
+                        op.as_str(),
+                        "get_ax_tree" | "capture_screen" | "scroll" | "wait" | "confirm_step_limit"
+                    ) {
+                        return ActionRisk::Safe;
+                    }
                     let combined = format!("{op} {}", target_summary.to_lowercase());
                     if let Some((category, reason)) = classify_keywords(&combined) {
                         ActionRisk::Sensitive {
@@ -1455,6 +1461,9 @@ pub fn classify_spoken_confirmation_intent(transcript: &str) -> SpokenConfirmati
         "confirm",
         "approve",
         "proceed",
+        "continue",
+        "keep going",
+        "resume",
         "go ahead",
         "ok",
         "okay",
@@ -1465,6 +1474,11 @@ pub fn classify_spoken_confirmation_intent(transcript: &str) -> SpokenConfirmati
         "تاكيد",
         "موافق",
         "نفذ",
+        "أكمل",
+        "اكمل",
+        "كمل",
+        "استمر",
+        "متابعة",
         "أيوه",
         "ايوه",
         "اه",
@@ -1606,6 +1620,12 @@ pub struct PendingConfirmation {
     pub reason: String,
     pub touch_id_required: bool,
     pub timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1734,6 +1754,60 @@ impl ConfirmationGateEngine {
             };
         }
 
+        self.wait_for_owner_decision(
+            category,
+            reason,
+            action_label,
+            touch_id_enabled,
+            None,
+            None,
+            None,
+            on_pending,
+        )
+    }
+
+    pub fn await_step_limit_decision(
+        &self,
+        action_label: &str,
+        reason: &str,
+        additional_steps: u32,
+        ar: bool,
+        on_pending: impl FnOnce(&PendingConfirmation),
+    ) -> GateOutcome {
+        let confirm_label = if ar {
+            format!("متابعة (+{additional_steps})")
+        } else {
+            format!("Continue (+{additional_steps})")
+        };
+        let cancel_label = if ar {
+            "إيقاف".to_string()
+        } else {
+            "Stop".to_string()
+        };
+        self.wait_for_owner_decision(
+            CategoryLock::ComputerUseSensitive,
+            reason.to_string(),
+            action_label,
+            false,
+            Some("step_limit".to_string()),
+            Some(confirm_label),
+            Some(cancel_label),
+            on_pending,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wait_for_owner_decision(
+        &self,
+        category: CategoryLock,
+        reason: String,
+        action_label: &str,
+        touch_id_enabled: bool,
+        prompt_kind: Option<String>,
+        confirm_label: Option<String>,
+        cancel_label: Option<String>,
+        on_pending: impl FnOnce(&PendingConfirmation),
+    ) -> GateOutcome {
         let action_id = format!("confirm-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
         let info = PendingConfirmation {
             action_id: action_id.clone(),
@@ -1742,6 +1816,9 @@ impl ConfirmationGateEngine {
             reason,
             touch_id_required: touch_id_enabled,
             timeout_ms: self.timeout.as_millis().min(u128::from(u64::MAX)) as u64,
+            prompt_kind,
+            confirm_label,
+            cancel_label,
         };
 
         let deadline = Instant::now() + self.timeout;

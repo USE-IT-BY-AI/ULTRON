@@ -1,6 +1,7 @@
 use super::{
     run_checked_command, run_on_main_thread_sync, run_osascript, MainThreadRunner, OsToolError,
 };
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -9,7 +10,7 @@ pub struct WindowTarget {
     pub window_title: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ScreenRect {
     pub x: f64,
     pub y: f64,

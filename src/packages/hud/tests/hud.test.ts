@@ -328,6 +328,49 @@ export async function runHudTests(): Promise<void> {
     "retains confirmation prompt payload"
   );
 
+  const stepLimitHud = applyUiStateUpdate(initial, {
+    type: "ui.state_update",
+    state: "confirming",
+    transcript: "Organize invoices",
+    detail: "Continue Computer Use for another 25 steps? (25 steps completed)",
+    confirmation: {
+      action_id: "confirm-limit",
+      action_label:
+        "Continue Computer Use for another 25 steps? (25 steps completed)",
+      category: "computer_use_sensitive",
+      reason: "Reached Step Limit (25 steps).",
+      touch_id_required: false,
+      timeout_ms: 15000,
+      prompt_kind: "step_limit",
+      confirm_label: "Continue (+25)",
+      cancel_label: "Stop",
+    },
+  });
+  const limitPayload = (
+    stepLimitHud as {
+      confirmation?: {
+        prompt_kind?: string;
+        confirm_label?: string;
+        cancel_label?: string;
+      };
+    }
+  ).confirmation;
+  assertEqual(
+    limitPayload?.prompt_kind,
+    "step_limit",
+    "parses step_limit prompt_kind"
+  );
+  assertEqual(
+    limitPayload?.confirm_label,
+    "Continue (+25)",
+    "parses step_limit confirm_label"
+  );
+  assertEqual(
+    limitPayload?.cancel_label,
+    "Stop",
+    "parses step_limit cancel_label"
+  );
+
   const clearedConfirmHud = applyUiStateUpdate(confirmingHud, {
     type: "ui.state_update",
     state: "standby",

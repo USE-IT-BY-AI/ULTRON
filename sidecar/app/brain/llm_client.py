@@ -193,12 +193,14 @@ def resolve_litellm_model(provider: str, model: str) -> str:
     return clean_model if clean_model.startswith(prefix) else f"{prefix}{clean_model}"
 
 
-def _validate_fast_slot(slot: RuntimeSlotConfig | None) -> tuple[str, str]:
+def validate_llm_slot(
+    slot: RuntimeSlotConfig | None, *, slot_label: str = "Fast/Router"
+) -> tuple[str, str]:
     if slot is None or not slot.model or slot.provider not in SUPPORTED_PROVIDERS:
-        raise BrainError("not_configured", "Fast/Router slot is not configured.")
+        raise BrainError("not_configured", f"{slot_label} slot is not configured.")
 
     if slot.base_url is not None and not is_valid_http_url(slot.base_url):
-        raise BrainError("not_configured", "Invalid base URL for Fast/Router slot.")
+        raise BrainError("not_configured", f"Invalid base URL for {slot_label} slot.")
 
     if slot.provider == "custom" and not slot.base_url:
         raise BrainError(
@@ -212,6 +214,14 @@ def _validate_fast_slot(slot: RuntimeSlotConfig | None) -> tuple[str, str]:
         )
 
     return resolve_litellm_model(slot.provider, slot.model), effective_key
+
+
+def _validate_fast_slot(slot: RuntimeSlotConfig | None) -> tuple[str, str]:
+    return validate_llm_slot(slot, slot_label="Fast/Router")
+
+
+def classify_brain_exception(exc: Exception, api_key: str | None) -> BrainError:
+    return _classify_exception(exc, api_key)
 
 
 def _classify_exception(exc: Exception, api_key: str | None) -> BrainError:

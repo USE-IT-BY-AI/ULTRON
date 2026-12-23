@@ -91,6 +91,16 @@ pub(crate) fn run_checked_command(
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+pub(crate) fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        raw.to_string()
+    } else {
+        let mut out: String = raw.chars().take(max_chars).collect();
+        out.push_str("...");
+        out
+    }
+}
+
 pub(crate) fn run_osascript(
     script: &str,
     argv: &[&str],

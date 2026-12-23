@@ -134,6 +134,11 @@ impl NativeOsToolExecutor {
     }
 
     pub fn with_shortcuts(mut self, shortcuts: Arc<dyn ShortcutsAdapter>) -> Self {
+        self.system = Arc::new(MacOsSystemSettingsAdapter::default().with_shortcuts(shortcuts.clone()));
+        self.network = Arc::new(MacOsNetworkAdapter::default().with_shortcuts(shortcuts.clone()));
+        self.media = Arc::new(MacOsMediaAdapter::default().with_shortcuts(shortcuts.clone()));
+        self.calendar = Arc::new(MacOsCalendarNotesAdapter::new(shortcuts.clone()));
+        self.domain11 = Arc::new(MacOsDomain11Adapter::new(shortcuts.clone()));
         self.shortcuts = shortcuts;
         self
     }
@@ -172,10 +177,10 @@ impl NativeOsToolExecutor {
             os_executor,
             Arc::new(MacOsSecureInputGuard::new(main_thread.clone())),
         )
+        .with_shortcuts(shortcuts.clone())
         .with_system(Arc::new(
-            MacOsSystemSettingsAdapter::new(main_thread).with_shortcuts(shortcuts.clone()),
+            MacOsSystemSettingsAdapter::new(main_thread).with_shortcuts(shortcuts),
         ))
-        .with_shortcuts(shortcuts)
     }
 
     fn arg_str<'a>(args: Option<&'a Value>, key: &str) -> Option<&'a str> {
@@ -2286,34 +2291,46 @@ impl NativeOsToolExecutor {
         }
     }
 
-    fn handle_open_book(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
+    fn handle_books_shortcut(
+        &self,
+        req: &OsToolRequest,
+        ar: bool,
+        is_audiobook: bool,
+    ) -> Result<String, OsToolError> {
         let title = Self::arg_str(req.arguments.as_ref(), "book_title")
             .or_else(|| Self::arg_str(req.arguments.as_ref(), "title"));
-        let out = self.domain11.open_book(title, ar)?;
-        let label_en = match title {
-            Some(t) => format!("Opened book '{t}' in Apple Books."),
-            None => "Opened most recent book in Apple Books.".to_string(),
+        let out = if is_audiobook {
+            self.domain11.play_audiobook(title, ar)?
+        } else {
+            self.domain11.open_book(title, ar)?
         };
-        let label_ar = match title {
-            Some(t) => format!("تم فتح الكتاب '{t}' في Apple Books."),
-            None => "تم فتح أحدث كتاب في Apple Books.".to_string(),
+        let (label_en, label_ar) = match (is_audiobook, title) {
+            (false, Some(t)) => (
+                format!("Opened book '{t}' in Apple Books."),
+                format!("تم فتح الكتاب '{t}' في Apple Books."),
+            ),
+            (false, None) => (
+                "Opened most recent book in Apple Books.".to_string(),
+                "تم فتح أحدث كتاب في Apple Books.".to_string(),
+            ),
+            (true, Some(t)) => (
+                format!("Playing audiobook '{t}' in Apple Books."),
+                format!("تم تشغيل الكتاب الصوتي '{t}' في Apple Books."),
+            ),
+            (true, None) => (
+                "Resumed most recent audiobook in Apple Books.".to_string(),
+                "تم استئناف أحدث كتاب صوتي في Apple Books.".to_string(),
+            ),
         };
         Ok(replies::shortcut_action_done(ar, label_en, label_ar, &out))
     }
 
+    fn handle_open_book(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
+        self.handle_books_shortcut(req, ar, false)
+    }
+
     fn handle_play_audiobook(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
-        let title = Self::arg_str(req.arguments.as_ref(), "book_title")
-            .or_else(|| Self::arg_str(req.arguments.as_ref(), "title"));
-        let out = self.domain11.play_audiobook(title, ar)?;
-        let label_en = match title {
-            Some(t) => format!("Playing audiobook '{t}' in Apple Books."),
-            None => "Resumed most recent audiobook in Apple Books.".to_string(),
-        };
-        let label_ar = match title {
-            Some(t) => format!("تم تشغيل الكتاب الصوتي '{t}' في Apple Books."),
-            None => "تم استئناف أحدث كتاب صوتي في Apple Books.".to_string(),
-        };
-        Ok(replies::shortcut_action_done(ar, label_en, label_ar, &out))
+        self.handle_books_shortcut(req, ar, true)
     }
 
     fn handle_play_podcast(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {

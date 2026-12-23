@@ -1154,9 +1154,9 @@ end run"#;
 end tell"#;
         let out = run_osascript(script, &[], "stop QuickTime recording")?;
         if out == "none" {
-            let _ = self
-                .shortcuts
-                .run_pack_shortcut("ULTRON Voice Memo", "stop|", ar);
+            self.shortcuts
+                .run_pack_shortcut("ULTRON Voice Memo", "stop|", ar)?;
+            return Ok("stopped".to_string());
         }
         Ok(out)
     }

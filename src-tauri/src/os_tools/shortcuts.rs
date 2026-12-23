@@ -218,18 +218,14 @@ pub trait ShortcutsAdapter: Send + Sync {
         input: &str,
         ar: bool,
     ) -> Result<String, OsToolError> {
-        let clean = validate_shortcut_name(shortcut_name)?;
-        let installed = self.list_shortcuts(None)?;
-        let Some(matched_name) = find_installed_name(&installed, &clean) else {
-            return Err(self.missing_shortcut_error(ar, &clean));
-        };
-        self.run_shortcut(
-            &matched_name,
+        self.run_named_shortcut(
+            shortcut_name,
             &RunShortcutOptions {
                 input_text: Some(input),
                 input_path: None,
                 output_path: None,
             },
+            ar,
         )
     }
 
@@ -316,14 +312,21 @@ impl ShortcutsAdapter for MacOsShortcutsAdapter {
             }
         }
 
+        // Drain stdout and stderr concurrently to avoid pipe deadlocks on large output.
+        let stderr_pipe = child.stderr.take();
+        let stderr_handle = std::thread::spawn(move || {
+            let mut buf = String::new();
+            if let Some(mut err) = stderr_pipe {
+                let _ = err.read_to_string(&mut buf);
+            }
+            buf
+        });
+
         let mut stdout_buf = String::new();
-        let mut stderr_buf = String::new();
         if let Some(mut out) = child.stdout.take() {
             let _ = out.read_to_string(&mut stdout_buf);
         }
-        if let Some(mut err) = child.stderr.take() {
-            let _ = err.read_to_string(&mut stderr_buf);
-        }
+        let stderr_buf = stderr_handle.join().unwrap_or_default();
 
         let status = child.wait().map_err(|e| {
             OsToolError::Execution(format!("shortcut '{clean_name}' wait failed: {e}"))
@@ -388,8 +391,8 @@ mod tests {
             assert!(path.is_file());
             let bytes = std::fs::read(&path).expect("read .shortcut file");
             assert!(
-                bytes.starts_with(b"bplist00"),
-                "expected binary plist header for '{name}'"
+                bytes.starts_with(b"AEA1") || bytes.starts_with(b"bplist00"),
+                "expected signed AEA1 or binary plist header for '{name}'"
             );
         }
         assert!(resolve_bundled_shortcut_from(&dir, "../../etc/passwd").is_none());

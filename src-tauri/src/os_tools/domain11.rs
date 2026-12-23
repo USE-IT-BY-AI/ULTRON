@@ -1,7 +1,9 @@
 use super::browser::encode_url_query;
 use super::files::expand_tilde_path;
 use super::shortcuts::ShortcutsAdapter;
-use super::{dlopen_sym, run_checked_command, run_osascript, FallbackOutcome, OsToolError};
+use super::{
+    dlopen_sym, run_checked_command, run_osascript, truncate_chars, FallbackOutcome, OsToolError,
+};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -422,13 +424,7 @@ impl Domain11Adapter for MacOsDomain11Adapter {
         let clean = validate_lookup_word(word)?;
         match self.dict_hooks.native_lookup(&clean) {
             Ok(text) => {
-                let preview = if text.chars().count() > 600 {
-                    let mut s: String = text.chars().take(600).collect();
-                    s.push_str("...");
-                    s
-                } else {
-                    text
-                };
+                let preview = truncate_chars(&text, 600);
                 Ok(FallbackOutcome::native(DefinitionResult {
                     word: clean,
                     definition: Some(preview),

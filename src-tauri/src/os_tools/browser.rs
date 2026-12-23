@@ -1,4 +1,4 @@
-use super::{run_checked_command, run_osascript, OsToolError};
+use super::{run_checked_command, run_osascript, truncate_chars, OsToolError};
 
 const MAX_PAGE_TEXT_CHARS: usize = 4_000;
 const MAX_JS_RESULT_CHARS: usize = 2_000;
@@ -190,16 +190,6 @@ pub fn is_safe_browser_js(js_code: &str) -> bool {
     match (parts.next(), parts.next(), parts.next()) {
         (Some(x), Some(y), None) => is_safe_scroll_arg(x) && is_safe_scroll_arg(y),
         _ => false,
-    }
-}
-
-fn truncate_chars(raw: &str, max_chars: usize) -> String {
-    if raw.chars().count() <= max_chars {
-        raw.to_string()
-    } else {
-        let mut out: String = raw.chars().take(max_chars).collect();
-        out.push_str("...");
-        out
     }
 }
 

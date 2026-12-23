@@ -1,5 +1,5 @@
 use crate::settings::SettingsError;
-use crate::sidecar::PythonSidecarLauncher;
+use crate::sidecar::{configure_sidecar_python_cmd, DiscoveredSidecarPaths, PythonSidecarLauncher};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::Command;
@@ -192,23 +192,34 @@ impl SidecarCliAuditStore {
         }
     }
 
-    fn resolve_cli_paths(&self) -> Result<(PathBuf, PathBuf), SettingsError> {
+    fn resolve_cli_paths(&self) -> Result<DiscoveredSidecarPaths, SettingsError> {
         match &self.explicit_paths {
-            Some(pair) => Ok(pair.clone()),
-            None => PythonSidecarLauncher::discover_paths()
+            Some((sidecar_dir, python_bin)) => Ok(DiscoveredSidecarPaths {
+                sidecar_dir: sidecar_dir.clone(),
+                python_bin: python_bin.clone(),
+                python_home: None,
+                voices_dir: None,
+            }),
+            None => PythonSidecarLauncher::discover_full_paths()
                 .map_err(|err| SettingsError::Io(err.to_string())),
         }
     }
 
     fn run_cli(&self, args: &[String]) -> Result<String, SettingsError> {
-        let (sidecar_dir, python_bin) = self.resolve_cli_paths()?;
-        let output = Command::new(&python_bin)
-            .arg("-m")
+        let discovered = self.resolve_cli_paths()?;
+        let mut cmd = Command::new(&discovered.python_bin);
+        cmd.arg("-m")
             .arg("app.memory.cli")
             .arg("--db")
             .arg(&self.db_path)
             .args(args)
-            .current_dir(&sidecar_dir)
+            .current_dir(&discovered.sidecar_dir);
+        configure_sidecar_python_cmd(
+            &mut cmd,
+            discovered.python_home.as_deref(),
+            discovered.voices_dir.as_deref(),
+        );
+        let output = cmd
             .output()
             .map_err(|e| SettingsError::Io(format!("failed to run audit CLI: {e}")))?;
 

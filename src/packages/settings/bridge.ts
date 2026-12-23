@@ -30,6 +30,14 @@ import type {
   SettingsCommandName,
   SettingsInvokeFn,
 } from "./lib/bridgeImpl.ts";
+import {
+  sanitizePrivacySettingsSnapshot,
+  sanitizeScrubbedCrashReport,
+  sanitizeUpdateStatusSnapshot,
+  type PrivacySettingsSnapshot,
+  type ScrubbedCrashReport,
+  type UpdateStatusSnapshot,
+} from "./lib/updatesModel.ts";
 
 export type { SettingsClient, SettingsInvokeFn };
 
@@ -221,6 +229,67 @@ export function createSettingsClient(
         await invokeCommand("purge_audit_logs", {
           request: normalized,
         })
+      );
+    },
+
+    async getUpdateStatus(): Promise<UpdateStatusSnapshot> {
+      return sanitizeUpdateStatusSnapshot(
+        await invokeCommand("get_update_status")
+      );
+    },
+
+    async checkForUpdates(): Promise<UpdateStatusSnapshot> {
+      return sanitizeUpdateStatusSnapshot(
+        await invokeCommand("check_for_updates")
+      );
+    },
+
+    async installApprovedUpdate(
+      version: string,
+      approved: boolean
+    ): Promise<UpdateStatusSnapshot> {
+      const target = version.trim();
+      if (!approved) {
+        throw new Error(
+          "Explicit Owner approval is required before installing an update."
+        );
+      }
+      if (!target) {
+        throw new Error("Approved update version cannot be empty.");
+      }
+      return sanitizeUpdateStatusSnapshot(
+        await invokeCommand("install_approved_update", {
+          version: target,
+          approved: true,
+        })
+      );
+    },
+
+    async dismissUpdate(): Promise<UpdateStatusSnapshot> {
+      return sanitizeUpdateStatusSnapshot(
+        await invokeCommand("dismiss_update")
+      );
+    },
+
+    async getPrivacySettings(): Promise<PrivacySettingsSnapshot> {
+      return sanitizePrivacySettingsSnapshot(
+        await invokeCommand("get_privacy_settings")
+      );
+    },
+
+    async updatePrivacySettings(
+      crashReportingEnabled: boolean
+    ): Promise<PrivacySettingsSnapshot> {
+      return sanitizePrivacySettingsSnapshot(
+        await invokeCommand("update_privacy_settings", {
+          crashReportingEnabled: Boolean(crashReportingEnabled),
+        })
+      );
+    },
+
+    async previewScrubbedCrashReport(): Promise<ScrubbedCrashReport> {
+      return sanitizeScrubbedCrashReport(
+        await invokeCommand("preview_scrubbed_crash_report")
       );
     },
   };

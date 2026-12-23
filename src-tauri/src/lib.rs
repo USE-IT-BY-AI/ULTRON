@@ -30,11 +30,17 @@ use crate::safety::PendingConfirmation;
 use crate::settings::audit::{
     AuditLogPage, AuditLogQuery, AuditPurgeRequest, AuditPurgeResult, SidecarCliAuditStore,
 };
+use crate::settings::crash_report::{
+    sample_scrubbed_crash_report, PrivacySettingsSnapshot, ScrubbedCrashReport,
+};
 use crate::settings::credentials::{
     validate_configured_credentials, CredentialValidationSnapshot, CurlCredentialProbeClient,
 };
 use crate::settings::tcc::{
     MacOsTccDiagnosticsAdapter, TccDiagnosticsAdapter, TccDiagnosticsSnapshot, TccSettingsPane,
+};
+use crate::settings::updater::{
+    OwnerApprovedUpdater, TauriUpdateBackend, UpdateStatusSnapshot,
 };
 use crate::settings::{
     ApiKeyProvider, ByokSettingsManager, ByokSettingsSnapshot, LlmSlotConfig,
@@ -249,6 +255,7 @@ struct SharedHostState {
     settings: Arc<ByokSettingsManager>,
     tcc: Arc<dyn TccDiagnosticsAdapter>,
     shortcuts: Arc<dyn ShortcutsAdapter>,
+    updater: Arc<OwnerApprovedUpdater>,
     voice: Mutex<Option<Arc<VoicePipeline>>>,
     safety: Mutex<Option<SafetyRuntimeGuards>>,
 }
@@ -659,9 +666,87 @@ fn close_onboarding_window(state: tauri::State<'_, SharedHostState>) -> Result<(
     Ok(())
 }
 
+#[tauri::command]
+fn get_update_status(state: tauri::State<'_, SharedHostState>) -> UpdateStatusSnapshot {
+    state.updater.status()
+}
+
+#[tauri::command]
+async fn check_for_updates(
+    state: tauri::State<'_, SharedHostState>,
+) -> Result<UpdateStatusSnapshot, String> {
+    let updater = state.updater.clone();
+    tauri::async_runtime::spawn_blocking(move || updater.check_for_updates())
+        .await
+        .map_err(|err| format!("update check task failed: {err}"))
+}
+
+#[tauri::command]
+async fn install_approved_update(
+    state: tauri::State<'_, SharedHostState>,
+    version: String,
+    approved: bool,
+) -> Result<UpdateStatusSnapshot, String> {
+    let updater = state.updater.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        updater.install_approved_update(&version, approved)
+    })
+    .await
+    .map_err(|err| format!("update install task failed: {err}"))?
+}
+
+#[tauri::command]
+fn dismiss_update(state: tauri::State<'_, SharedHostState>) -> UpdateStatusSnapshot {
+    state.updater.dismiss_update()
+}
+
+#[tauri::command]
+fn get_privacy_settings(
+    state: tauri::State<'_, SharedHostState>,
+) -> Result<PrivacySettingsSnapshot, String> {
+    state.settings.get_privacy_settings().map_err(String::from)
+}
+
+#[tauri::command]
+fn update_privacy_settings(
+    state: tauri::State<'_, SharedHostState>,
+    crash_reporting_enabled: bool,
+) -> Result<PrivacySettingsSnapshot, String> {
+    state
+        .settings
+        .update_privacy_settings(crash_reporting_enabled)
+        .map_err(String::from)
+}
+
+#[tauri::command]
+fn preview_scrubbed_crash_report(
+    state: tauri::State<'_, SharedHostState>,
+) -> ScrubbedCrashReport {
+    let mut configured_keys = Vec::new();
+    if let Ok((_, runtime)) = state.settings.resolve_runtime_config() {
+        for key in [
+            runtime.fast_router.api_key,
+            runtime.vision_computer_use.api_key,
+            runtime.stt.api_key,
+            runtime.tts.api_key,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !key.trim().is_empty() {
+                configured_keys.push(key);
+            }
+        }
+    }
+    let refs: Vec<&str> = configured_keys.iter().map(String::as_str).collect();
+    let version = state.app_handle.package_info().version.to_string();
+    sample_scrubbed_crash_report(&version, &refs)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             get_hud_state,
             get_byok_settings,
@@ -691,7 +776,14 @@ pub fn run() {
             set_screen_privacy_acknowledged,
             complete_onboarding,
             open_onboarding_window,
-            close_onboarding_window
+            close_onboarding_window,
+            get_update_status,
+            check_for_updates,
+            install_approved_update,
+            dismiss_update,
+            get_privacy_settings,
+            update_privacy_settings,
+            preview_scrubbed_crash_report
         ])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
@@ -845,6 +937,9 @@ pub fn run() {
             );
             let tcc: Arc<dyn TccDiagnosticsAdapter> = Arc::new(MacOsTccDiagnosticsAdapter::system());
             let shortcuts: Arc<dyn ShortcutsAdapter> = Arc::new(MacOsShortcutsAdapter);
+            let updater = Arc::new(OwnerApprovedUpdater::new(Arc::new(TauriUpdateBackend::new(
+                app.handle().clone(),
+            ))));
             let show_onboarding_on_launch = settings
                 .get_onboarding_settings()
                 .map(|s| !s.onboarding_completed)
@@ -857,6 +952,7 @@ pub fn run() {
                 settings,
                 tcc,
                 shortcuts,
+                updater,
                 voice: Mutex::new(voice_pipeline),
                 safety: Mutex::new(Some(SafetyRuntimeGuards {
                     kill_switch_watcher,
@@ -978,5 +1074,125 @@ mod tests {
         spawner.join().unwrap();
         assert!(!race_ann.is_announcing());
         assert!(!race_ann.wait_until_done());
+    }
+
+    #[test]
+    fn packaging_manifests_and_entitlements_satisfy_macos15_hardened_runtime() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let tauri_conf: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("tauri.conf.json")).expect("read tauri.conf.json"),
+        )
+        .expect("parse tauri.conf.json");
+
+        assert_eq!(
+            tauri_conf.get("identifier").and_then(|v| v.as_str()),
+            Some("com.ultron.assistant")
+        );
+        assert_eq!(
+            tauri_conf.pointer("/bundle/macOS/minimumSystemVersion").and_then(|v| v.as_str()),
+            Some("15.0")
+        );
+        assert_eq!(
+            tauri_conf.pointer("/bundle/macOS/hardenedRuntime").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            tauri_conf.pointer("/bundle/macOS/entitlements").and_then(|v| v.as_str()),
+            Some("entitlements.plist")
+        );
+        assert_eq!(
+            tauri_conf.pointer("/plugins/updater/requireSignedVersion").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        let capabilities: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("capabilities/default.json"))
+                .expect("read capabilities/default.json"),
+        )
+        .expect("parse capabilities");
+        let perms: Vec<&str> = capabilities
+            .get("permissions")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .collect();
+        // WebView must never hold raw updater:default permissions, guaranteeing Owner approval in Rust.
+        assert!(!perms.iter().any(|p| p.starts_with("updater:")));
+
+        let info_plist = std::fs::read_to_string(root.join("Info.plist")).expect("read Info.plist");
+        for required_key in [
+            "NSMicrophoneUsageDescription",
+            "NSAppleEventsUsageDescription",
+            "NSCalendarsFullAccessUsageDescription",
+            "NSRemindersFullAccessUsageDescription",
+            "NSContactsUsageDescription",
+            "NSScreenCaptureUsageDescription",
+        ] {
+            assert!(
+                info_plist.contains(&format!("<key>{required_key}</key>")),
+                "Info.plist missing {required_key}"
+            );
+        }
+
+        for plist_name in ["entitlements.plist", "sidecar.entitlements"] {
+            let content = std::fs::read_to_string(root.join(plist_name))
+                .unwrap_or_else(|e| panic!("read {plist_name}: {e}"));
+            assert!(content.contains("com.apple.security.cs.allow-unsigned-executable-memory"));
+            assert!(!content.contains("com.apple.security.get-task-allow"));
+            assert!(!content.contains("com.apple.security.cs.disable-library-validation"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apple_silicon_non_interactive_hardware_and_ort_smoke_check() {
+        use crate::audio::capture::MonoResampler16k;
+        use crate::audio::ort_support::{
+            create_cpu_ep_session_from_memory, test_support::build_minimal_identity_onnx,
+        };
+        use crate::safety::iohid::check_input_monitoring_access_code;
+        use cpal::traits::HostTrait;
+
+        fn current_rss_kb() -> u64 {
+            let rss_output = std::process::Command::new("/bin/ps")
+                .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+                .output()
+                .expect("ps rss query");
+            assert!(rss_output.status.success());
+            String::from_utf8_lossy(&rss_output.stdout)
+                .trim()
+                .parse()
+                .expect("parse RSS KiB")
+        }
+
+        // 1. Strictly non-blocking macOS TCC preflight probes (avoid AEDeterminePermissionToAutomateTarget,
+        //    which can block on appleeventsd/tccd inside a non-bundled test runner).
+        let _ax = unsafe { objc2_application_services::AXIsProcessTrusted() };
+        let _listen = objc2_core_graphics::CGPreflightListenEventAccess();
+        let _screen = objc2_core_graphics::CGPreflightScreenCaptureAccess();
+        let _iohid_code = check_input_monitoring_access_code();
+
+        // 2. Confirm cpal host enumerates devices non-interactively and resamples 48 kHz stereo -> 16 kHz mono.
+        let host = cpal::default_host();
+        let _ = host.default_input_device();
+        let mut resampler = MonoResampler16k::new(48_000, 2).expect("create 48k->16k resampler");
+        let stereo_48k = vec![0.1f32; 4_096 * 2];
+        let mono_16k = resampler
+            .push_interleaved(&stereo_48k)
+            .expect("resample stereo 48k to mono 16k");
+        assert!(!mono_16k.is_empty());
+
+        // 3. Measure ORT single-threaded CPU EP Standby RSS delta (must stay <= 50 MiB).
+        let rss_before_kb = current_rss_kb();
+        let model = build_minimal_identity_onnx();
+        let _session = create_cpu_ep_session_from_memory(&model)
+            .expect("single-threaded CPU EP session initializes");
+        let rss_after_kb = current_rss_kb();
+        let delta_kb = rss_after_kb.saturating_sub(rss_before_kb);
+        assert!(
+            delta_kb <= 50 * 1024,
+            "ORT Standby session RSS delta exceeded 50 MiB: {delta_kb} KiB"
+        );
     }
 }

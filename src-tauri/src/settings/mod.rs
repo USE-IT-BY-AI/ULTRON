@@ -1,6 +1,8 @@
 pub mod audit;
+pub mod crash_report;
 pub mod credentials;
 pub mod tcc;
+pub mod updater;
 
 use crate::audio::voiceprint::{
     validate_voiceprint_thresholds, DEFAULT_STANDARD_THRESHOLD, DEFAULT_STRICT_THRESHOLD,
@@ -228,6 +230,8 @@ struct ByokPersistedSettings {
     screen_privacy_acknowledged: bool,
     #[serde(default)]
     screen_recording_reauth_required: bool,
+    #[serde(default)]
+    crash_reporting_enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,6 +310,7 @@ impl Default for ByokPersistedSettings {
             onboarding_completed: false,
             screen_privacy_acknowledged: false,
             screen_recording_reauth_required: false,
+            crash_reporting_enabled: false,
         }
     }
 }
@@ -650,6 +655,7 @@ impl ByokSettingsManager {
                 onboarding_completed: parsed.onboarding_completed,
                 screen_privacy_acknowledged: parsed.screen_privacy_acknowledged,
                 screen_recording_reauth_required: parsed.screen_recording_reauth_required,
+                crash_reporting_enabled: parsed.crash_reporting_enabled,
             }
         } else {
             ByokPersistedSettings::default()
@@ -808,6 +814,32 @@ impl ByokSettingsManager {
         Ok(OnboardingSettingsSnapshot {
             onboarding_completed: guard.onboarding_completed,
             screen_privacy_acknowledged: guard.screen_privacy_acknowledged,
+        })
+    }
+
+    pub fn get_privacy_settings(
+        &self,
+    ) -> Result<crash_report::PrivacySettingsSnapshot, SettingsError> {
+        let guard = self.state.lock().map_err(|_| SettingsError::LockPoisoned)?;
+        Ok(crash_report::PrivacySettingsSnapshot {
+            crash_reporting_enabled: guard.crash_reporting_enabled,
+            default_telemetry_enabled: false,
+        })
+    }
+
+    pub fn update_privacy_settings(
+        &self,
+        crash_reporting_enabled: bool,
+    ) -> Result<crash_report::PrivacySettingsSnapshot, SettingsError> {
+        let mut guard = self.state.lock().map_err(|_| SettingsError::LockPoisoned)?;
+        let next = ByokPersistedSettings {
+            crash_reporting_enabled,
+            ..guard.clone()
+        };
+        self.persist_settings(&mut guard, next)?;
+        Ok(crash_report::PrivacySettingsSnapshot {
+            crash_reporting_enabled: guard.crash_reporting_enabled,
+            default_telemetry_enabled: false,
         })
     }
 
@@ -1466,6 +1498,28 @@ mod tests {
         let (reloaded, _) = new_test_manager(config_path);
         assert_eq!(reloaded.get_onboarding_settings().unwrap(), done);
         assert!(reloaded.is_screen_recording_reauth_required().unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn privacy_settings_default_zero_telemetry_and_persist_opt_in_crash_reporting() {
+        let dir = unique_temp_dir("privacy-state");
+        let config_path = dir.join("byok_settings.json");
+
+        let (mgr, _) = new_test_manager(config_path.clone());
+        let initial = mgr.get_privacy_settings().unwrap();
+        assert!(!initial.crash_reporting_enabled);
+        assert!(!initial.default_telemetry_enabled);
+
+        let updated = mgr.update_privacy_settings(true).unwrap();
+        assert!(updated.crash_reporting_enabled);
+        assert!(!updated.default_telemetry_enabled);
+
+        let (reloaded, _) = new_test_manager(config_path);
+        let loaded = reloaded.get_privacy_settings().unwrap();
+        assert!(loaded.crash_reporting_enabled);
+        assert!(!loaded.default_telemetry_enabled);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

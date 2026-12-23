@@ -23,7 +23,11 @@ def select_piper_voice(language: str) -> str:
     return STARTER_EN_VOICE
 
 
-def resolve_voices_dir(explicit: Path | None = None) -> Path:
+def resolve_voices_dir(
+    explicit: Path | None = None,
+    *,
+    sidecar_root: Path | None = None,
+) -> Path:
     if explicit is not None:
         return explicit
 
@@ -31,12 +35,19 @@ def resolve_voices_dir(explicit: Path | None = None) -> Path:
     if env_dir:
         return Path(env_dir)
 
-    sidecar_root = Path(__file__).resolve().parents[2]
-    bundled_resources_voices = sidecar_root.parent / "Resources" / "voices"
-    if bundled_resources_voices.exists():
-        return bundled_resources_voices
+    root = sidecar_root if sidecar_root is not None else Path(__file__).resolve().parents[2]
+    candidates = [
+        # Bundled layout: ULTRON.app/Contents/Resources/sidecar -> .../Resources/voices
+        root.parent / "voices",
+        # Legacy/alt layout: ULTRON.app/Contents/Helpers/sidecar -> .../Resources/voices
+        root.parent / "Resources" / "voices",
+        root.parents[1] / "Resources" / "voices" if len(root.parents) > 1 else None,
+    ]
+    for candidate in candidates:
+        if candidate is not None and candidate.exists():
+            return candidate
 
-    return sidecar_root / "voices"
+    return root / "voices"
 
 
 class PiperLocalTts:

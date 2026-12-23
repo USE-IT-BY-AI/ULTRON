@@ -96,22 +96,49 @@ pub(crate) fn create_cpu_ep_session_from_memory(bytes: &[u8]) -> Result<Session,
         .map_err(|e| AudioError::Onnx(format!("failed to load in-memory ONNX model: {e}")))
 }
 
-fn candidate_model_dirs(resource_dir: Option<&Path>) -> Vec<PathBuf> {
+fn candidate_model_dirs_from(
+    env_dir: Option<&str>,
+    resource_dir: Option<&Path>,
+    exe_path: Option<&Path>,
+    repo_root: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(env_dir) = std::env::var("ULTRON_MODELS_DIR") {
-        dirs.push(PathBuf::from(env_dir));
+    if let Some(dir) = env_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        dirs.push(PathBuf::from(dir));
     }
     if let Some(res) = resource_dir {
         dirs.push(res.join("models"));
+        dirs.push(res.join("_up_/assets/models"));
         dirs.push(res.to_path_buf());
     }
-    if let Some(repo_root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
-        dirs.push(repo_root.join("assets/models"));
+    if let Some(macos_dir) = exe_path.and_then(|p| p.parent()) {
+        let bundle_resources = macos_dir.join("../Resources");
+        dirs.push(bundle_resources.join("models"));
+        dirs.push(bundle_resources.join("_up_/assets/models"));
+        dirs.push(bundle_resources.join("assets/models"));
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        dirs.push(cwd.join("assets/models"));
+    if let Some(root) = repo_root {
+        dirs.push(root.join("assets/models"));
+    }
+    if let Some(dir) = cwd {
+        dirs.push(dir.join("assets/models"));
     }
     dirs
+}
+
+fn candidate_model_dirs(resource_dir: Option<&Path>) -> Vec<PathBuf> {
+    let env_dir = std::env::var("ULTRON_MODELS_DIR").ok();
+    let exe_path = std::env::current_exe().ok();
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent();
+    let cwd = std::env::current_dir().ok();
+    candidate_model_dirs_from(
+        env_dir.as_deref(),
+        resource_dir,
+        exe_path.as_deref(),
+        repo_root,
+        cwd.as_deref(),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,5 +272,23 @@ mod tests {
             validate_gpl_clean_model_path(Path::new(allowed))
                 .expect("GPL-clean model path should be accepted");
         }
+    }
+
+    #[test]
+    fn candidate_model_dirs_prefers_env_and_bundled_resources_over_dev_paths() {
+        let exe = Path::new("/Applications/ULTRON.app/Contents/MacOS/ultron");
+        let res = Path::new("/Applications/ULTRON.app/Contents/Resources");
+        let dirs = candidate_model_dirs_from(
+            Some("/custom/models"),
+            Some(res),
+            Some(exe),
+            Some(Path::new("/repo")),
+            Some(Path::new("/cwd")),
+        );
+        assert_eq!(dirs[0], PathBuf::from("/custom/models"));
+        assert_eq!(dirs[1], res.join("models"));
+        assert_eq!(dirs[2], res.join("_up_/assets/models"));
+        assert!(dirs.contains(&exe.parent().unwrap().join("../Resources/models")));
+        assert!(dirs.contains(&PathBuf::from("/repo/assets/models")));
     }
 }

@@ -35,6 +35,12 @@ const K_IO_HID_OPTIONS_TYPE_NONE: IOOptionBits = 0;
 const K_IO_HID_REQUEST_TYPE_LISTEN_EVENT: u32 = 1;
 const K_IO_HID_ACCESS_TYPE_GRANTED: u32 = 0;
 
+/// Returns raw `IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)` status
+/// (`0` = granted, `1` = denied, `2` = unknown / not determined).
+pub fn check_input_monitoring_access_code() -> u32 {
+    unsafe { IOHIDCheckAccess(K_IO_HID_REQUEST_TYPE_LISTEN_EVENT) }
+}
+
 const K_HID_PAGE_GENERIC_DESKTOP: i32 = 0x01;
 const K_HID_USAGE_GD_KEYBOARD: i32 = 0x06;
 const K_HID_USAGE_GD_KEYPAD: i32 = 0x07;

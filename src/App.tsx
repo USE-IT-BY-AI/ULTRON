@@ -1,27 +1,36 @@
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 
 import { HudOverlay } from "./components/hud/HudOverlay";
+import { OnboardingWizard } from "./components/onboarding/OnboardingWizard";
 import { SettingsWindow } from "./components/settings/SettingsWindow";
 
-function isSettingsWindow(): boolean {
+type ActiveWindow = "hud" | "settings" | "onboarding";
+
+function getActiveWindow(): ActiveWindow {
   try {
-    if (getCurrentWebviewWindow().label === "settings") {
-      return true;
+    const label = getCurrentWebviewWindow().label;
+    if (label === "settings" || label === "onboarding") {
+      return label;
     }
   } catch {
     // Fallback for plain browser preview outside Tauri runtime.
   }
 
   if (typeof window !== "undefined") {
-    return (
-      new URLSearchParams(window.location.search).get("window") === "settings"
-    );
+    const param = new URLSearchParams(window.location.search).get("window");
+    if (param === "settings" || param === "onboarding") {
+      return param;
+    }
   }
-  return false;
+  return "hud";
 }
 
 export function App() {
-  return isSettingsWindow() ? <SettingsWindow /> : <HudOverlay />;
+  const active = getActiveWindow();
+  if (active === "onboarding") {
+    return <OnboardingWizard />;
+  }
+  return active === "settings" ? <SettingsWindow /> : <HudOverlay />;
 }
 
 export default App;

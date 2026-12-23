@@ -8,7 +8,6 @@ import {
   createDefaultVoiceprintSnapshot,
   getApiKeyProviders,
   getCategoryLockMetadata,
-  getSupportedProviders,
   getSupportedSttProviders,
   getSupportedTtsProviders,
   isProviderKeyConfigured,
@@ -19,7 +18,6 @@ import {
   type ByokSettingsSnapshot,
   type CategoryLockId,
   type LlmSlotConfig,
-  type ProviderId,
   type SafetySettingsSnapshot,
   type SttConfig,
   type SttProviderId,
@@ -28,90 +26,28 @@ import {
   type VoiceprintSnapshot,
 } from "../../packages/settings/index.ts";
 import { createSettingsClient } from "../../packages/settings/bridge.ts";
+import {
+  createDefaultShortcutsPackStatus,
+  createDefaultTccDiagnostics,
+  type ShortcutsPackStatus,
+  type TccDiagnosticsSnapshot,
+  type TccSettingsPane,
+} from "../../packages/onboarding/index.ts";
+import { createOnboardingClient } from "../../packages/onboarding/bridge.ts";
 import { AuditLogSection } from "./AuditLogSection.tsx";
-
-interface SlotEditorProps {
-  title: string;
-  subtitle: string;
-  slot: LlmSlotConfig;
-  onChange: (next: LlmSlotConfig) => void;
-}
-
-function SlotEditor({ title, subtitle, slot, onChange }: SlotEditorProps) {
-  const providers = getSupportedProviders();
-  const currentMeta = providers.find((p) => p.id === slot.provider);
-
-  return (
-    <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4">
-      <div className="mb-3">
-        <h3 className="text-sm font-semibold text-zinc-100">{title}</h3>
-        <p className="text-xs text-zinc-400">{subtitle}</p>
-      </div>
-
-      <div className="grid gap-3 sm:grid-cols-2">
-        <label className="flex flex-col gap-1 text-xs text-zinc-300">
-          <span>Provider</span>
-          <select
-            value={slot.provider}
-            onChange={(event) => {
-              const nextProvider = event.target.value as ProviderId;
-              const nextMeta = providers.find((p) => p.id === nextProvider);
-              onChange({
-                provider: nextProvider,
-                model: nextMeta?.defaultModel ?? slot.model,
-                base_url:
-                  nextProvider === "custom" ? (slot.base_url ?? "") : null,
-              });
-            }}
-            className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-400"
-          >
-            {providers.map((provider) => (
-              <option key={provider.id} value={provider.id}>
-                {provider.label}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <label className="flex flex-col gap-1 text-xs text-zinc-300">
-          <span>Model ID</span>
-          <input
-            type="text"
-            value={slot.model}
-            onChange={(event) =>
-              onChange({ ...slot, model: event.target.value })
-            }
-            placeholder={currentMeta?.defaultModel ?? "model-id"}
-            className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-400"
-          />
-        </label>
-      </div>
-
-      {slot.provider === "custom" ? (
-        <label className="mt-3 flex flex-col gap-1 text-xs text-zinc-300">
-          <span>Base URL (OpenAI-compatible endpoint)</span>
-          <input
-            type="url"
-            value={slot.base_url ?? ""}
-            onChange={(event) =>
-              onChange({
-                ...slot,
-                base_url:
-                  event.target.value.length > 0 ? event.target.value : null,
-              })
-            }
-            placeholder="https://api.example.com/v1"
-            className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-400"
-          />
-        </label>
-      ) : null}
-    </div>
-  );
-}
+import { SlotEditor } from "./ByokEditors.tsx";
+import {
+  ShortcutsPackPanel,
+  TccDiagnosticsPanel,
+} from "./DiagnosticsSections.tsx";
 
 export function SettingsWindow() {
   const client = useMemo(
     () => createSettingsClient((command, args) => invoke(command, args)),
+    []
+  );
+  const onboardingClient = useMemo(
+    () => createOnboardingClient((command, args) => invoke(command, args)),
     []
   );
   const apiKeyProviders = getApiKeyProviders();
@@ -149,6 +85,12 @@ export function SettingsWindow() {
   );
   const [stepLimitDraft, setStepLimitDraft] = useState(
     safetySettings.computer_use_step_limit
+  );
+  const [tcc, setTcc] = useState<TccDiagnosticsSnapshot>(
+    createDefaultTccDiagnostics
+  );
+  const [shortcuts, setShortcuts] = useState<ShortcutsPackStatus>(
+    createDefaultShortcutsPackStatus
   );
   const [enrolling, setEnrolling] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -204,15 +146,22 @@ export function SettingsWindow() {
     let active = true;
     void (async () => {
       try {
-        const [loaded, loadedVp, loadedSafety] = await Promise.all([
-          client.getSettings(),
-          client
-            .getVoiceprintStatus()
-            .catch(() => createDefaultVoiceprintSnapshot()),
-          client
-            .getSafetySettings()
-            .catch(() => createDefaultSafetySettingsSnapshot()),
-        ]);
+        const [loaded, loadedVp, loadedSafety, loadedTcc, loadedShortcuts] =
+          await Promise.all([
+            client.getSettings(),
+            client
+              .getVoiceprintStatus()
+              .catch(() => createDefaultVoiceprintSnapshot()),
+            client
+              .getSafetySettings()
+              .catch(() => createDefaultSafetySettingsSnapshot()),
+            onboardingClient
+              .getTccDiagnostics()
+              .catch(() => createDefaultTccDiagnostics()),
+            onboardingClient
+              .getShortcutsPackStatus()
+              .catch(() => createDefaultShortcutsPackStatus()),
+          ]);
         if (!active) {
           return;
         }
@@ -227,6 +176,8 @@ export function SettingsWindow() {
         setStandardThresholdDraft(loadedSafety.standard_threshold);
         setStrictThresholdDraft(loadedSafety.strict_threshold);
         setKillSwitchHotkeyDraft(loadedSafety.kill_switch_hotkey);
+        setTcc(loadedTcc);
+        setShortcuts(loadedShortcuts);
         if (pendingAuditScrollRef.current) {
           pendingAuditScrollRef.current = false;
           requestAnimationFrame(scrollToAuditLog);
@@ -459,15 +410,31 @@ export function SettingsWindow() {
   return (
     <main className="min-h-screen bg-zinc-950 p-6 text-zinc-100">
       <div className="mx-auto max-w-3xl space-y-6">
-        <header className="border-b border-zinc-800 pb-4">
-          <h1 className="text-lg font-semibold">
-            ULTRON Settings — BYOK LLM Routing
-          </h1>
-          <p className="mt-1 text-xs text-zinc-400">
-            API keys are stored exclusively in the macOS Keychain and synced in
-            memory to the Python Sidecar only when active. They are never
-            written to JSON or SQLite.
-          </p>
+        <header className="flex flex-wrap items-start justify-between gap-3 border-b border-zinc-800 pb-4">
+          <div>
+            <h1 className="text-lg font-semibold">
+              ULTRON Settings — BYOK LLM Routing
+            </h1>
+            <p className="mt-1 text-xs text-zinc-400">
+              API keys are stored exclusively in the macOS Keychain and synced
+              in memory to the Python Sidecar only when active. They are never
+              written to JSON or SQLite.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() =>
+              void runBusyAction(async () => {
+                await onboardingClient.openOnboardingWindow();
+                setStatusMessage("Opened the Onboarding Setup Wizard.");
+                setErrorMessage(null);
+              })
+            }
+            className="shrink-0 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-50"
+          >
+            Re-run Onboarding Wizard
+          </button>
         </header>
 
         {errorMessage ? (
@@ -1041,6 +1008,73 @@ export function SettingsWindow() {
               </div>
             </div>
           </div>
+        </section>
+
+        <section className="space-y-4">
+          <h2 className="text-sm font-semibold text-zinc-200">
+            System Health &amp; ULTRON Shortcuts Pack
+          </h2>
+          <TccDiagnosticsPanel
+            tcc={tcc}
+            busy={busy}
+            onRefresh={() =>
+              void runBusyAction(async () => {
+                setTcc(await onboardingClient.getTccDiagnostics());
+                setStatusMessage("Refreshed macOS 15 TCC diagnostics.");
+                setErrorMessage(null);
+              })
+            }
+            onRequest={(pane: TccSettingsPane) =>
+              void runBusyAction(async () => {
+                setTcc(await onboardingClient.requestTccPermission(pane));
+                setStatusMessage("Requested macOS permission.");
+                setErrorMessage(null);
+              })
+            }
+            onOpenPane={(pane: TccSettingsPane) =>
+              void runBusyAction(async () => {
+                await onboardingClient.openTccSettingsPane(pane);
+                setStatusMessage("Opened System Settings pane.");
+                setErrorMessage(null);
+              })
+            }
+          />
+          <ShortcutsPackPanel
+            shortcuts={shortcuts}
+            busy={busy}
+            onRefresh={() =>
+              void runBusyAction(async () => {
+                setShortcuts(await onboardingClient.getShortcutsPackStatus());
+                setStatusMessage("Refreshed ULTRON Shortcuts Pack status.");
+                setErrorMessage(null);
+              })
+            }
+            onInstallMissing={() =>
+              void runBusyAction(async () => {
+                const res = await onboardingClient.installShortcutsPack({
+                  includeInstalled: false,
+                });
+                setShortcuts(res.status);
+                setStatusMessage(
+                  res.opened_names.length > 0
+                    ? `Opened ${res.opened_names.length} bundled shortcut(s) in Shortcuts.`
+                    : "All bundled shortcuts are already installed."
+                );
+                setErrorMessage(null);
+              })
+            }
+            onReinstallOne={(name) =>
+              void runBusyAction(async () => {
+                const res = await onboardingClient.installShortcutsPack({
+                  names: [name],
+                  includeInstalled: true,
+                });
+                setShortcuts(res.status);
+                setStatusMessage(`Opened '${name}' in Shortcuts.`);
+                setErrorMessage(null);
+              })
+            }
+          />
         </section>
 
         <div id="audit-log" ref={auditLogRef}>

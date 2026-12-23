@@ -16,6 +16,9 @@ use crate::hud::TauriHudHost;
 use crate::ipc::{TungsteniteIpcTransport, UiStateUpdate};
 use crate::keychain::{KeychainStore, MacOsKeychainAdapter};
 use crate::os_tools::executor::NativeOsToolExecutor;
+use crate::os_tools::shortcuts::{
+    MacOsShortcutsAdapter, ShortcutsAdapter, ShortcutsPackInstallResult, ShortcutsPackStatus,
+};
 use crate::os_tools::{EnigoSimulatorFactory, MainThreadRunner, OsExecutor};
 #[cfg(target_os = "macos")]
 use crate::safety::cgevent_tap::MacOsCgEventTapHandle;
@@ -27,9 +30,16 @@ use crate::safety::PendingConfirmation;
 use crate::settings::audit::{
     AuditLogPage, AuditLogQuery, AuditPurgeRequest, AuditPurgeResult, SidecarCliAuditStore,
 };
+use crate::settings::credentials::{
+    validate_configured_credentials, CredentialValidationSnapshot, CurlCredentialProbeClient,
+};
+use crate::settings::tcc::{
+    MacOsTccDiagnosticsAdapter, TccDiagnosticsAdapter, TccDiagnosticsSnapshot, TccSettingsPane,
+};
 use crate::settings::{
     ApiKeyProvider, ByokSettingsManager, ByokSettingsSnapshot, LlmSlotConfig,
-    MemorySettingsSnapshot, SafetySettingsSnapshot, SttConfig, TtsConfig,
+    MemorySettingsSnapshot, OnboardingSettingsSnapshot, SafetySettingsSnapshot, SttConfig,
+    TtsConfig,
 };
 use crate::sidecar::{PythonSidecarLauncher, SidecarManager, SystemClock};
 use crate::tray::setup_tray;
@@ -234,8 +244,11 @@ struct SafetyRuntimeGuards {
 
 struct SharedHostState {
     app_handle: tauri::AppHandle,
+    config_dir: std::path::PathBuf,
     host: Arc<UltronHost>,
     settings: Arc<ByokSettingsManager>,
+    tcc: Arc<dyn TccDiagnosticsAdapter>,
+    shortcuts: Arc<dyn ShortcutsAdapter>,
     voice: Mutex<Option<Arc<VoicePipeline>>>,
     safety: Mutex<Option<SafetyRuntimeGuards>>,
 }
@@ -316,7 +329,30 @@ fn clone_voice_pipeline(state: &SharedHostState) -> Result<Arc<VoicePipeline>, S
 fn get_voiceprint_status(
     state: tauri::State<'_, SharedHostState>,
 ) -> Result<VoiceprintUiSnapshot, String> {
-    Ok(clone_voice_pipeline(&state)?.voiceprint_status())
+    if let Ok(guard) = state.voice.lock() {
+        if let Some(pipeline) = guard.as_ref() {
+            return Ok(pipeline.voiceprint_status());
+        }
+    }
+    let store = crate::audio::voiceprint::VoiceprintProfileStore::load_or_default(
+        state.config_dir.join("voiceprint.json"),
+    )
+    .map_err(|err| err.to_string())?;
+    let snap = store.snapshot(false);
+    Ok(VoiceprintUiSnapshot {
+        status: snap.status,
+        enrolled_at_epoch_ms: snap.enrolled_at_epoch_ms,
+        phrases_required: snap.phrases_required,
+        phrases_recorded: if snap.status == crate::audio::voiceprint::VoiceprintStatus::Enrolled {
+            snap.phrases_required
+        } else {
+            0
+        },
+        standard_threshold: snap.standard_threshold,
+        strict_threshold: snap.strict_threshold,
+        model_available: false,
+        wake_word_models_available: false,
+    })
 }
 
 #[tauri::command]
@@ -346,9 +382,28 @@ fn cancel_voiceprint_enrollment(
 fn skip_voiceprint_enrollment(
     state: tauri::State<'_, SharedHostState>,
 ) -> Result<VoiceprintUiSnapshot, String> {
-    clone_voice_pipeline(&state)?
-        .skip_voiceprint_enrollment()
-        .map_err(|err| err.to_string())
+    if let Ok(guard) = state.voice.lock() {
+        if let Some(pipeline) = guard.as_ref() {
+            return pipeline
+                .skip_voiceprint_enrollment()
+                .map_err(|err| err.to_string());
+        }
+    }
+    let store = crate::audio::voiceprint::VoiceprintProfileStore::load_or_default(
+        state.config_dir.join("voiceprint.json"),
+    )
+    .map_err(|err| err.to_string())?;
+    let snap = store.skip_enrollment(false).map_err(|err| err.to_string())?;
+    Ok(VoiceprintUiSnapshot {
+        status: snap.status,
+        enrolled_at_epoch_ms: snap.enrolled_at_epoch_ms,
+        phrases_required: snap.phrases_required,
+        phrases_recorded: 0,
+        standard_threshold: snap.standard_threshold,
+        strict_threshold: snap.strict_threshold,
+        model_available: false,
+        wake_word_models_available: false,
+    })
 }
 
 #[tauri::command]
@@ -499,6 +554,111 @@ async fn purge_audit_logs(
         .map_err(String::from)
 }
 
+#[tauri::command]
+fn get_tcc_diagnostics(state: tauri::State<'_, SharedHostState>) -> TccDiagnosticsSnapshot {
+    state.tcc.snapshot()
+}
+
+#[tauri::command]
+fn open_tcc_settings_pane(
+    state: tauri::State<'_, SharedHostState>,
+    pane: TccSettingsPane,
+) -> Result<(), String> {
+    state.tcc.open_settings_pane(pane)
+}
+
+#[tauri::command]
+async fn request_tcc_permission(
+    state: tauri::State<'_, SharedHostState>,
+    pane: TccSettingsPane,
+) -> Result<TccDiagnosticsSnapshot, String> {
+    let tcc = state.tcc.clone();
+    tauri::async_runtime::spawn_blocking(move || tcc.request_permission(pane))
+        .await
+        .map_err(|err| format!("TCC permission request task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn get_shortcuts_pack_status(
+    state: tauri::State<'_, SharedHostState>,
+) -> Result<ShortcutsPackStatus, String> {
+    let shortcuts = state.shortcuts.clone();
+    tauri::async_runtime::spawn_blocking(move || shortcuts.pack_status())
+        .await
+        .map_err(|err| format!("Shortcuts Pack status task failed: {err}"))
+}
+
+#[tauri::command]
+async fn install_shortcuts_pack(
+    state: tauri::State<'_, SharedHostState>,
+    names: Option<Vec<String>>,
+    include_installed: Option<bool>,
+) -> Result<ShortcutsPackInstallResult, String> {
+    let shortcuts = state.shortcuts.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        shortcuts
+            .install_pack(names.as_deref(), include_installed.unwrap_or(false))
+            .map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| format!("Shortcuts Pack installer task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn validate_byok_credentials(
+    state: tauri::State<'_, SharedHostState>,
+) -> Result<CredentialValidationSnapshot, String> {
+    let settings = state.settings.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        validate_configured_credentials(&settings, &CurlCredentialProbeClient)
+    })
+    .await
+    .map_err(|err| format!("BYOK credential validation task failed: {err}"))?
+}
+
+#[tauri::command]
+fn get_onboarding_settings(
+    state: tauri::State<'_, SharedHostState>,
+) -> Result<OnboardingSettingsSnapshot, String> {
+    state.settings.get_onboarding_settings().map_err(String::from)
+}
+
+#[tauri::command]
+fn set_screen_privacy_acknowledged(
+    state: tauri::State<'_, SharedHostState>,
+    acknowledged: bool,
+) -> Result<OnboardingSettingsSnapshot, String> {
+    state
+        .settings
+        .set_screen_privacy_acknowledged(acknowledged)
+        .map_err(String::from)
+}
+
+#[tauri::command]
+fn complete_onboarding(
+    state: tauri::State<'_, SharedHostState>,
+    screen_privacy_acknowledged: bool,
+    credentials_validated: bool,
+) -> Result<OnboardingSettingsSnapshot, String> {
+    state
+        .settings
+        .complete_onboarding(screen_privacy_acknowledged, credentials_validated)
+        .map_err(String::from)
+}
+
+#[tauri::command]
+fn open_onboarding_window(state: tauri::State<'_, SharedHostState>) -> Result<(), String> {
+    crate::tray::open_onboarding_window(&state.app_handle).map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn close_onboarding_window(state: tauri::State<'_, SharedHostState>) -> Result<(), String> {
+    if let Some(window) = state.app_handle.get_webview_window("onboarding") {
+        window.close().map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -520,7 +680,18 @@ pub fn run() {
             get_memory_settings,
             update_memory_settings,
             query_audit_logs,
-            purge_audit_logs
+            purge_audit_logs,
+            get_tcc_diagnostics,
+            open_tcc_settings_pane,
+            request_tcc_permission,
+            get_shortcuts_pack_status,
+            install_shortcuts_pack,
+            validate_byok_credentials,
+            get_onboarding_settings,
+            set_screen_privacy_acknowledged,
+            complete_onboarding,
+            open_onboarding_window,
+            close_onboarding_window
         ])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
@@ -662,10 +833,30 @@ pub fn run() {
                 }
             };
 
+            let initial_reauth = settings
+                .is_screen_recording_reauth_required()
+                .unwrap_or(false);
+            let reauth_settings = settings.clone();
+            crate::settings::tcc::init_screen_recording_reauth_persistence(
+                initial_reauth,
+                Arc::new(move |required| {
+                    let _ = reauth_settings.set_screen_recording_reauth_required(required);
+                }),
+            );
+            let tcc: Arc<dyn TccDiagnosticsAdapter> = Arc::new(MacOsTccDiagnosticsAdapter::system());
+            let shortcuts: Arc<dyn ShortcutsAdapter> = Arc::new(MacOsShortcutsAdapter);
+            let show_onboarding_on_launch = settings
+                .get_onboarding_settings()
+                .map(|s| !s.onboarding_completed)
+                .unwrap_or(true);
+
             app.manage(SharedHostState {
                 app_handle: app.handle().clone(),
+                config_dir,
                 host: host.clone(),
                 settings,
+                tcc,
+                shortcuts,
                 voice: Mutex::new(voice_pipeline),
                 safety: Mutex::new(Some(SafetyRuntimeGuards {
                     kill_switch_watcher,
@@ -675,6 +866,12 @@ pub fn run() {
                 })),
             });
             setup_tray(app, host.clone())?;
+            if show_onboarding_on_launch {
+                // Keep HUD WKWebView destroyed in Standby (ADR-0006); open only the Onboarding window on first launch.
+                if let Err(err) = crate::tray::open_onboarding_window(app.handle()) {
+                    eprintln!("ULTRON failed to open first-run Onboarding wizard: {err}");
+                }
+            }
 
             let host_for_ttl = host;
             tauri::async_runtime::spawn(async move {

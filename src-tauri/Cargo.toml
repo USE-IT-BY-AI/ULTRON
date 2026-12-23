@@ -32,6 +32,7 @@ kaldi-fbank = "0.3.0"
 enigo = { version = "0.6.1", default-features = false }
 global-hotkey = "0.11.0"
 trash = "5.4"
+tauri-plugin-updater = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation-sys = "0.8"

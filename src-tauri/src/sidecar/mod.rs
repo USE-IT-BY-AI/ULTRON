@@ -208,6 +208,58 @@ struct ReadyEvent {
     port: u16,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredSidecarPaths {
+    pub sidecar_dir: PathBuf,
+    pub python_bin: PathBuf,
+    pub python_home: Option<PathBuf>,
+    pub voices_dir: Option<PathBuf>,
+}
+
+fn find_bundled_python(contents_dir: &std::path::Path) -> Option<(PathBuf, PathBuf)> {
+    // Per ADR-0007 and Apple bundle rules, all Python Mach-O binaries & native extensions
+    // live outside Contents/Resources/ inside Python.framework/Versions/3.12/.
+    let home = contents_dir.join("Frameworks/Python.framework/Versions/3.12");
+    for bin in [home.join("Python"), home.join("bin/python3.12")] {
+        if bin.is_file() {
+            return Some((home, bin));
+        }
+    }
+    None
+}
+
+fn find_bundled_sidecar_dir(contents_dir: &std::path::Path) -> Option<PathBuf> {
+    let candidates = [
+        contents_dir.join("Resources/sidecar"),
+        contents_dir.join("Resources/_up_/sidecar"),
+    ];
+    candidates
+        .into_iter()
+        .find(|dir| dir.join("app/main.py").is_file())
+}
+
+pub fn configure_sidecar_python_cmd(
+    cmd: &mut Command,
+    python_home: Option<&std::path::Path>,
+    voices_dir: Option<&std::path::Path>,
+) {
+    // Never emit .pyc files inside a signed .app bundle, load user site-packages,
+    // or fetch remote LiteLLM model cost maps (ADR-0005 offline / zero-telemetry discipline).
+    cmd.env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("PYTHONNOUSERSITE", "1")
+        .env("LITELLM_LOCAL_MODEL_COST_MAP", "True");
+    if let Some(home) = python_home {
+        if std::env::var_os("PYTHONHOME").is_none() {
+            cmd.env("PYTHONHOME", home);
+        }
+    }
+    if let Some(voices) = voices_dir {
+        if std::env::var_os("ULTRON_PIPER_VOICES_DIR").is_none() {
+            cmd.env("ULTRON_PIPER_VOICES_DIR", voices);
+        }
+    }
+}
+
 pub struct PythonSidecarLauncher {
     explicit: Option<(PathBuf, PathBuf)>,
     memory_db_path: Option<PathBuf>,
@@ -233,37 +285,99 @@ impl PythonSidecarLauncher {
         self
     }
 
-    pub fn discover_paths() -> Result<(PathBuf, PathBuf), SidecarError> {
-        if let (Ok(dir), Ok(bin)) = (
-            std::env::var("ULTRON_SIDECAR_DIR"),
-            std::env::var("ULTRON_PYTHON_BIN"),
+    pub fn discover_full_paths_from(
+        env_dir: Option<&str>,
+        env_bin: Option<&str>,
+        exe_path: Option<&std::path::Path>,
+        repo_sidecar_dir: Option<&std::path::Path>,
+        cwd_sidecar_dir: Option<&std::path::Path>,
+    ) -> Result<DiscoveredSidecarPaths, SidecarError> {
+        if let (Some(dir), Some(bin)) = (
+            env_dir.map(str::trim).filter(|s| !s.is_empty()),
+            env_bin.map(str::trim).filter(|s| !s.is_empty()),
         ) {
-            return Ok((PathBuf::from(dir), PathBuf::from(bin)));
+            return Ok(DiscoveredSidecarPaths {
+                sidecar_dir: PathBuf::from(dir),
+                python_bin: PathBuf::from(bin),
+                python_home: None,
+                voices_dir: None,
+            });
         }
 
-        let candidates = [
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .map(|p| p.join("sidecar"))
-                .unwrap_or_default(),
-            std::env::current_dir()
-                .map(|p| p.join("sidecar"))
-                .unwrap_or_default(),
-        ];
+        if let Some(exe) = exe_path {
+            if let Some(macos_dir) = exe.parent() {
+                if macos_dir.file_name().and_then(|n| n.to_str()) == Some("MacOS") {
+                    if let Some(contents_dir) = macos_dir.parent() {
+                        let bundled_py = find_bundled_python(contents_dir);
+                        let bundled_sidecar = find_bundled_sidecar_dir(contents_dir);
+                        let voices_dir = Some(contents_dir.join("Resources/voices"))
+                            .filter(|p| p.is_dir());
+                        if let (Some((home, bin)), Some(sidecar_dir)) =
+                            (bundled_py.as_ref(), bundled_sidecar.as_ref())
+                        {
+                            return Ok(DiscoveredSidecarPaths {
+                                sidecar_dir: sidecar_dir.clone(),
+                                python_bin: bin.clone(),
+                                python_home: Some(home.clone()),
+                                voices_dir,
+                            });
+                        }
+                        if bundled_sidecar.is_some() && bundled_py.is_none() {
+                            return Err(SidecarError::Discovery(
+                                "bundled .app sidecar found without Contents/Helpers/python or Contents/Frameworks/Python.framework runtime"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
 
-        for dir in candidates {
+        for dir in [repo_sidecar_dir, cwd_sidecar_dir].into_iter().flatten() {
             let venv_python = dir.join(".venv/bin/python");
             if venv_python.exists() {
-                return Ok((dir, venv_python));
+                return Ok(DiscoveredSidecarPaths {
+                    sidecar_dir: dir.to_path_buf(),
+                    python_bin: venv_python,
+                    python_home: None,
+                    voices_dir: None,
+                });
             }
             if dir.join("app/main.py").exists() {
-                return Ok((dir, PathBuf::from("python3")));
+                return Ok(DiscoveredSidecarPaths {
+                    sidecar_dir: dir.to_path_buf(),
+                    python_bin: PathBuf::from("python3"),
+                    python_home: None,
+                    voices_dir: None,
+                });
             }
         }
 
         Err(SidecarError::Discovery(
             "could not locate Python sidecar directory".to_string(),
         ))
+    }
+
+    pub fn discover_full_paths() -> Result<DiscoveredSidecarPaths, SidecarError> {
+        let env_dir = std::env::var("ULTRON_SIDECAR_DIR").ok();
+        let env_bin = std::env::var("ULTRON_PYTHON_BIN").ok();
+        let exe_path = std::env::current_exe().ok();
+        let repo_sidecar = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .map(|p| p.join("sidecar"));
+        let cwd_sidecar = std::env::current_dir().ok().map(|p| p.join("sidecar"));
+        Self::discover_full_paths_from(
+            env_dir.as_deref(),
+            env_bin.as_deref(),
+            exe_path.as_deref(),
+            repo_sidecar.as_deref(),
+            cwd_sidecar.as_deref(),
+        )
+    }
+
+    pub fn discover_paths() -> Result<(PathBuf, PathBuf), SidecarError> {
+        let discovered = Self::discover_full_paths()?;
+        Ok((discovered.sidecar_dir, discovered.python_bin))
     }
 
     pub fn discover() -> Result<Self, SidecarError> {
@@ -342,15 +456,25 @@ impl Drop for PythonSidecarProcess {
 
 impl SidecarLauncher for PythonSidecarLauncher {
     fn spawn(&self, token: &str) -> Result<Box<dyn SidecarProcess>, SidecarError> {
-        let (sidecar_dir, python_bin) = match &self.explicit {
-            Some((dir, bin)) => (dir.clone(), bin.clone()),
-            None => Self::discover_paths()?,
+        let discovered = match &self.explicit {
+            Some((dir, bin)) => DiscoveredSidecarPaths {
+                sidecar_dir: dir.clone(),
+                python_bin: bin.clone(),
+                python_home: None,
+                voices_dir: None,
+            },
+            None => Self::discover_full_paths()?,
         };
 
-        let mut cmd = Command::new(&python_bin);
+        let mut cmd = Command::new(&discovered.python_bin);
         cmd.args(["-m", "app.main", "--port", "0"])
-            .current_dir(&sidecar_dir)
+            .current_dir(&discovered.sidecar_dir)
             .env("ULTRON_IPC_TOKEN", token);
+        configure_sidecar_python_cmd(
+            &mut cmd,
+            discovered.python_home.as_deref(),
+            discovered.voices_dir.as_deref(),
+        );
         if let Some(db_path) = &self.memory_db_path {
             cmd.env("ULTRON_MEMORY_DB_PATH", db_path);
         }
@@ -579,5 +703,54 @@ mod tests {
         let launcher = Arc::new(PythonSidecarLauncher::lazy());
         let mut manager = SidecarManager::new(launcher, Arc::new(FakeClock::new()));
         assert!(!manager.is_running());
+    }
+
+    #[test]
+    fn discovers_bundled_app_python_outside_resources_and_rejects_resources_python() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("ultron-bundle-disc-{}-{nanos}", std::process::id()));
+        let contents = root.join("ULTRON.app/Contents");
+        let exe = contents.join("MacOS/ultron");
+        let sidecar_dir = contents.join("Resources/sidecar");
+        let voices_dir = contents.join("Resources/voices");
+        let bad_py = contents.join("Resources/python/bin/python3.12");
+
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        std::fs::create_dir_all(sidecar_dir.join("app")).unwrap();
+        std::fs::write(sidecar_dir.join("app/main.py"), b"").unwrap();
+        std::fs::create_dir_all(&voices_dir).unwrap();
+        std::fs::create_dir_all(bad_py.parent().unwrap()).unwrap();
+        std::fs::write(&bad_py, b"").unwrap();
+
+        // Must refuse to fall back to Contents/Resources/python or system python3.
+        assert!(matches!(
+            PythonSidecarLauncher::discover_full_paths_from(None, None, Some(&exe), None, None),
+            Err(SidecarError::Discovery(_))
+        ));
+
+        // Once placed inside Contents/Frameworks/Python.framework/Versions/3.12/, discovery succeeds.
+        let fw_home = contents.join("Frameworks/Python.framework/Versions/3.12");
+        let fw_py = fw_home.join("Python");
+        std::fs::create_dir_all(&fw_home).unwrap();
+        std::fs::write(&fw_py, b"").unwrap();
+
+        let found = PythonSidecarLauncher::discover_full_paths_from(
+            None,
+            None,
+            Some(&exe),
+            None,
+            None,
+        )
+        .expect("should discover bundled Python.framework runtime");
+        assert_eq!(found.sidecar_dir, sidecar_dir);
+        assert_eq!(found.python_bin, fw_py);
+        assert_eq!(found.python_home.as_deref(), Some(fw_home.as_path()));
+        assert_eq!(found.voices_dir.as_deref(), Some(voices_dir.as_path()));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -14,6 +14,11 @@ import type {
   TtsConfig,
   VoiceprintSnapshot,
 } from "./model.ts";
+import type {
+  PrivacySettingsSnapshot,
+  ScrubbedCrashReport,
+  UpdateStatusSnapshot,
+} from "./updatesModel.ts";
 
 export type SettingsInvokeFn = <T = unknown>(
   command: string,
@@ -36,7 +41,14 @@ export type SettingsCommandName =
   | "get_memory_settings"
   | "update_memory_settings"
   | "query_audit_logs"
-  | "purge_audit_logs";
+  | "purge_audit_logs"
+  | "get_update_status"
+  | "check_for_updates"
+  | "install_approved_update"
+  | "dismiss_update"
+  | "get_privacy_settings"
+  | "update_privacy_settings"
+  | "preview_scrubbed_crash_report";
 
 export interface SettingsClient {
   getSettings(): Promise<ByokSettingsSnapshot>;
@@ -67,4 +79,16 @@ export interface SettingsClient {
   ): Promise<MemorySettingsSnapshot>;
   queryAuditLogs(query?: AuditLogQuery): Promise<AuditLogPage>;
   purgeAuditLogs(request: AuditPurgeRequest): Promise<AuditPurgeResult>;
+  getUpdateStatus(): Promise<UpdateStatusSnapshot>;
+  checkForUpdates(): Promise<UpdateStatusSnapshot>;
+  installApprovedUpdate(
+    version: string,
+    approved: boolean
+  ): Promise<UpdateStatusSnapshot>;
+  dismissUpdate(): Promise<UpdateStatusSnapshot>;
+  getPrivacySettings(): Promise<PrivacySettingsSnapshot>;
+  updatePrivacySettings(
+    crashReportingEnabled: boolean
+  ): Promise<PrivacySettingsSnapshot>;
+  previewScrubbedCrashReport(): Promise<ScrubbedCrashReport>;
 }

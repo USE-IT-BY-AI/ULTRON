@@ -20,6 +20,11 @@ import {
   createAuditWorkspaceController,
 } from "../audit.ts";
 import { createSettingsClient } from "../bridge.ts";
+import {
+  createDefaultPrivacySettingsSnapshot,
+  createDefaultUpdateStatusSnapshot,
+  createUpdatesPrivacyController,
+} from "../updates.ts";
 
 function assertEqual<T>(actual: T, expected: T, message: string): void {
   if (actual !== expected) {
@@ -798,5 +803,134 @@ export async function runSettingsTests(): Promise<void> {
   assertTrue(
     bridgeRejected,
     "bridge rejects invalid safety settings before invoking backend"
+  );
+
+  // Updates & Opt-In Crash Reporting (ADR-0005): Owner approval + zero default telemetry
+  const defaultUpdate = createDefaultUpdateStatusSnapshot();
+  assertEqual(defaultUpdate.auto_install_enabled, false, "auto install off");
+  assertEqual(defaultUpdate.state, "idle", "initial update state idle");
+
+  const defaultPrivacy = createDefaultPrivacySettingsSnapshot();
+  assertEqual(
+    defaultPrivacy.crash_reporting_enabled,
+    false,
+    "crash reporting defaults off"
+  );
+  assertEqual(
+    defaultPrivacy.default_telemetry_enabled,
+    false,
+    "default telemetry always off"
+  );
+
+  const updateCalls: Array<{ cmd: string; args?: Record<string, unknown> }> =
+    [];
+  const updateClient = createSettingsClient(
+    async <T>(cmd: string, args?: Record<string, unknown>) => {
+      updateCalls.push({ cmd, args });
+      if (cmd === "check_for_updates") {
+        return {
+          state: "available",
+          current_version: "0.1.0",
+          available_update: {
+            version: "0.2.0",
+            current_version: "0.1.0",
+            body: "Signed update notes",
+            pub_date: "2026-12-23T00:00:00Z",
+          },
+          message: "v0.2.0 available",
+          restart_required: false,
+          auto_install_enabled: true, // backend coercion must stay false
+        } as T;
+      }
+      if (cmd === "install_approved_update") {
+        return {
+          state: "installed",
+          current_version: "0.1.0",
+          available_update: {
+            version: args?.version,
+            current_version: "0.1.0",
+          },
+          message: "Installed",
+          restart_required: true,
+          auto_install_enabled: false,
+        } as T;
+      }
+      if (cmd === "update_privacy_settings") {
+        return {
+          crash_reporting_enabled: args?.crashReportingEnabled,
+          default_telemetry_enabled: true, // sanitizer must force false
+        } as T;
+      }
+      if (cmd === "preview_scrubbed_crash_report") {
+        return {
+          app_version: "0.1.0",
+          os_version: "macos",
+          arch: "aarch64",
+          component: "os_tools",
+          error_kind: "sample_preview",
+          message: "Failed to open [REDACTED_PATH]",
+          backtrace_frames: ["ultron_lib::host::run"],
+          timestamp_utc_hour: "2026-12-23T09:00Z",
+          stripped_fields: ["command_text", "screen_content", "file_paths"],
+        } as T;
+      }
+      return defaultUpdate as T;
+    }
+  );
+
+  const available = await updateClient.checkForUpdates();
+  assertEqual(available.state, "available", "update check returns available");
+  assertEqual(
+    available.auto_install_enabled,
+    false,
+    "sanitizer keeps auto_install_enabled false"
+  );
+  assertEqual(updateCalls.length, 1, "check never triggers install");
+
+  let refusedUnapproved = false;
+  try {
+    await updateClient.installApprovedUpdate("0.2.0", false);
+  } catch {
+    refusedUnapproved = true;
+  }
+  assertTrue(refusedUnapproved, "bridge refuses unapproved update install");
+  assertEqual(updateCalls.length, 1, "unapproved install does not call IPC");
+
+  const installed = await updateClient.installApprovedUpdate("0.2.0", true);
+  assertEqual(installed.state, "installed", "approved update installs");
+  assertEqual(installed.restart_required, true, "installed sets restart flag");
+
+  const optedIn = await updateClient.updatePrivacySettings(true);
+  assertEqual(optedIn.crash_reporting_enabled, true, "opt-in persists");
+  assertEqual(
+    optedIn.default_telemetry_enabled,
+    false,
+    "default telemetry remains forced false"
+  );
+
+  const preview = await updateClient.previewScrubbedCrashReport();
+  assertEqual(preview.component, "os_tools", "preview returns component");
+  assertTrue(
+    preview.stripped_fields.includes("command_text"),
+    "preview declares stripped fields"
+  );
+
+  const controller = createUpdatesPrivacyController(updateClient);
+  await controller.hydrate();
+  const checked = await controller.checkForUpdates();
+  assertEqual(checked.state.update.state, "available", "controller checks");
+  const dismissed = await controller.dismissUpdate();
+  assertEqual(dismissed.state.update.state, "idle", "controller dismisses");
+  const toggled = await controller.setCrashReporting(true);
+  assertEqual(
+    toggled.state.privacy.crash_reporting_enabled,
+    true,
+    "controller toggles opt-in crash reporting"
+  );
+  const previewed = await controller.previewCrashReport();
+  assertEqual(
+    previewed.state.previewReport?.component,
+    "os_tools",
+    "controller loads scrubbed preview"
   );
 }

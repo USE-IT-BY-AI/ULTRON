@@ -29,6 +29,7 @@ pub(crate) fn tray_menu_item_ids(state: UltronState) -> Vec<(&'static str, &'sta
     let (_, pause_text) = tray_labels(state);
     vec![
         ("audit_log", "View Audit Log"),
+        ("check_updates", "Check for Updates…"),
         ("settings", "Settings…"),
         ("pause", pause_text),
         ("quit", "Quit ULTRON"),
@@ -164,6 +165,9 @@ pub fn setup_tray(app: &tauri::App, host: Arc<UltronHost>) -> tauri::Result<()> 
             "audit_log" => {
                 let _ = open_settings_window(app, Some("audit-log"));
             }
+            "check_updates" => {
+                let _ = open_settings_window(app, Some("updates"));
+            }
             "settings" => {
                 let _ = open_settings_window(app, None);
             }
@@ -193,12 +197,16 @@ mod tests {
         let items = tray_menu_item_ids(UltronState::Standby);
         let ids: Vec<&str> = items.iter().map(|(id, _)| *id).collect();
         assert!(!ids.iter().any(|id| id.starts_with("test_")));
-        assert_eq!(ids, vec!["audit_log", "settings", "pause", "quit"]);
+        assert_eq!(
+            ids,
+            vec!["audit_log", "check_updates", "settings", "pause", "quit"]
+        );
         assert_eq!(items[0].1, "View Audit Log");
-        assert_eq!(items[2].1, "Pause Listening");
+        assert_eq!(items[1].1, "Check for Updates…");
+        assert_eq!(items[3].1, "Pause Listening");
 
         let paused_items = tray_menu_item_ids(UltronState::Paused);
-        assert_eq!(paused_items[2].1, "Resume Listening");
+        assert_eq!(paused_items[3].1, "Resume Listening");
     }
 
     #[test]

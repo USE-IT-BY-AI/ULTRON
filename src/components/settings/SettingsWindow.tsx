@@ -27,6 +27,12 @@ import {
 } from "../../packages/settings/index.ts";
 import { createSettingsClient } from "../../packages/settings/bridge.ts";
 import {
+  createDefaultPrivacySettingsSnapshot,
+  createDefaultUpdateStatusSnapshot,
+  createUpdatesPrivacyController,
+  type UpdatesPrivacyState,
+} from "../../packages/settings/updates.ts";
+import {
   createDefaultShortcutsPackStatus,
   createDefaultTccDiagnostics,
   type ShortcutsPackStatus,
@@ -40,6 +46,10 @@ import {
   ShortcutsPackPanel,
   TccDiagnosticsPanel,
 } from "./DiagnosticsSections.tsx";
+import {
+  PrivacyTelemetrySection,
+  UpdatesSection,
+} from "./UpdatesAndPrivacySections.tsx";
 
 export function SettingsWindow() {
   const client = useMemo(
@@ -92,15 +102,28 @@ export function SettingsWindow() {
   const [shortcuts, setShortcuts] = useState<ShortcutsPackStatus>(
     createDefaultShortcutsPackStatus
   );
+  const updatesController = useMemo(
+    () => createUpdatesPrivacyController(client),
+    [client]
+  );
+  const [updatesPrivacy, setUpdatesPrivacy] = useState<UpdatesPrivacyState>(
+    () => ({
+      update: createDefaultUpdateStatusSnapshot(),
+      privacy: createDefaultPrivacySettingsSnapshot(),
+      previewReport: null,
+    })
+  );
   const [enrolling, setEnrolling] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const auditLogRef = useRef<HTMLDivElement | null>(null);
-  const pendingAuditScrollRef = useRef(false);
+  const updatesRef = useRef<HTMLDivElement | null>(null);
+  const pendingSectionRef = useRef<"audit-log" | "updates" | null>(null);
 
-  const scrollToAuditLog = () => {
-    auditLogRef.current?.scrollIntoView({
+  const scrollToSection = (section: "audit-log" | "updates") => {
+    const ref = section === "updates" ? updatesRef : auditLogRef;
+    ref.current?.scrollIntoView({
       behavior: "smooth",
       block: "start",
     });
@@ -110,22 +133,26 @@ export function SettingsWindow() {
     const win = window as Window & {
       __ULTRON_INITIAL_SETTINGS_SECTION__?: string;
     };
+    const querySection = new URLSearchParams(window.location.search).get(
+      "section"
+    );
     const requestedInitial =
       win.__ULTRON_INITIAL_SETTINGS_SECTION__ ??
-      (window.location.hash === "#audit-log" ||
-      new URLSearchParams(window.location.search).get("section") === "audit-log"
+      (window.location.hash === "#audit-log" || querySection === "audit-log"
         ? "audit-log"
-        : null);
-    if (requestedInitial === "audit-log") {
+        : window.location.hash === "#updates" || querySection === "updates"
+          ? "updates"
+          : null);
+    if (requestedInitial === "audit-log" || requestedInitial === "updates") {
       delete win.__ULTRON_INITIAL_SETTINGS_SECTION__;
-      pendingAuditScrollRef.current = true;
-      requestAnimationFrame(scrollToAuditLog);
+      pendingSectionRef.current = requestedInitial;
+      requestAnimationFrame(() => scrollToSection(requestedInitial));
     }
 
     let unlisten: (() => void) | undefined;
     void listen<string>("settings:navigate", (event) => {
-      if (event.payload === "audit-log") {
-        scrollToAuditLog();
+      if (event.payload === "audit-log" || event.payload === "updates") {
+        scrollToSection(event.payload);
       }
     })
       .then((fn) => {
@@ -146,22 +173,29 @@ export function SettingsWindow() {
     let active = true;
     void (async () => {
       try {
-        const [loaded, loadedVp, loadedSafety, loadedTcc, loadedShortcuts] =
-          await Promise.all([
-            client.getSettings(),
-            client
-              .getVoiceprintStatus()
-              .catch(() => createDefaultVoiceprintSnapshot()),
-            client
-              .getSafetySettings()
-              .catch(() => createDefaultSafetySettingsSnapshot()),
-            onboardingClient
-              .getTccDiagnostics()
-              .catch(() => createDefaultTccDiagnostics()),
-            onboardingClient
-              .getShortcutsPackStatus()
-              .catch(() => createDefaultShortcutsPackStatus()),
-          ]);
+        const [
+          loaded,
+          loadedVp,
+          loadedSafety,
+          loadedTcc,
+          loadedShortcuts,
+          loadedUpdatesPrivacy,
+        ] = await Promise.all([
+          client.getSettings(),
+          client
+            .getVoiceprintStatus()
+            .catch(() => createDefaultVoiceprintSnapshot()),
+          client
+            .getSafetySettings()
+            .catch(() => createDefaultSafetySettingsSnapshot()),
+          onboardingClient
+            .getTccDiagnostics()
+            .catch(() => createDefaultTccDiagnostics()),
+          onboardingClient
+            .getShortcutsPackStatus()
+            .catch(() => createDefaultShortcutsPackStatus()),
+          updatesController.hydrate(),
+        ]);
         if (!active) {
           return;
         }
@@ -176,11 +210,14 @@ export function SettingsWindow() {
         setStandardThresholdDraft(loadedSafety.standard_threshold);
         setStrictThresholdDraft(loadedSafety.strict_threshold);
         setKillSwitchHotkeyDraft(loadedSafety.kill_switch_hotkey);
+        setStepLimitDraft(loadedSafety.computer_use_step_limit);
         setTcc(loadedTcc);
         setShortcuts(loadedShortcuts);
-        if (pendingAuditScrollRef.current) {
-          pendingAuditScrollRef.current = false;
-          requestAnimationFrame(scrollToAuditLog);
+        setUpdatesPrivacy(loadedUpdatesPrivacy);
+        if (pendingSectionRef.current) {
+          const target = pendingSectionRef.current;
+          pendingSectionRef.current = null;
+          requestAnimationFrame(() => scrollToSection(target));
         }
       } catch (err) {
         if (active) {
@@ -1076,6 +1113,64 @@ export function SettingsWindow() {
             }
           />
         </section>
+
+        <div ref={updatesRef}>
+          <UpdatesSection
+            status={updatesPrivacy.update}
+            busy={busy}
+            onCheck={() =>
+              void runBusyAction(async () => {
+                const { state, feedback } =
+                  await updatesController.checkForUpdates();
+                setUpdatesPrivacy(state);
+                setStatusMessage(feedback.statusMessage);
+                setErrorMessage(feedback.errorMessage);
+              })
+            }
+            onApproveInstall={(version) =>
+              void runBusyAction(async () => {
+                const { state, feedback } =
+                  await updatesController.approveAndInstall(version);
+                setUpdatesPrivacy(state);
+                setStatusMessage(feedback.statusMessage);
+                setErrorMessage(feedback.errorMessage);
+              })
+            }
+            onDismiss={() =>
+              void runBusyAction(async () => {
+                const { state, feedback } =
+                  await updatesController.dismissUpdate();
+                setUpdatesPrivacy(state);
+                setStatusMessage(feedback.statusMessage);
+                setErrorMessage(feedback.errorMessage);
+              })
+            }
+          />
+        </div>
+
+        <PrivacyTelemetrySection
+          privacy={updatesPrivacy.privacy}
+          previewReport={updatesPrivacy.previewReport}
+          busy={busy}
+          onToggleCrashReporting={(enabled) =>
+            void runBusyAction(async () => {
+              const { state, feedback } =
+                await updatesController.setCrashReporting(enabled);
+              setUpdatesPrivacy(state);
+              setStatusMessage(feedback.statusMessage);
+              setErrorMessage(feedback.errorMessage);
+            })
+          }
+          onPreviewReport={() =>
+            void runBusyAction(async () => {
+              const { state, feedback } =
+                await updatesController.previewCrashReport();
+              setUpdatesPrivacy(state);
+              setStatusMessage(feedback.statusMessage);
+              setErrorMessage(feedback.errorMessage);
+            })
+          }
+        />
 
         <div id="audit-log" ref={auditLogRef}>
           <AuditLogSection

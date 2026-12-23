@@ -238,6 +238,17 @@ impl OsToolRequest {
         let tool_lower = self.tool_name.trim().to_lowercase();
         let is_computer_use = tool_lower.is_empty() || tool_lower == "computer_use";
         if is_computer_use {
+            let op_lower = self
+                .effective_operation()
+                .unwrap_or_default()
+                .to_lowercase();
+            if crate::safety::confirmation::is_safe_computer_use_op(&op_lower) {
+                return SensitiveActionTarget::Tool {
+                    name: "computer_use".to_string(),
+                    operation: Some(op_lower),
+                    target_summary: String::new(),
+                };
+            }
             if let Some(element_label) = &self.element_label {
                 return SensitiveActionTarget::ComputerUseClick {
                     element_label: element_label.clone(),
@@ -298,7 +309,9 @@ fn sanitize_json_for_summary(val: &serde_json::Value) -> serde_json::Value {
                         | "authorization"
                         | "audio_base64"
                         | "screenshot_base64"
+                        | "png_base64"
                         | "image_base64"
+                        | "image"
                         | "screenshot"
                         | "raw_audio"
                 ) {
@@ -357,6 +370,8 @@ pub struct OsToolResponse {
     pub candidates: Vec<OsToolCandidate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -376,6 +391,7 @@ pub enum IpcOutbound {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         capabilities: Option<IpcCapabilities>,
         session_timeout_seconds: u64,
+        computer_use_step_limit: u32,
     },
     #[serde(rename = "command.execute")]
     CommandExecute { id: String, text: String },

@@ -428,6 +428,7 @@ fn update_safety_settings(
         return Err(err);
     }
 
+    let _ = state.host.sync_settings_if_connected();
     Ok(saved)
 }
 
@@ -731,6 +732,9 @@ mod tests {
             category: crate::safety::CategoryLock::FileDeletion,
             touch_id_required: false,
             timeout_ms: 15_000,
+            prompt_kind: None,
+            confirm_label: None,
+            cancel_label: None,
         };
 
         let quick = ProcessConfirmationAnnouncer::new(|_| {

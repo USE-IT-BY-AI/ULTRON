@@ -15,6 +15,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect, status
 import uvicorn
 
 from app.brain.llm_client import BrainError, RuntimeLlmConfig, ToolCallStep, pick_top_candidate
+from app.computer_use.agent import ComputerUseAgent, DEFAULT_STEP_LIMIT, normalize_step_limit
 from app.memory.messages import (
     format_chosen_reply_prefix,
     format_chosen_step_summary,
@@ -40,6 +41,7 @@ from app.speech.pipeline import SpeechPipeline
 app = FastAPI(title="ULTRON Sidecar", version="0.1.0")
 _router = HybridRouter()
 _speech = SpeechPipeline()
+_computer_use = ComputerUseAgent()
 
 
 def _extract_bearer_token(websocket: WebSocket) -> str | None:
@@ -152,6 +154,7 @@ class _WsSession:
         self._pending_tool_requests: dict[str, asyncio.Future[dict[str, object]]] = {}
         self._os_tool_bridge_enabled = False
         self._session_timeout_seconds = float(DEFAULT_SESSION_TIMEOUT_SECONDS)
+        self._computer_use_step_limit = DEFAULT_STEP_LIMIT
         self._runtime_config = RuntimeLlmConfig()
         self._speech_config = RuntimeSpeechConfig()
         self._memory = MEMORY_RUNTIME.resolve_current()
@@ -170,6 +173,11 @@ class _WsSession:
             self._session_timeout_seconds = _parse_positive_timeout(
                 payload.get("session_timeout_seconds"),
                 self._session_timeout_seconds,
+            )
+        if "computer_use_step_limit" in payload:
+            self._computer_use_step_limit = normalize_step_limit(
+                payload.get("computer_use_step_limit"),
+                self._computer_use_step_limit,
             )
         memory_cfg = payload.get("memory")
         if isinstance(memory_cfg, dict) and "session_timeout_seconds" in memory_cfg:
@@ -369,6 +377,26 @@ class _WsSession:
                     self._current_command.tool_tier or 0, step.tool_tier
                 )
             args = dict(step.tool_arguments)
+            if step.tool_name == "computer_use":
+                goal = str(args.get("goal") or command_text or label).strip()
+                app_name = str(args.get("app_name")).strip() if args.get("app_name") else None
+
+                def _record_cu_step(text_step: str) -> None:
+                    completed_steps.append(text_step)
+                    if self._current_command is not None:
+                        self._current_command.completed_steps.append(text_step)
+
+                return await _computer_use.run(
+                    cmd_id=f"{cmd_id}-step-{index}",
+                    goal=goal,
+                    app_name=app_name,
+                    language=outcome.language,
+                    config=self._runtime_config,
+                    step_limit=self._computer_use_step_limit,
+                    request_os_tool=self._request_os_tool,
+                    send_state=self.send_state,
+                    on_step_completed=_record_cu_step,
+                )
             tool_req_payload = self._build_os_tool_payload(
                 f"{cmd_id}-step-{index}",
                 step.tool_name,

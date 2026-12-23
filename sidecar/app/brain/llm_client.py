@@ -193,12 +193,14 @@ def resolve_litellm_model(provider: str, model: str) -> str:
     return clean_model if clean_model.startswith(prefix) else f"{prefix}{clean_model}"
 
 
-def _validate_fast_slot(slot: RuntimeSlotConfig | None) -> tuple[str, str]:
+def validate_llm_slot(
+    slot: RuntimeSlotConfig | None, *, slot_label: str = "Fast/Router"
+) -> tuple[str, str]:
     if slot is None or not slot.model or slot.provider not in SUPPORTED_PROVIDERS:
-        raise BrainError("not_configured", "Fast/Router slot is not configured.")
+        raise BrainError("not_configured", f"{slot_label} slot is not configured.")
 
     if slot.base_url is not None and not is_valid_http_url(slot.base_url):
-        raise BrainError("not_configured", "Invalid base URL for Fast/Router slot.")
+        raise BrainError("not_configured", f"Invalid base URL for {slot_label} slot.")
 
     if slot.provider == "custom" and not slot.base_url:
         raise BrainError(
@@ -214,7 +216,7 @@ def _validate_fast_slot(slot: RuntimeSlotConfig | None) -> tuple[str, str]:
     return resolve_litellm_model(slot.provider, slot.model), effective_key
 
 
-def _classify_exception(exc: Exception, api_key: str | None) -> BrainError:
+def classify_exception(exc: Exception, api_key: str | None) -> BrainError:
     status_code = getattr(exc, "status_code", None)
     exc_name = type(exc).__name__
     detail = sanitize_secret(str(exc), api_key)
@@ -347,7 +349,7 @@ class BrainClient:
         pending_clarification: PendingClarification | None = None,
     ) -> RouterDecision:
         slot = config.fast_router if config is not None else None
-        litellm_model, effective_key = _validate_fast_slot(slot)
+        litellm_model, effective_key = validate_llm_slot(slot, slot_label="Fast/Router")
 
         # Lazy import preserves zero-LiteLLM startup and Fast-Path execution.
         import litellm
@@ -377,7 +379,7 @@ class BrainClient:
         try:
             response = await litellm.acompletion(**kwargs)
         except Exception as exc:
-            raise _classify_exception(exc, effective_key) from exc
+            raise classify_exception(exc, effective_key) from exc
 
         choices = getattr(response, "choices", None) or []
         if not choices:

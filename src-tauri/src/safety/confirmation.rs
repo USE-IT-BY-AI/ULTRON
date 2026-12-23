@@ -456,6 +456,13 @@ fn is_safe_message_op(op_lower: &str) -> bool {
     )
 }
 
+pub fn is_safe_computer_use_op(op: &str) -> bool {
+    matches!(
+        op,
+        "get_ax_tree" | "capture_screen" | "scroll" | "wait" | "confirm_step_limit"
+    )
+}
+
 fn is_return_key(key: &str) -> bool {
     matches!(
         key.trim().to_lowercase().as_str(),
@@ -1367,6 +1374,9 @@ pub fn classify_action_risk(target: &SensitiveActionTarget) -> ActionRisk {
                     }
                 }
                 "computer_use" => {
+                    if is_safe_computer_use_op(&op) {
+                        return ActionRisk::Safe;
+                    }
                     let combined = format!("{op} {}", target_summary.to_lowercase());
                     if let Some((category, reason)) = classify_keywords(&combined) {
                         ActionRisk::Sensitive {
@@ -1473,6 +1483,35 @@ pub fn classify_spoken_confirmation_intent(transcript: &str) -> SpokenConfirmati
         return SpokenConfirmationIntent::Confirm;
     }
     SpokenConfirmationIntent::Ambiguous
+}
+
+/// Extends spoken confirmation phrases strictly for Step Limit pause/resume prompts so
+/// words like "continue" or "أكمل" never accidentally approve destructive Confirmation Gates.
+pub fn classify_spoken_step_limit_intent(transcript: &str) -> SpokenConfirmationIntent {
+    match classify_spoken_confirmation_intent(transcript) {
+        SpokenConfirmationIntent::Ambiguous => {
+            let lowered = format!(" {} ", transcript.trim().to_lowercase());
+            let step_limit_terms = [
+                "continue",
+                "keep going",
+                "resume",
+                "أكمل",
+                "اكمل",
+                "كمل",
+                "استمر",
+                "متابعة",
+            ];
+            if step_limit_terms
+                .iter()
+                .any(|t| lowered.contains(&format!(" {t} ")) || transcript.trim().eq_ignore_ascii_case(t))
+            {
+                SpokenConfirmationIntent::Confirm
+            } else {
+                SpokenConfirmationIntent::Ambiguous
+            }
+        }
+        other => other,
+    }
 }
 
 pub const DEFAULT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(15);
@@ -1598,6 +1637,13 @@ pub enum ConfirmationChannel {
     PhysicalConfirmHotkey,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ConfirmationPromptMeta {
+    prompt_kind: Option<String>,
+    confirm_label: Option<String>,
+    cancel_label: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingConfirmation {
     pub action_id: String,
@@ -1606,6 +1652,12 @@ pub struct PendingConfirmation {
     pub reason: String,
     pub touch_id_required: bool,
     pub timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1734,6 +1786,57 @@ impl ConfirmationGateEngine {
             };
         }
 
+        self.wait_for_owner_decision(
+            category,
+            reason,
+            action_label,
+            touch_id_enabled,
+            ConfirmationPromptMeta::default(),
+            on_pending,
+        )
+    }
+
+    pub fn await_step_limit_decision(
+        &self,
+        action_label: &str,
+        reason: &str,
+        additional_steps: u32,
+        ar: bool,
+        on_pending: impl FnOnce(&PendingConfirmation),
+    ) -> GateOutcome {
+        let confirm_label = if ar {
+            format!("متابعة (+{additional_steps})")
+        } else {
+            format!("Continue (+{additional_steps})")
+        };
+        let cancel_label = if ar {
+            "إيقاف".to_string()
+        } else {
+            "Stop".to_string()
+        };
+        self.wait_for_owner_decision(
+            CategoryLock::ComputerUseSensitive,
+            reason.to_string(),
+            action_label,
+            false,
+            ConfirmationPromptMeta {
+                prompt_kind: Some("step_limit".to_string()),
+                confirm_label: Some(confirm_label),
+                cancel_label: Some(cancel_label),
+            },
+            on_pending,
+        )
+    }
+
+    fn wait_for_owner_decision(
+        &self,
+        category: CategoryLock,
+        reason: String,
+        action_label: &str,
+        touch_id_enabled: bool,
+        meta: ConfirmationPromptMeta,
+        on_pending: impl FnOnce(&PendingConfirmation),
+    ) -> GateOutcome {
         let action_id = format!("confirm-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
         let info = PendingConfirmation {
             action_id: action_id.clone(),
@@ -1742,6 +1845,9 @@ impl ConfirmationGateEngine {
             reason,
             touch_id_required: touch_id_enabled,
             timeout_ms: self.timeout.as_millis().min(u128::from(u64::MAX)) as u64,
+            prompt_kind: meta.prompt_kind,
+            confirm_label: meta.confirm_label,
+            cancel_label: meta.cancel_label,
         };
 
         let deadline = Instant::now() + self.timeout;

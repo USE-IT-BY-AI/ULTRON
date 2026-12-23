@@ -147,6 +147,9 @@ export function SettingsWindow() {
   const [killSwitchHotkeyDraft, setKillSwitchHotkeyDraft] = useState(
     safetySettings.kill_switch_hotkey
   );
+  const [stepLimitDraft, setStepLimitDraft] = useState(
+    safetySettings.computer_use_step_limit
+  );
   const [enrolling, setEnrolling] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -289,6 +292,7 @@ export function SettingsWindow() {
     setStandardThresholdDraft(next.standard_threshold);
     setStrictThresholdDraft(next.strict_threshold);
     setKillSwitchHotkeyDraft(next.kill_switch_hotkey);
+    setStepLimitDraft(next.computer_use_step_limit);
   };
 
   const saveSafetySettings = (
@@ -331,8 +335,9 @@ export function SettingsWindow() {
         standard_threshold: standardThresholdDraft,
         strict_threshold: strictThresholdDraft,
         kill_switch_hotkey: killSwitchHotkeyDraft,
+        computer_use_step_limit: stepLimitDraft,
       },
-      "Saved custom sensitive keywords, Voiceprint thresholds, and Kill Switch hotkey.",
+      "Saved custom sensitive keywords, Voiceprint thresholds, Kill Switch hotkey, and Computer Use Step Limit.",
       true
     );
   };
@@ -952,7 +957,7 @@ export function SettingsWindow() {
                 />
               </label>
 
-              <div className="grid gap-3 sm:grid-cols-3">
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                 <label className="flex flex-col gap-1 text-zinc-300">
                   <span>
                     Standard Threshold ({standardThresholdDraft.toFixed(2)})
@@ -999,6 +1004,22 @@ export function SettingsWindow() {
                       setKillSwitchHotkeyDraft(event.target.value)
                     }
                     placeholder="Cmd+Shift+Escape"
+                    className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-400"
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1 text-zinc-300">
+                  <span>Computer Use Step Limit</span>
+                  <input
+                    type="number"
+                    min={5}
+                    max={100}
+                    step={1}
+                    disabled={busy}
+                    value={stepLimitDraft}
+                    onChange={(event) =>
+                      setStepLimitDraft(Number(event.target.value))
+                    }
                     className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-400"
                   />
                 </label>

@@ -622,6 +622,11 @@ export async function runSettingsTests(): Promise<void> {
     "Cmd+Shift+Escape",
     "default kill switch hotkey"
   );
+  assertEqual(
+    defaultSafety.computer_use_step_limit,
+    25,
+    "default computer use step limit"
+  );
 
   const validSafety = validateSafetySettingsConfig({
     ...defaultSafety,
@@ -686,6 +691,30 @@ export async function runSettingsTests(): Promise<void> {
     false,
     "rejects control characters in custom sensitive keywords"
   );
+  assertEqual(
+    validateSafetySettingsConfig({
+      ...defaultSafety,
+      computer_use_step_limit: 4,
+    }).valid,
+    false,
+    "rejects step limit below 5"
+  );
+  assertEqual(
+    validateSafetySettingsConfig({
+      ...defaultSafety,
+      computer_use_step_limit: 101,
+    }).valid,
+    false,
+    "rejects step limit above 100"
+  );
+  assertEqual(
+    validateSafetySettingsConfig({
+      ...defaultSafety,
+      computer_use_step_limit: 40,
+    }).normalized?.computer_use_step_limit,
+    40,
+    "accepts valid step limit"
+  );
 
   // Sanitization falls back cleanly when persisted fields are invalid or legacy
   const fallbackClient = createSettingsClient(
@@ -724,6 +753,11 @@ export async function runSettingsTests(): Promise<void> {
     sanitizedSafety.kill_switch_hotkey,
     "Cmd+Shift+Escape",
     "resets invalid hotkey on sanitize"
+  );
+  assertEqual(
+    sanitizedSafety.computer_use_step_limit,
+    25,
+    "defaults missing/invalid step limit to 25 on sanitize"
   );
 
   const bridgeCalls: Array<{ cmd: string; args?: Record<string, unknown> }> =

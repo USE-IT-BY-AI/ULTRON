@@ -562,6 +562,9 @@ export const MAX_VOICEPRINT_THRESHOLD = 0.95;
 export const DEFAULT_STANDARD_THRESHOLD = 0.6;
 export const DEFAULT_STRICT_THRESHOLD = 0.75;
 export const DEFAULT_KILL_SWITCH_HOTKEY = "Cmd+Shift+Escape";
+export const MIN_COMPUTER_USE_STEP_LIMIT = 5;
+export const MAX_COMPUTER_USE_STEP_LIMIT = 100;
+export const DEFAULT_COMPUTER_USE_STEP_LIMIT = 25;
 
 export interface SafetySettingsSnapshot {
   readonly category_locks: CategoryLocksSnapshot;
@@ -570,6 +573,7 @@ export interface SafetySettingsSnapshot {
   readonly standard_threshold: number;
   readonly strict_threshold: number;
   readonly kill_switch_hotkey: string;
+  readonly computer_use_step_limit: number;
 }
 
 export interface SafetyValidationResult {
@@ -714,6 +718,21 @@ export function validateSafetySettings(
     }
   }
 
+  const rawStepLimit = Number(
+    safety.computer_use_step_limit ?? DEFAULT_COMPUTER_USE_STEP_LIMIT
+  );
+  if (
+    !Number.isInteger(rawStepLimit) ||
+    rawStepLimit < MIN_COMPUTER_USE_STEP_LIMIT ||
+    rawStepLimit > MAX_COMPUTER_USE_STEP_LIMIT
+  ) {
+    return {
+      valid: false,
+      error: `Computer Use Step Limit must be an integer between ${MIN_COMPUTER_USE_STEP_LIMIT} and ${MAX_COMPUTER_USE_STEP_LIMIT}.`,
+      normalized: null,
+    };
+  }
+
   return {
     valid: true,
     error: null,
@@ -737,6 +756,7 @@ export function validateSafetySettings(
       standard_threshold: Math.round(standard * 100) / 100,
       strict_threshold: Math.round(strict * 100) / 100,
       kill_switch_hotkey: hotkey,
+      computer_use_step_limit: rawStepLimit,
     },
   };
 }
@@ -785,6 +805,7 @@ export function buildDefaultSafetySettingsSnapshot(): SafetySettingsSnapshot {
     standard_threshold: DEFAULT_STANDARD_THRESHOLD,
     strict_threshold: DEFAULT_STRICT_THRESHOLD,
     kill_switch_hotkey: DEFAULT_KILL_SWITCH_HOTKEY,
+    computer_use_step_limit: DEFAULT_COMPUTER_USE_STEP_LIMIT,
   };
 }
 
@@ -818,6 +839,11 @@ export function sanitizeSafetySettingsSnapshot(
     typeof obj.kill_switch_hotkey === "string"
       ? normalizeKillSwitchHotkey(obj.kill_switch_hotkey)
       : null;
+  const rawStepLimit = Number(obj.computer_use_step_limit);
+  const validStepLimit =
+    Number.isInteger(rawStepLimit) &&
+    rawStepLimit >= MIN_COMPUTER_USE_STEP_LIMIT &&
+    rawStepLimit <= MAX_COMPUTER_USE_STEP_LIMIT;
 
   return {
     category_locks: {
@@ -837,5 +863,8 @@ export function sanitizeSafetySettingsSnapshot(
       ? Math.round(rawStrict * 100) / 100
       : defaults.strict_threshold,
     kill_switch_hotkey: rawHotkey ?? defaults.kill_switch_hotkey,
+    computer_use_step_limit: validStepLimit
+      ? rawStepLimit
+      : defaults.computer_use_step_limit,
   };
 }

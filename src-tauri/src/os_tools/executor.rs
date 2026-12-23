@@ -1,4 +1,8 @@
 use super::apps::{AppManagerAdapter, LaunchAppOptions, MacOsAppManager};
+use super::ax_tree::{
+    resolve_ax_element_center, resolve_screenshot_coords_to_quartz, AxTreeAdapter,
+    AxTreeSnapshot, MacOsAxTreeAdapter, ScreenCaptureMetadata, MAX_AX_DEPTH, MAX_AX_ELEMENTS,
+};
 use super::browser::{
     validate_http_url, BrowserAdapter, BrowserKind, MacOsBrowserAdapter, SearchEngine,
 };
@@ -33,17 +37,18 @@ use super::windows::{
     WindowTarget,
 };
 use super::{
-    run_checked_command, MainThreadRunner, ModifierKey, OsAction, OsExecutor, OsToolError,
-    SimulatedKey,
+    run_checked_command, MainThreadRunner, ModifierKey, MouseButton, OsAction, OsExecutor,
+    OsToolError, SimulatedKey,
 };
 use crate::host::{
     AmbiguousToolPayload, PreparedSensitiveTarget, ToolExecutionOutcome, ToolExecutor,
 };
 use crate::ipc::{OsToolCandidate, OsToolRequest};
+use crate::safety::SensitiveActionTarget;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 pub trait UrlOpenerAdapter: Send + Sync {
@@ -76,6 +81,9 @@ pub struct NativeOsToolExecutor {
     shortcuts: Arc<dyn ShortcutsAdapter>,
     browser: Arc<dyn BrowserAdapter>,
     domain11: Arc<dyn Domain11Adapter>,
+    ax_tree: Arc<dyn AxTreeAdapter>,
+    last_ax_snapshot: Mutex<Option<AxTreeSnapshot>>,
+    last_capture_meta: Mutex<Option<ScreenCaptureMetadata>>,
 }
 
 impl NativeOsToolExecutor {
@@ -104,6 +112,9 @@ impl NativeOsToolExecutor {
             has_custom_url_opener: false,
             browser: Arc::new(MacOsBrowserAdapter),
             domain11: Arc::new(MacOsDomain11Adapter::new(shortcuts.clone())),
+            ax_tree: Arc::new(MacOsAxTreeAdapter::new(None)),
+            last_ax_snapshot: Mutex::new(None),
+            last_capture_meta: Mutex::new(None),
             shortcuts,
         }
     }
@@ -153,6 +164,11 @@ impl NativeOsToolExecutor {
         self
     }
 
+    pub fn with_ax_tree(mut self, ax_tree: Arc<dyn AxTreeAdapter>) -> Self {
+        self.ax_tree = ax_tree;
+        self
+    }
+
     #[cfg(test)]
     pub fn with_url_opener(mut self, url_opener: Arc<dyn UrlOpenerAdapter>) -> Self {
         self.url_opener = url_opener;
@@ -178,6 +194,7 @@ impl NativeOsToolExecutor {
             Arc::new(MacOsSecureInputGuard::new(main_thread.clone())),
         )
         .with_shortcuts(shortcuts.clone())
+        .with_ax_tree(Arc::new(MacOsAxTreeAdapter::new(main_thread.clone())))
         .with_system(Arc::new(
             MacOsSystemSettingsAdapter::new(main_thread).with_shortcuts(shortcuts),
         ))
@@ -474,10 +491,10 @@ impl NativeOsToolExecutor {
                 OsToolError::InvalidInput("key or text is required for send_keystroke".to_string())
             })?;
         let mapped = match key_str.to_lowercase().as_str() {
-            "return" | "enter" => SimulatedKey::Return,
+            "return" | "enter" | "kp_enter" | "\r" | "\n" => SimulatedKey::Return,
             "escape" | "esc" => SimulatedKey::Escape,
             "tab" => SimulatedKey::Tab,
-            "space" => SimulatedKey::Space,
+            "space" | "spacebar" => SimulatedKey::Space,
             _ => {
                 let mut chars = key_str.chars();
                 match (chars.next(), chars.next()) {
@@ -2362,6 +2379,214 @@ impl NativeOsToolExecutor {
         ))
     }
 
+    fn resolve_click_quartz_coords(
+        &self,
+        args: Option<&Value>,
+    ) -> Result<(i32, i32, Option<super::ax_tree::AxElementNode>), OsToolError> {
+        if let Some(element_id) = Self::arg_str(args, "element_id") {
+            let guard = self
+                .last_ax_snapshot
+                .lock()
+                .map_err(|_| OsToolError::Execution("AX snapshot lock poisoned".to_string()))?;
+            let snapshot = guard.as_ref().ok_or_else(|| {
+                OsToolError::InvalidInput(
+                    "no AX tree snapshot captured yet; call get_ax_tree before clicking by element_id"
+                        .to_string(),
+                )
+            })?;
+            let (cx, cy, node) = resolve_ax_element_center(snapshot, element_id)?;
+            return Ok((cx, cy, Some(node)));
+        }
+
+        let raw_x = Self::arg_f64(args, "x").ok_or_else(|| {
+            OsToolError::InvalidInput(
+                "computer_use click requires element_id or (x, y) coordinates".to_string(),
+            )
+        })?;
+        let raw_y = Self::arg_f64(args, "y").ok_or_else(|| {
+            OsToolError::InvalidInput(
+                "computer_use click requires element_id or (x, y) coordinates".to_string(),
+            )
+        })?;
+        let coord_space = Self::arg_str(args, "coordinate_space")
+            .unwrap_or("screenshot_px")
+            .to_lowercase();
+        let (gx, gy) = if coord_space == "quartz_pt" {
+            if !raw_x.is_finite() || !raw_y.is_finite() {
+                return Err(OsToolError::InvalidInput(
+                    "quartz coordinates must be finite numbers".to_string(),
+                ));
+            }
+            (raw_x.round() as i32, raw_y.round() as i32)
+        } else {
+            let guard = self
+                .last_capture_meta
+                .lock()
+                .map_err(|_| OsToolError::Execution("capture metadata lock poisoned".to_string()))?;
+            let meta = guard.as_ref().ok_or_else(|| {
+                OsToolError::InvalidInput(
+                    "no screenshot metadata available; call capture_screen before screenshot_px click"
+                        .to_string(),
+                )
+            })?;
+            resolve_screenshot_coords_to_quartz(raw_x, raw_y, meta)?
+        };
+        Ok((gx, gy, None))
+    }
+
+    fn handle_computer_use_outcome(
+        &self,
+        req: &OsToolRequest,
+        ar: bool,
+    ) -> Result<ToolExecutionOutcome, OsToolError> {
+        let args = req.arguments.as_ref();
+        let op = req.effective_operation().unwrap_or_default().to_lowercase();
+        match op.as_str() {
+            "get_ax_tree" => {
+                let max_depth = Self::arg_u32(args, "max_depth")
+                    .map(|v| v as usize)
+                    .unwrap_or(MAX_AX_DEPTH);
+                let max_elements = Self::arg_u32(args, "max_elements")
+                    .map(|v| v as usize)
+                    .unwrap_or(MAX_AX_ELEMENTS);
+                let snap = self
+                    .ax_tree
+                    .extract_frontmost_ax_tree(max_depth, max_elements)?;
+                let count = snap.elements.len();
+                let data = serde_json::to_value(&snap).map_err(|e| {
+                    OsToolError::Execution(format!("failed to serialize AX snapshot: {e}"))
+                })?;
+                if let Ok(mut guard) = self.last_ax_snapshot.lock() {
+                    *guard = Some(snap);
+                }
+                let summary = replies::msg(
+                    ar,
+                    format!("Captured AX tree ({count} elements)."),
+                    format!("تم التقاط شجرة عناصر الواجهة ({count} عنصر)."),
+                );
+                Ok(ToolExecutionOutcome::ExecutedWithData { summary, data })
+            }
+            "capture_screen" => {
+                let frame = self.ax_tree.capture_screen_for_computer_use(ar)?;
+                let meta = frame.metadata.clone();
+                let data = serde_json::to_value(&frame).map_err(|e| {
+                    OsToolError::Execution(format!("failed to serialize screenshot frame: {e}"))
+                })?;
+                if let Ok(mut guard) = self.last_capture_meta.lock() {
+                    *guard = Some(meta.clone());
+                }
+                let summary = replies::msg(
+                    ar,
+                    format!(
+                        "Captured screen ({}x{} px @ {:.1}x).",
+                        meta.pixel_width, meta.pixel_height, meta.backing_scale_factor
+                    ),
+                    format!(
+                        "تم التقاط الشاشة ({}×{} بكسل @ {:.1}x).",
+                        meta.pixel_width, meta.pixel_height, meta.backing_scale_factor
+                    ),
+                );
+                Ok(ToolExecutionOutcome::ExecutedWithData { summary, data })
+            }
+            "click" | "press" => {
+                let executor = self.os_executor.as_ref().ok_or_else(|| {
+                    OsToolError::Execution("OS input executor is unavailable".to_string())
+                })?;
+                let (gx, gy, resolved_node) = self.resolve_click_quartz_coords(args)?;
+                let button = match Self::arg_str(args, "button")
+                    .unwrap_or("left")
+                    .to_lowercase()
+                    .as_str()
+                {
+                    "right" => MouseButton::Right,
+                    "middle" => MouseButton::Middle,
+                    _ => MouseButton::Left,
+                };
+                executor.execute_sequence(vec![
+                    OsAction::MoveMouseAbs { x: gx, y: gy },
+                    OsAction::Click(button),
+                ])?;
+                let target_desc = resolved_node
+                    .map(|n| format!("'{}' ({})", n.label, n.element_id))
+                    .or_else(|| {
+                        req.element_label
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| format!("'{s}'"))
+                    })
+                    .unwrap_or_else(|| format!("({gx}, {gy})"));
+                Ok(ToolExecutionOutcome::Executed(replies::msg(
+                    ar,
+                    format!("Clicked {target_desc} at ({gx}, {gy})."),
+                    format!("تم النقر على {target_desc} عند ({gx}, {gy})."),
+                )))
+            }
+            "type" | "type_text" => {
+                let text = req
+                    .text
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| args.and_then(|a| a.get("text")).and_then(|v| v.as_str()))
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput(
+                            "text is required for computer_use type".to_string(),
+                        )
+                    })?;
+                let mut typed_req = req.clone();
+                typed_req.text = Some(text.to_string());
+                self.execute_keystroke_via_os_executor(&typed_req, ar)
+                    .map(ToolExecutionOutcome::Executed)
+            }
+            "hotkey" | "keystroke" | "press_key" => {
+                let key = req
+                    .key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| Self::arg_str(args, "key"))
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput(
+                            "key is required for computer_use hotkey".to_string(),
+                        )
+                    })?;
+                let mut key_req = req.clone();
+                key_req.text = None;
+                key_req.key = Some(key.to_string());
+                self.execute_keystroke_via_os_executor(&key_req, ar)
+                    .map(ToolExecutionOutcome::Executed)
+            }
+            "scroll" => {
+                let executor = self.os_executor.as_ref().ok_or_else(|| {
+                    OsToolError::Execution("OS input executor is unavailable".to_string())
+                })?;
+                let dx = Self::arg_i32(args, "dx").unwrap_or(0).clamp(-2000, 2000);
+                let dy = Self::arg_i32(args, "dy").unwrap_or(0).clamp(-2000, 2000);
+                executor.execute_sequence(vec![OsAction::Scroll { dx, dy }])?;
+                Ok(ToolExecutionOutcome::Executed(replies::msg(
+                    ar,
+                    format!("Scrolled by ({dx}, {dy})."),
+                    format!("تم التمرير بمقدار ({dx}، {dy})."),
+                )))
+            }
+            "wait" => {
+                let executor = self.os_executor.as_ref().ok_or_else(|| {
+                    OsToolError::Execution("OS input executor is unavailable".to_string())
+                })?;
+                let ms = Self::arg_u32(args, "ms").unwrap_or(500).min(10_000) as u64;
+                executor.execute_sequence(vec![OsAction::WaitMs(ms)])?;
+                Ok(ToolExecutionOutcome::Executed(replies::msg(
+                    ar,
+                    format!("Waited {ms} ms."),
+                    format!("تم الانتظار لمدة {ms} مللي ثانية."),
+                )))
+            }
+            other => Err(OsToolError::InvalidInput(format!(
+                "unsupported computer_use operation '{other}'"
+            ))),
+        }
+    }
+
     fn handle_send_message_outcome(
         &self,
         req: &OsToolRequest,
@@ -2737,6 +2962,128 @@ fn score_file_candidates(matches: &[String], query: &str) -> Vec<OsToolCandidate
 }
 
 impl ToolExecutor for NativeOsToolExecutor {
+    fn resolve_action_target(
+        &self,
+        request: &OsToolRequest,
+    ) -> Result<Option<SensitiveActionTarget>, String> {
+        if !request.tool_name.trim().eq_ignore_ascii_case("computer_use") {
+            return Ok(None);
+        }
+        let op = request
+            .effective_operation()
+            .unwrap_or_default()
+            .to_lowercase();
+        let args = request.arguments.as_ref();
+        match op.as_str() {
+            "click" | "press" => {
+                let (gx, gy, resolved_node) = self
+                    .resolve_click_quartz_coords(args)
+                    .map_err(|e| e.to_string())?;
+                let inspected = match resolved_node {
+                    Some(node) => Some(node),
+                    None => self.ax_tree.hit_test_element(f64::from(gx), f64::from(gy)).ok().flatten(),
+                };
+                let req_label = request
+                    .element_label
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("");
+                let (element_label, element_role) = if let Some(node) = inspected {
+                    let combined_label = if !node.label.trim().is_empty()
+                        && !req_label.is_empty()
+                        && !node.label.eq_ignore_ascii_case(req_label)
+                    {
+                        format!("{} {req_label}", node.label)
+                    } else if !node.label.trim().is_empty() {
+                        node.label
+                    } else {
+                        req_label.to_string()
+                    };
+                    (combined_label, node.role)
+                } else {
+                    (
+                        req_label.to_string(),
+                        request
+                            .element_role
+                            .clone()
+                            .unwrap_or_else(|| "AXUnknown".to_string()),
+                    )
+                };
+                Ok(Some(SensitiveActionTarget::ComputerUseClick {
+                    element_label,
+                    element_role,
+                }))
+            }
+            "hotkey" | "keystroke" | "press_key" => {
+                let key = request
+                    .key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| Self::arg_str(args, "key"))
+                    .unwrap_or("")
+                    .to_string();
+                let modifiers = if !request.modifiers.is_empty() {
+                    request.modifiers.clone()
+                } else {
+                    Self::arg_str_list(args, "modifiers")
+                };
+                let snapshot_focused = self
+                    .last_ax_snapshot
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| s.focused_text_input))
+                    .unwrap_or(false);
+                let live_focused = self
+                    .ax_tree
+                    .focused_element()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|el| el.is_text_input);
+                // Fail closed: any true signal marks a text input as focused.
+                let text_input_focused =
+                    request.text_input_focused || snapshot_focused || live_focused;
+                Ok(Some(SensitiveActionTarget::ComputerUseKeystroke {
+                    key,
+                    modifiers,
+                    text_input_focused,
+                }))
+            }
+            "type" | "type_text" => {
+                let text = request
+                    .text
+                    .as_deref()
+                    .or_else(|| args.and_then(|a| a.get("text")).and_then(|v| v.as_str()))
+                    .unwrap_or("")
+                    .to_string();
+                // Embedded newlines in `type` submit forms/messages just like pressing Return.
+                if text.contains('\n') || text.contains('\r') {
+                    let snapshot_focused = self
+                        .last_ax_snapshot
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|s| s.focused_text_input))
+                        .unwrap_or(false);
+                    let live_focused = self
+                        .ax_tree
+                        .focused_element()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|el| el.is_text_input);
+                    let text_input_focused =
+                        request.text_input_focused || snapshot_focused || live_focused;
+                    return Ok(Some(SensitiveActionTarget::ComputerUseKeystroke {
+                        key: "return".to_string(),
+                        modifiers: Vec::new(),
+                        text_input_focused,
+                    }));
+                }
+                Ok(Some(SensitiveActionTarget::ComputerUseTypeText { text }))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn prepare_sensitive_target(
         &self,
         request: &OsToolRequest,
@@ -2895,6 +3242,7 @@ impl ToolExecutor for NativeOsToolExecutor {
             "control_home" => self
                 .handle_control_home(request, ar)
                 .map(ToolExecutionOutcome::Executed),
+            "computer_use" => self.handle_computer_use_outcome(request, ar),
             other => Err(OsToolError::InvalidInput(format!(
                 "tool '{other}' is not handled by native OS executor"
             ))),
@@ -2905,6 +3253,7 @@ impl ToolExecutor for NativeOsToolExecutor {
     fn execute(&self, request: &OsToolRequest) -> Result<String, String> {
         match self.execute_outcome(request)? {
             ToolExecutionOutcome::Executed(summary) => Ok(summary),
+            ToolExecutionOutcome::ExecutedWithData { summary, .. } => Ok(summary),
             ToolExecutionOutcome::Ambiguous(ambiguous) => Err(ambiguous.summary),
         }
     }
@@ -5310,5 +5659,313 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(focus_err_ar.contains("ULTRON Focus") && focus_err_ar.contains("ULTRON Shortcuts Pack"));
+    }
+
+    #[test]
+    fn issue25_computer_use_ax_grounding_privacy_gating_and_override_execution() {
+        use crate::os_tools::ax_tree::{
+            AxElementNode, AxTreeAdapter, AxTreeSnapshot, ScreenCaptureFrame, ScreenCaptureMetadata,
+        };
+        use crate::safety::classify_action_risk;
+        use crate::safety::ActionRisk;
+        use crate::safety::CategoryLock;
+
+        struct FakeAxTree {
+            snapshot: AxTreeSnapshot,
+            frame: Result<ScreenCaptureFrame, OsToolError>,
+            hit: Option<AxElementNode>,
+            focused: Option<AxElementNode>,
+        }
+        impl AxTreeAdapter for FakeAxTree {
+            fn extract_frontmost_ax_tree(&self, _: usize, _: usize) -> Result<AxTreeSnapshot, OsToolError> {
+                Ok(self.snapshot.clone())
+            }
+            fn hit_test_element(&self, _: f64, _: f64) -> Result<Option<AxElementNode>, OsToolError> {
+                Ok(self.hit.clone())
+            }
+            fn focused_element(&self) -> Result<Option<AxElementNode>, OsToolError> {
+                Ok(self.focused.clone())
+            }
+            fn capture_screen_for_computer_use(&self, _: bool) -> Result<ScreenCaptureFrame, OsToolError> {
+                self.frame.clone()
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::<(i64, OsAction)>::new()));
+        struct RecSim(i64, Arc<Mutex<Vec<(i64, OsAction)>>>);
+        impl InputSimulatorAdapter for RecSim {
+            fn session_nonce(&self) -> i64 {
+                self.0
+            }
+            fn perform(&mut self, action: &OsAction) -> Result<(), OsToolError> {
+                self.1.lock().unwrap().push((self.0, action.clone()));
+                Ok(())
+            }
+        }
+        struct RecFactory(Arc<Mutex<Vec<(i64, OsAction)>>>);
+        impl InputSimulatorFactory for RecFactory {
+            fn create(&self, nonce: i64) -> Result<Box<dyn InputSimulatorAdapter>, OsToolError> {
+                Ok(Box::new(RecSim(nonce, self.0.clone())))
+            }
+        }
+
+        let nonce = generate_session_nonce().unwrap();
+        let monitor = Arc::new(PhysicalInputOverrideMonitor::new(
+            nonce,
+            1234,
+            InputOverrideConfig::default(),
+        ));
+        let os_exec = Arc::new(OsExecutor::new(monitor, Arc::new(RecFactory(log.clone()))));
+
+        let send_btn = AxElementNode {
+            element_id: "e1".into(),
+            role: "AXButton".into(),
+            subrole: None,
+            title: Some("إرسال".into()),
+            description: None,
+            label: "إرسال".into(),
+            value: None,
+            enabled: true,
+            focused: false,
+            is_text_input: false,
+            is_secure: false,
+            bounds: ScreenRect {
+                x: 300.0,
+                y: 400.0,
+                width: 100.0,
+                height: 40.0,
+            },
+            depth: 2,
+        };
+        let text_input = AxElementNode {
+            element_id: "e2".into(),
+            role: "AXTextField".into(),
+            subrole: None,
+            title: Some("Message".into()),
+            description: None,
+            label: "Message".into(),
+            value: None,
+            enabled: true,
+            focused: true,
+            is_text_input: true,
+            is_secure: false,
+            bounds: ScreenRect {
+                x: 50.0,
+                y: 400.0,
+                width: 220.0,
+                height: 30.0,
+            },
+            depth: 2,
+        };
+        let fake_ax = Arc::new(FakeAxTree {
+            snapshot: AxTreeSnapshot {
+                snapshot_id: 1,
+                app_name: Some("Mail".into()),
+                bundle_id: Some("com.apple.mail".into()),
+                pid: Some(77),
+                focused_element_id: Some("e2".into()),
+                focused_text_input: true,
+                truncated: false,
+                elements: vec![send_btn.clone(), text_input.clone()],
+            },
+            frame: Ok(ScreenCaptureFrame {
+                png_base64: "iVBORw0KGgo=".into(),
+                mime_type: "image/png".into(),
+                metadata: ScreenCaptureMetadata {
+                    display_id: 2,
+                    display_origin_x: -1440.0,
+                    display_origin_y: 0.0,
+                    logical_width: 1440.0,
+                    logical_height: 900.0,
+                    pixel_width: 2880,
+                    pixel_height: 1800,
+                    backing_scale_factor: 2.0,
+                    frontmost_bundle_id: Some("com.apple.mail".into()),
+                },
+            }),
+            hit: Some(AxElementNode {
+                label: "Pay Now".into(),
+                ..send_btn
+            }),
+            focused: Some(text_input),
+        });
+
+        let exec = NativeOsToolExecutor::new(
+            Arc::new(MockApps::default()),
+            Arc::new(MockWindows::default()),
+            Arc::new(MockFiles::default()),
+            Arc::new(MockUtilities::default()),
+            Some(os_exec),
+            Arc::new(StaticSecureInput(SecureInputState::Clear)),
+        )
+        .with_ax_tree(fake_ax);
+
+        // 1) Capture AX tree + screen metadata via ExecutedWithData
+        let ax_out = exec
+            .execute_outcome(&OsToolRequest {
+                request_id: "cu-ax".into(),
+                tool_name: "computer_use".into(),
+                operation: Some("get_ax_tree".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(matches!(ax_out, ToolExecutionOutcome::ExecutedWithData { ref summary, .. } if summary.contains("2 elements")));
+
+        let cap_out = exec
+            .execute_outcome(&OsToolRequest {
+                request_id: "cu-cap".into(),
+                tool_name: "computer_use".into(),
+                operation: Some("capture_screen".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        match cap_out {
+            ToolExecutionOutcome::ExecutedWithData { summary, data } => {
+                assert!(!summary.contains("iVBORw0KGgo="));
+                assert_eq!(data["png_base64"], "iVBORw0KGgo=");
+            }
+            other => panic!("expected ExecutedWithData, got {other:?}"),
+        }
+
+        // 2) Spoofed empty element_label on element_id click resolves REAL Arabic label from AX tree
+        let target_click = exec
+            .resolve_action_target(&OsToolRequest {
+                request_id: "cu-click-spoof".into(),
+                tool_name: "computer_use".into(),
+                operation: Some("click".into()),
+                element_label: None,
+                arguments: Some(json!({"operation": "click", "element_id": "e1", "x": 10, "y": 10})),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            classify_action_risk(&target_click),
+            ActionRisk::Sensitive {
+                category: CategoryLock::MessagingAndEmail,
+                ..
+            }
+        ));
+
+        // 3) Spoofed text_input_focused: false on Return still detects focused text input via AX
+        let target_return = exec
+            .resolve_action_target(&OsToolRequest {
+                request_id: "cu-ret".into(),
+                tool_name: "computer_use".into(),
+                operation: Some("hotkey".into()),
+                key: Some("return".into()),
+                text_input_focused: false,
+                arguments: Some(json!({"operation": "hotkey", "key": "return"})),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            classify_action_risk(&target_return),
+            ActionRisk::Sensitive {
+                category: CategoryLock::MessagingAndEmail,
+                ..
+            }
+        ));
+
+        // 4) element_id wins over raw (x, y) and lands at 1:1 Quartz center (350, 420)
+        exec.execute_outcome(&OsToolRequest {
+            request_id: "cu-click-id".into(),
+            tool_name: "computer_use".into(),
+            operation: Some("click".into()),
+            arguments: Some(json!({"operation": "click", "element_id": "e1", "x": 999, "y": 999})),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 5) Fallback screenshot_px uses Retina 2x + negative display origin (-1440, 0)
+        let fallback_target = exec
+            .resolve_action_target(&OsToolRequest {
+                request_id: "cu-fb-target".into(),
+                tool_name: "computer_use".into(),
+                operation: Some("click".into()),
+                arguments: Some(json!({"operation": "click", "x": 600, "y": 400, "coordinate_space": "screenshot_px"})),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            classify_action_risk(&fallback_target),
+            ActionRisk::Sensitive {
+                category: CategoryLock::ComputerUseSensitive,
+                ..
+            }
+        ));
+        exec.execute_outcome(&OsToolRequest {
+            request_id: "cu-click-fb".into(),
+            tool_name: "computer_use".into(),
+            operation: Some("click".into()),
+            arguments: Some(json!({"operation": "click", "x": 600, "y": 400, "coordinate_space": "screenshot_px"})),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 6) Embedded newline in `type` escalates to Return-key gate when a text input is focused
+        let newline_target = exec
+            .resolve_action_target(&OsToolRequest {
+                request_id: "cu-type-nl".into(),
+                tool_name: "computer_use".into(),
+                operation: Some("type".into()),
+                text: Some("hello\n".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            classify_action_risk(&newline_target),
+            ActionRisk::Sensitive {
+                category: CategoryLock::MessagingAndEmail,
+                ..
+            }
+        ));
+
+        // 7) -3801 Screen Recording re-authorization surfaces cleanly through executor seam
+        struct ReauthAx;
+        impl AxTreeAdapter for ReauthAx {
+            fn extract_frontmost_ax_tree(&self, _: usize, _: usize) -> Result<AxTreeSnapshot, OsToolError> {
+                unreachable!()
+            }
+            fn hit_test_element(&self, _: f64, _: f64) -> Result<Option<AxElementNode>, OsToolError> {
+                Ok(None)
+            }
+            fn focused_element(&self) -> Result<Option<AxElementNode>, OsToolError> {
+                Ok(None)
+            }
+            fn capture_screen_for_computer_use(&self, ar: bool) -> Result<ScreenCaptureFrame, OsToolError> {
+                Err(OsToolError::PermissionDenied(
+                    crate::os_tools::ax_tree::screen_recording_reauth_message(ar),
+                ))
+            }
+        }
+        let reauth_exec = NativeOsToolExecutor::new(
+            Arc::new(MockApps::default()),
+            Arc::new(MockWindows::default()),
+            Arc::new(MockFiles::default()),
+            Arc::new(MockUtilities::default()),
+            None,
+            Arc::new(StaticSecureInput(SecureInputState::Clear)),
+        )
+        .with_ax_tree(Arc::new(ReauthAx));
+        let reauth_err = reauth_exec
+            .execute_outcome(&OsToolRequest {
+                request_id: "cu-3801".into(),
+                tool_name: "computer_use".into(),
+                operation: Some("capture_screen".into()),
+                language: Some("ar".into()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(reauth_err.contains("-3801") && reauth_err.contains("تسجيل الشاشة"));
+
+        let events = log.lock().unwrap();
+        assert_eq!(events[0], (nonce, OsAction::MoveMouseAbs { x: 350, y: 420 }));
+        assert_eq!(events[1], (nonce, OsAction::Click(MouseButton::Left)));
+        assert_eq!(events[2], (nonce, OsAction::MoveMouseAbs { x: -1140, y: 200 }));
+        assert_eq!(events[3], (nonce, OsAction::Click(MouseButton::Left)));
     }
 }

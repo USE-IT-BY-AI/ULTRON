@@ -1,4 +1,5 @@
 pub mod apps;
+pub mod ax_tree;
 pub mod browser;
 pub mod calendar;
 pub mod communication;

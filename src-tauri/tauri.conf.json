@@ -44,6 +44,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "resources": ["../assets/shortcuts"],
     "macOS": {
       "minimumSystemVersion": "15.0"
     }

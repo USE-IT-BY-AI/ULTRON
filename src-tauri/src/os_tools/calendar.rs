@@ -1,7 +1,6 @@
-use super::{
-    run_checked_command, run_osascript, run_shortcut_with_input, wait_slot_timeout,
-    AsyncResultSlot, OsToolError,
-};
+use super::shortcuts::{MacOsShortcutsAdapter, ShortcutsAdapter};
+use super::{run_osascript, wait_slot_timeout, AsyncResultSlot, OsToolError};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +68,61 @@ pub struct NoteContent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClockOp {
     SetTimer,
+    PauseTimer,
+    ResumeTimer,
+    CancelTimer,
     CreateAlarm,
+    UpdateAlarm,
+    DeleteAlarm,
+    SnoozeAlarm,
+    DismissAlarm,
+    StartStopwatch,
+    StopStopwatch,
+    LapStopwatch,
+    ResetStopwatch,
+}
+
+impl ClockOp {
+    pub fn parse(op: &str) -> Option<Self> {
+        match op.trim().to_lowercase().as_str() {
+            "set_timer" | "start_timer" => Some(Self::SetTimer),
+            "pause_timer" => Some(Self::PauseTimer),
+            "resume_timer" => Some(Self::ResumeTimer),
+            "cancel_timer" | "cancel_timers" | "stop_timer" => Some(Self::CancelTimer),
+            "create_alarm" | "add_alarm" | "set_alarm" => Some(Self::CreateAlarm),
+            "update_alarm" | "toggle_alarm" => Some(Self::UpdateAlarm),
+            "delete_alarm" | "delete_alarms" | "remove_alarm" => Some(Self::DeleteAlarm),
+            "snooze_alarm" => Some(Self::SnoozeAlarm),
+            "dismiss_alarm" => Some(Self::DismissAlarm),
+            "start_stopwatch" => Some(Self::StartStopwatch),
+            "stop_stopwatch" => Some(Self::StopStopwatch),
+            "lap_stopwatch" => Some(Self::LapStopwatch),
+            "reset_stopwatch" => Some(Self::ResetStopwatch),
+            _ => None,
+        }
+    }
+
+    pub fn shortcut_and_verb(self) -> (&'static str, &'static str) {
+        match self {
+            Self::SetTimer => ("ULTRON Timer", "set"),
+            Self::PauseTimer => ("ULTRON Timer", "pause"),
+            Self::ResumeTimer => ("ULTRON Timer", "resume"),
+            Self::CancelTimer => ("ULTRON Timer", "cancel"),
+            Self::CreateAlarm => ("ULTRON Alarm", "create"),
+            Self::UpdateAlarm => ("ULTRON Alarm", "update"),
+            Self::DeleteAlarm => ("ULTRON Alarm", "delete"),
+            Self::SnoozeAlarm => ("ULTRON Alarm", "snooze"),
+            Self::DismissAlarm => ("ULTRON Alarm", "dismiss"),
+            Self::StartStopwatch => ("ULTRON Stopwatch", "start"),
+            Self::StopStopwatch => ("ULTRON Stopwatch", "stop"),
+            Self::LapStopwatch => ("ULTRON Stopwatch", "lap"),
+            Self::ResetStopwatch => ("ULTRON Stopwatch", "reset"),
+        }
+    }
+
+    pub fn requires_value(self) -> bool {
+        matches!(self, Self::SetTimer | Self::CreateAlarm)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +175,15 @@ pub trait CalendarNotesAdapter: Send + Sync {
         label: Option<&str>,
         when_or_seconds: &str,
     ) -> Result<ClockOutcome, OsToolError>;
+    fn execute_clock_op(
+        &self,
+        op: ClockOp,
+        label: Option<&str>,
+        when_or_seconds: Option<&str>,
+        _ar: bool,
+    ) -> Result<ClockOutcome, OsToolError> {
+        self.set_timer_or_alarm(op, label, when_or_seconds.unwrap_or(""))
+    }
 }
 
 fn escape_html(raw: &str) -> String {
@@ -746,10 +808,23 @@ mod eventkit_imp {
     }
 }
 
-#[derive(Default)]
-pub struct MacOsCalendarNotesAdapter;
+pub struct MacOsCalendarNotesAdapter {
+    shortcuts: Arc<dyn ShortcutsAdapter>,
+}
+
+impl Default for MacOsCalendarNotesAdapter {
+    fn default() -> Self {
+        Self {
+            shortcuts: Arc::new(MacOsShortcutsAdapter),
+        }
+    }
+}
 
 impl MacOsCalendarNotesAdapter {
+    pub fn new(shortcuts: Arc<dyn ShortcutsAdapter>) -> Self {
+        Self { shortcuts }
+    }
+
     fn now_epoch() -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1185,27 +1260,40 @@ end run"#;
         label: Option<&str>,
         when_or_seconds: &str,
     ) -> Result<ClockOutcome, OsToolError> {
-        let val = when_or_seconds.trim();
-        if val.is_empty() {
+        self.execute_clock_op(op, label, Some(when_or_seconds), false)
+    }
+
+    fn execute_clock_op(
+        &self,
+        op: ClockOp,
+        label: Option<&str>,
+        when_or_seconds: Option<&str>,
+        ar: bool,
+    ) -> Result<ClockOutcome, OsToolError> {
+        let val = when_or_seconds.unwrap_or("").trim();
+        let lbl = label.unwrap_or("").trim();
+        if op.requires_value() && val.is_empty() {
             return Err(OsToolError::InvalidInput(
                 "duration or alarm time is required".to_string(),
             ));
         }
-        let shortcut_name = match op {
-            ClockOp::SetTimer => "ULTRON Timer",
-            ClockOp::CreateAlarm => "ULTRON Alarm",
+        let (shortcut_name, verb) = op.shortcut_and_verb();
+        let payload = if shortcut_name == "ULTRON Stopwatch" {
+            verb.to_string()
+        } else {
+            format!("{verb}|{lbl}|{val}")
         };
-        let payload = format!("{}|{}", label.unwrap_or("").trim(), val);
-        if run_shortcut_with_input(shortcut_name, &payload).is_ok() {
-            return Ok(ClockOutcome {
-                target: val.to_string(),
-                opened_clock_only: false,
-            });
-        }
-        run_checked_command("/usr/bin/open", &["-a", "Clock"], "open Clock app")?;
+        self.shortcuts.run_pack_shortcut(shortcut_name, &payload, ar)?;
+        let display_target = if !val.is_empty() {
+            val.to_string()
+        } else if !lbl.is_empty() {
+            lbl.to_string()
+        } else {
+            verb.to_string()
+        };
         Ok(ClockOutcome {
-            target: val.to_string(),
-            opened_clock_only: true,
+            target: display_target,
+            opened_clock_only: false,
         })
     }
 }

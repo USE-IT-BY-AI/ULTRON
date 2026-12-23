@@ -1,7 +1,8 @@
+use super::shortcuts::{MacOsShortcutsAdapter, ShortcutsAdapter};
 use super::{
-    dlopen_sym, run_checked_command, run_osascript, run_shortcut_with_input,
-    try_private_with_fallback, FallbackOutcome, OsToolError,
+    dlopen_sym, run_checked_command, try_private_with_fallback, FallbackOutcome, OsToolError,
 };
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyInfo {
@@ -26,6 +27,13 @@ pub trait NetworkAdapter: Send + Sync {
     fn connect_wifi(&self, ssid: &str, password: Option<&str>) -> Result<String, OsToolError>;
     fn bluetooth_status(&self) -> Result<bool, OsToolError>;
     fn toggle_bluetooth(&self, enabled: bool) -> Result<FallbackOutcome<bool>, OsToolError>;
+    fn toggle_bluetooth_localized(
+        &self,
+        enabled: bool,
+        _ar: bool,
+    ) -> Result<FallbackOutcome<bool>, OsToolError> {
+        self.toggle_bluetooth(enabled)
+    }
     fn list_vpn(&self) -> Result<Vec<String>, OsToolError>;
     fn vpn_connect(&self, service_name: &str) -> Result<String, OsToolError>;
     fn vpn_disconnect(&self, service_name: &str) -> Result<String, OsToolError>;
@@ -44,16 +52,23 @@ pub trait NetworkAdapter: Send + Sync {
     fn get_location(&self) -> Result<String, OsToolError>;
     fn switch_location(&self, location: &str) -> Result<String, OsToolError>;
     fn set_airdrop(&self, mode: &str) -> Result<String, OsToolError>;
+    fn set_airdrop_localized(&self, mode: &str, _ar: bool) -> Result<String, OsToolError> {
+        self.set_airdrop(mode)
+    }
     fn speed_test(&self) -> Result<SpeedTestResult, OsToolError>;
 }
 
 pub(crate) trait BluetoothHooks: Send + Sync {
     fn private_set_power(&self, enabled: bool) -> Result<bool, OsToolError>;
     fn public_power_fallback(&self, enabled: bool) -> Result<bool, OsToolError>;
+    fn public_power_fallback_localized(&self, enabled: bool, _ar: bool) -> Result<bool, OsToolError> {
+        self.public_power_fallback(enabled)
+    }
 }
 
-#[derive(Default)]
-struct LiveBluetoothHooks;
+struct LiveBluetoothHooks {
+    shortcuts: Arc<dyn ShortcutsAdapter>,
+}
 
 impl BluetoothHooks for LiveBluetoothHooks {
     fn private_set_power(&self, enabled: bool) -> Result<bool, OsToolError> {
@@ -97,6 +112,10 @@ impl BluetoothHooks for LiveBluetoothHooks {
     }
 
     fn public_power_fallback(&self, enabled: bool) -> Result<bool, OsToolError> {
+        self.public_power_fallback_localized(enabled, false)
+    }
+
+    fn public_power_fallback_localized(&self, enabled: bool, ar: bool) -> Result<bool, OsToolError> {
         let val = if enabled { "1" } else { "0" };
         for bin in ["/opt/homebrew/bin/blueutil", "/usr/local/bin/blueutil"] {
             if std::path::Path::new(bin).exists()
@@ -106,22 +125,27 @@ impl BluetoothHooks for LiveBluetoothHooks {
             }
         }
         let mode = if enabled { "on" } else { "off" };
-        if run_shortcut_with_input("ULTRON Bluetooth", mode).is_ok() {
-            return Ok(enabled);
-        }
-        Err(OsToolError::Execution(
-            "Bluetooth toggle failed; install ULTRON Bluetooth shortcut or blueutil".to_string(),
-        ))
+        self.shortcuts
+            .run_pack_shortcut("ULTRON Bluetooth", mode, ar)?;
+        Ok(enabled)
     }
 }
 
 pub(crate) trait AirDropHooks: Send + Sync {
     fn private_set_airdrop(&self, normalized_mode: &str) -> Result<String, OsToolError>;
     fn public_airdrop_fallback(&self, normalized_mode: &str) -> Result<String, OsToolError>;
+    fn public_airdrop_fallback_localized(
+        &self,
+        normalized_mode: &str,
+        _ar: bool,
+    ) -> Result<String, OsToolError> {
+        self.public_airdrop_fallback(normalized_mode)
+    }
 }
 
-#[derive(Default)]
-struct LiveAirDropHooks;
+struct LiveAirDropHooks {
+    shortcuts: Arc<dyn ShortcutsAdapter>,
+}
 
 impl AirDropHooks for LiveAirDropHooks {
     fn private_set_airdrop(&self, normalized_mode: &str) -> Result<String, OsToolError> {
@@ -141,68 +165,94 @@ impl AirDropHooks for LiveAirDropHooks {
     }
 
     fn public_airdrop_fallback(&self, normalized_mode: &str) -> Result<String, OsToolError> {
-        if run_shortcut_with_input("ULTRON AirDrop", normalized_mode).is_ok() {
-            return Ok(normalized_mode.to_string());
-        }
-        if run_osascript(
-            r#"
-open location "x-apple.systempreferences:com.apple.Sharing-Settings.extension"
-tell application "System Settings" to activate
-"#,
-            &[],
-            "open AirDrop settings via AppleScript",
-        )
-        .is_ok()
-        {
-            return Ok(format!(
-                "{normalized_mode} (opened System Settings AirDrop pane)"
-            ));
-        }
-        Err(OsToolError::Execution(
-            "AirDrop toggle failed; install 'ULTRON AirDrop' shortcut or open System Settings > General > AirDrop & Handoff".to_string(),
-        ))
+        self.public_airdrop_fallback_localized(normalized_mode, false)
+    }
+
+    fn public_airdrop_fallback_localized(
+        &self,
+        normalized_mode: &str,
+        ar: bool,
+    ) -> Result<String, OsToolError> {
+        self.shortcuts
+            .run_pack_shortcut("ULTRON AirDrop", normalized_mode, ar)?;
+        Ok(normalized_mode.to_string())
     }
 }
 
 pub struct MacOsNetworkAdapter {
+    shortcuts: Arc<dyn ShortcutsAdapter>,
     bt_hooks: Box<dyn BluetoothHooks>,
     airdrop_hooks: Box<dyn AirDropHooks>,
 }
 
 impl Default for MacOsNetworkAdapter {
     fn default() -> Self {
+        let shortcuts: Arc<dyn ShortcutsAdapter> = Arc::new(MacOsShortcutsAdapter);
         Self {
-            bt_hooks: Box::new(LiveBluetoothHooks),
-            airdrop_hooks: Box::new(LiveAirDropHooks),
+            bt_hooks: Box::new(LiveBluetoothHooks {
+                shortcuts: shortcuts.clone(),
+            }),
+            airdrop_hooks: Box::new(LiveAirDropHooks {
+                shortcuts: shortcuts.clone(),
+            }),
+            shortcuts,
         }
     }
 }
 
 impl MacOsNetworkAdapter {
+    pub fn with_shortcuts(mut self, shortcuts: Arc<dyn ShortcutsAdapter>) -> Self {
+        self.bt_hooks = Box::new(LiveBluetoothHooks {
+            shortcuts: shortcuts.clone(),
+        });
+        self.airdrop_hooks = Box::new(LiveAirDropHooks {
+            shortcuts: shortcuts.clone(),
+        });
+        self.shortcuts = shortcuts;
+        self
+    }
+
     #[cfg(test)]
     fn with_bt_hooks(bt_hooks: Box<dyn BluetoothHooks>) -> Self {
+        let shortcuts: Arc<dyn ShortcutsAdapter> = Arc::new(MacOsShortcutsAdapter);
         Self {
             bt_hooks,
-            airdrop_hooks: Box::new(LiveAirDropHooks),
+            airdrop_hooks: Box::new(LiveAirDropHooks {
+                shortcuts: shortcuts.clone(),
+            }),
+            shortcuts,
         }
     }
 
     #[cfg(test)]
     fn with_airdrop_hooks(airdrop_hooks: Box<dyn AirDropHooks>) -> Self {
+        let shortcuts: Arc<dyn ShortcutsAdapter> = Arc::new(MacOsShortcutsAdapter);
         Self {
-            bt_hooks: Box::new(LiveBluetoothHooks),
+            bt_hooks: Box::new(LiveBluetoothHooks {
+                shortcuts: shortcuts.clone(),
+            }),
             airdrop_hooks,
+            shortcuts,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn set_airdrop_with_path(
         &self,
         mode: &str,
     ) -> Result<FallbackOutcome<String>, OsToolError> {
+        self.set_airdrop_with_path_localized(mode, false)
+    }
+
+    pub(crate) fn set_airdrop_with_path_localized(
+        &self,
+        mode: &str,
+        ar: bool,
+    ) -> Result<FallbackOutcome<String>, OsToolError> {
         let normalized = normalize_airdrop_mode(mode)?;
         try_private_with_fallback(
             || self.airdrop_hooks.private_set_airdrop(normalized),
-            || self.airdrop_hooks.public_airdrop_fallback(normalized),
+            || self.airdrop_hooks.public_airdrop_fallback_localized(normalized, ar),
         )
     }
 
@@ -430,9 +480,17 @@ impl NetworkAdapter for MacOsNetworkAdapter {
     }
 
     fn toggle_bluetooth(&self, enabled: bool) -> Result<FallbackOutcome<bool>, OsToolError> {
+        self.toggle_bluetooth_localized(enabled, false)
+    }
+
+    fn toggle_bluetooth_localized(
+        &self,
+        enabled: bool,
+        ar: bool,
+    ) -> Result<FallbackOutcome<bool>, OsToolError> {
         try_private_with_fallback(
             || self.bt_hooks.private_set_power(enabled),
-            || self.bt_hooks.public_power_fallback(enabled),
+            || self.bt_hooks.public_power_fallback_localized(enabled, ar),
         )
     }
 
@@ -610,7 +668,11 @@ impl NetworkAdapter for MacOsNetworkAdapter {
     }
 
     fn set_airdrop(&self, mode: &str) -> Result<String, OsToolError> {
-        Ok(self.set_airdrop_with_path(mode)?.value)
+        self.set_airdrop_localized(mode, false)
+    }
+
+    fn set_airdrop_localized(&self, mode: &str, ar: bool) -> Result<String, OsToolError> {
+        Ok(self.set_airdrop_with_path_localized(mode, ar)?.value)
     }
 
     fn speed_test(&self) -> Result<SpeedTestResult, OsToolError> {

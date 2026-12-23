@@ -6340,4 +6340,294 @@ mod tests {
         assert_eq!(cap2.0.load(Ordering::SeqCst), 0, "aborted announcement must never open mic");
         let _ = t2.join().unwrap().unwrap();
     }
+
+    #[test]
+    fn issue24_real_python_sidecar_tier2_3_gate_and_missing_shortcut_seam() {
+        use crate::os_tools::browser::{ActiveTabInfo, BrowserAdapter, BrowserKind, SearchEngine};
+        use crate::os_tools::executor::NativeOsToolExecutor;
+        use crate::os_tools::secure_input::{SecureInputGuard, SecureInputState};
+        use crate::os_tools::shortcuts::{RunShortcutOptions, ShortcutsAdapter};
+        use crate::os_tools::system::MacOsSystemSettingsAdapter;
+        use crate::os_tools::utilities::{NotificationBackend, NotificationDelivery, NotificationRequest, UtilityAdapter};
+        use crate::os_tools::windows::{ScreenRect, SnapPreset, SpacesView, WindowInfo, WindowManagerAdapter, WindowTarget};
+        use crate::os_tools::apps::{AppManagerAdapter, LaunchAppOptions, RunningAppInfo};
+        use crate::os_tools::files::{FileManagerAdapter, FileMetadataInfo, ImageConvertOptions};
+        use crate::os_tools::OsToolError;
+        use crate::keychain::test_support::InMemoryKeychainAdapter;
+        use crate::keychain::KeychainStore;
+        use crate::ipc::TungsteniteIpcTransport;
+        use crate::safety::{CategoryLock, DeviceAuthError, DeviceAuthenticator};
+        use crate::settings::audit::SidecarCliAuditStore;
+        use crate::settings::{LlmSlotConfig, ProviderId};
+        use crate::sidecar::test_support::dev_sidecar_launcher;
+        use std::collections::VecDeque;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct OkAuth;
+        impl DeviceAuthenticator for OkAuth {
+            fn authenticate_owner(&self, _: &str) -> Result<(), DeviceAuthError> { Ok(()) }
+        }
+        struct ClearGuard;
+        impl SecureInputGuard for ClearGuard {
+            fn check(&self) -> SecureInputState { SecureInputState::Clear }
+        }
+        struct EmptyApps;
+        impl AppManagerAdapter for EmptyApps {
+            fn launch_app(&self, _: &LaunchAppOptions) -> Result<String, OsToolError> { Ok("Safari".into()) }
+            fn quit_app(&self, _: Option<&str>, _: Option<&str>, _: Option<i32>, _: bool) -> Result<String, OsToolError> { Ok("Safari".into()) }
+            fn list_running_apps(&self) -> Result<Vec<RunningAppInfo>, OsToolError> { Ok(vec![]) }
+            fn frontmost_app(&self) -> Result<Option<RunningAppInfo>, OsToolError> { Ok(None) }
+            fn list_installed_apps(&self, _: Option<&str>) -> Result<Vec<String>, OsToolError> { Ok(vec![]) }
+            fn set_app_visible(&self, n: &str, _: bool) -> Result<String, OsToolError> { Ok(n.into()) }
+            fn hide_other_apps(&self, _: Option<&str>) -> Result<usize, OsToolError> { Ok(0) }
+            fn list_login_items(&self) -> Result<Vec<String>, OsToolError> { Ok(vec![]) }
+            fn add_login_item(&self, p: &str, _: bool) -> Result<String, OsToolError> { Ok(p.into()) }
+            fn remove_login_item(&self, n: &str) -> Result<String, OsToolError> { Ok(n.into()) }
+        }
+        struct EmptyWins;
+        impl WindowManagerAdapter for EmptyWins {
+            fn list_windows(&self, _: Option<&str>) -> Result<Vec<WindowInfo>, OsToolError> { Ok(vec![]) }
+            fn focus_window(&self, _: &WindowTarget) -> Result<String, OsToolError> { Ok("Safari".into()) }
+            fn snap_window(&self, _: &WindowTarget, _: SnapPreset) -> Result<String, OsToolError> { Ok("Safari".into()) }
+            fn move_resize_window(&self, _: &WindowTarget, _: ScreenRect) -> Result<String, OsToolError> { Ok("Safari".into()) }
+            fn tile_two_up(&self, a: &str, b: &str) -> Result<(String, String), OsToolError> { Ok((a.into(), b.into())) }
+            fn set_minimized(&self, _: &WindowTarget, _: bool) -> Result<String, OsToolError> { Ok("Safari".into()) }
+            fn close_window(&self, _: &WindowTarget) -> Result<String, OsToolError> { Ok("Safari".into()) }
+            fn toggle_fullscreen(&self, _: &WindowTarget) -> Result<(String, bool), OsToolError> { Ok(("Safari".into(), true)) }
+            fn trigger_spaces_view(&self, v: SpacesView) -> Result<SpacesView, OsToolError> { Ok(v) }
+            fn set_stage_manager(&self, e: bool) -> Result<bool, OsToolError> { Ok(e) }
+        }
+        struct EmptyFiles;
+        impl FileManagerAdapter for EmptyFiles {
+            fn search_files(&self, _: &str, _: Option<&str>, _: Option<&str>, _: bool, _: usize) -> Result<Vec<String>, OsToolError> { Ok(vec![]) }
+            fn file_metadata(&self, p: &str) -> Result<FileMetadataInfo, OsToolError> {
+                Ok(FileMetadataInfo { path: p.into(), is_dir: false, size_bytes: 0, modified_epoch_secs: None, kind: None })
+            }
+            fn open_path(&self, p: &str, _: Option<&str>) -> Result<String, OsToolError> { Ok(p.into()) }
+            fn reveal_in_finder(&self, p: &str) -> Result<String, OsToolError> { Ok(p.into()) }
+            fn create_folder(&self, _: Option<&str>, n: &str) -> Result<String, OsToolError> { Ok(n.into()) }
+            fn copy_path(&self, _: &str, d: &str, _: bool) -> Result<String, OsToolError> { Ok(d.into()) }
+            fn move_or_rename(&self, _: &str, d: &str) -> Result<String, OsToolError> { Ok(d.into()) }
+            fn trash_paths(&self, p: &[String]) -> Result<Vec<String>, OsToolError> { Ok(p.to_vec()) }
+            fn empty_trash(&self) -> Result<String, OsToolError> { Ok("ok".into()) }
+            fn compress_paths(&self, _: &[String], o: &str, _: bool) -> Result<String, OsToolError> { Ok(o.into()) }
+            fn convert_image(&self, o: &ImageConvertOptions) -> Result<String, OsToolError> { Ok(o.input_path.clone()) }
+            fn convert_document(&self, i: &str, _: &str, _: Option<&str>, _: bool) -> Result<String, OsToolError> { Ok(i.into()) }
+        }
+        #[derive(Default)]
+        struct RecordingUtil(Mutex<Vec<String>>);
+        impl UtilityAdapter for RecordingUtil {
+            fn read_clipboard(&self) -> Result<Option<String>, OsToolError> { Ok(None) }
+            fn write_clipboard(&self, _: &str) -> Result<(), OsToolError> { Ok(()) }
+            fn send_notification(&self, _: &NotificationRequest) -> Result<NotificationDelivery, OsToolError> {
+                Ok(NotificationDelivery { backend: NotificationBackend::OsascriptUnbundledFallback })
+            }
+            fn run_terminal_command(&self, cmd: &str, app: Option<&str>) -> Result<String, OsToolError> {
+                self.0.lock().unwrap().push(cmd.to_string());
+                Ok(app.unwrap_or("Terminal").to_string())
+            }
+        }
+        #[derive(Default)]
+        struct RecordingBrowser(Mutex<Vec<String>>);
+        impl BrowserAdapter for RecordingBrowser {
+            fn open_url(&self, _: &str, _: Option<BrowserKind>) -> Result<(), OsToolError> { Ok(()) }
+            fn web_search(&self, q: &str, _: SearchEngine, _: Option<BrowserKind>) -> Result<String, OsToolError> { Ok(q.into()) }
+            fn get_active_tab(&self, b: BrowserKind) -> Result<ActiveTabInfo, OsToolError> {
+                Ok(ActiveTabInfo { browser: b.app_name().into(), title: "Docs".into(), url: "https://example.com".into() })
+            }
+            fn extract_page_text(&self, _: BrowserKind) -> Result<String, OsToolError> { Ok("hello".into()) }
+            fn add_to_reading_list(&self, _: &str, _: Option<&str>) -> Result<(), OsToolError> { Ok(()) }
+            fn run_javascript(&self, b: BrowserKind, js: &str) -> Result<String, OsToolError> {
+                self.0.lock().unwrap().push(format!("{}:{js}", b.app_name()));
+                Ok("ok".into())
+            }
+        }
+        struct EmptyShortcuts;
+        impl ShortcutsAdapter for EmptyShortcuts {
+            fn list_shortcuts(&self, _: Option<&str>) -> Result<Vec<String>, OsToolError> {
+                Ok(vec![])
+            }
+            fn run_shortcut(&self, _: &str, _: &RunShortcutOptions<'_>) -> Result<String, OsToolError> {
+                panic!("missing shortcut must not invoke shortcuts run");
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stub_port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let make_tc = |name: &str, args: serde_json::Value| {
+            serde_json::json!({
+                "id": "call_1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "stub-router",
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "tc_1",
+                            "type": "function",
+                            "function": { "name": name, "arguments": args.to_string() }
+                        }]
+                    }
+                }]
+            })
+            .to_string()
+        };
+        let bodies = Arc::new(Mutex::new(VecDeque::from([
+            make_tc("open_url", serde_json::json!({"operation": "run_javascript", "browser": "Safari", "js_code": "window.scrollBy(0, 400)"})),
+            make_tc("open_url", serde_json::json!({"operation": "run_javascript", "browser": "Safari", "js_code": "document.querySelector('video').pause()"})),
+            make_tc("set_system_setting", serde_json::json!({"setting": "focus", "mode": "Work", "enabled": true})),
+            make_tc("run_terminal_command", serde_json::json!({"command": "cargo test"})),
+        ])));
+        let stop = Arc::new(AtomicBool::new(false));
+        let srv_stop = stop.clone();
+        let srv_bodies = bodies.clone();
+        let srv_handle = std::thread::spawn(move || {
+            while !srv_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let mut header_end = None;
+                        while header_end.is_none() {
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    header_end = buf.windows(4).position(|w| w == b"\r\n\r\n");
+                                }
+                            }
+                        }
+                        if let Some(hend) = header_end {
+                            let hdr = String::from_utf8_lossy(&buf[..hend]);
+                            let content_len = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.trim().eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            while buf.len() < hend + 4 + content_len {
+                                match stream.read(&mut chunk) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                                }
+                            }
+                        }
+                        let body = srv_bodies.lock().unwrap().pop_front().unwrap_or_else(|| "{}".into());
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let uniq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("ultron-issue24-e2e-{uniq}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("memory.db");
+        let settings = Arc::new(
+            ByokSettingsManager::load_or_default(
+                dir.join("byok_settings.json"),
+                KeychainStore::new(Arc::new(InMemoryKeychainAdapter::new())),
+            )
+            .unwrap(),
+        );
+        settings.set_provider_api_key(ProviderId::Custom, "sk-stub-key").unwrap();
+        let base_url = format!("http://127.0.0.1:{stub_port}/v1");
+        settings
+            .update_slots(
+                LlmSlotConfig { provider: ProviderId::Custom, model: "stub-router".into(), base_url: Some(base_url.clone()) },
+                LlmSlotConfig { provider: ProviderId::Custom, model: "stub-vision".into(), base_url: Some(base_url) },
+            )
+            .unwrap();
+
+        let (sidecar_dir, python_bin) = crate::sidecar::PythonSidecarLauncher::discover_paths().unwrap();
+        let launcher = Arc::new(dev_sidecar_launcher().with_memory_db_path(db_path.clone()));
+        let sidecar = SidecarManager::new(launcher, Arc::new(SystemClock::new()));
+        let engine = Arc::new(ConfirmationGateEngine::with_timeout(Duration::from_secs(3), Arc::new(OkAuth)));
+        let browser = Arc::new(RecordingBrowser::default());
+        let util = Arc::new(RecordingUtil::default());
+        let shortcuts: Arc<dyn ShortcutsAdapter> = Arc::new(EmptyShortcuts);
+        let executor = Arc::new(
+            NativeOsToolExecutor::new(
+                Arc::new(EmptyApps),
+                Arc::new(EmptyWins),
+                Arc::new(EmptyFiles),
+                util.clone(),
+                None,
+                Arc::new(ClearGuard),
+            )
+            .with_browser(browser.clone())
+            .with_shortcuts(shortcuts.clone())
+            .with_system(Arc::new(MacOsSystemSettingsAdapter::default().with_shortcuts(shortcuts))),
+        );
+
+        let host = Arc::new(
+            UltronHost::new(sidecar, Arc::new(TungsteniteIpcTransport), Arc::new(FakeHudHost::new()))
+                .with_settings(settings.clone())
+                .with_audit_store(Arc::new(SidecarCliAuditStore::with_paths(db_path, sidecar_dir, python_bin)))
+                .with_confirmation_engine(engine.clone())
+                .with_tool_executor(executor),
+        );
+
+        // 1) Safe scroll-only JS bypasses Confirmation Gate
+        let r1 = host.issue_command("Scroll down in Safari").unwrap();
+        assert!(r1.reply.contains("Safari"), "unexpected reply: {}", r1.reply);
+        assert_eq!(*browser.0.lock().unwrap(), vec!["Safari:window.scrollBy(0, 400)"]);
+
+        // 2) Sensitive mutating JS hits Confirmation Gate and executes once confirmed
+        let cmd_host = host.clone();
+        let jh = std::thread::spawn(move || cmd_host.issue_command("Pause YouTube video"));
+        let dl = std::time::Instant::now() + Duration::from_secs(5);
+        let action_id = loop {
+            if let Some(p) = engine.active_pending() {
+                break p.action_id;
+            }
+            assert!(std::time::Instant::now() < dl, "timed out waiting for JS confirmation gate");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(engine.submit_strict_voice(Some(&action_id), true, false).unwrap());
+        let r2 = jh.join().unwrap().unwrap();
+        assert!(r2.reply.contains("Safari"));
+        assert_eq!(browser.0.lock().unwrap().len(), 2);
+
+        // 3) Missing Tier 3 shortcut returns actionable Arabic recovery prompt over real /ws
+        let r3 = host.issue_command("شغل وضع التركيز Work").unwrap();
+        assert_eq!(r3.language, "ar");
+        assert!(r3.reply.contains("ULTRON Focus"), "reply: {}", r3.reply);
+        assert!(r3.reply.contains("ULTRON Shortcuts Pack"), "reply: {}", r3.reply);
+
+        // 4) Category Lock blocks Sensitive Terminal command without executing it
+        let mut safety = settings.get_safety_settings().unwrap();
+        safety.category_locks.set_locked(CategoryLock::SystemAndSecurity, true);
+        settings.update_safety_settings(safety).unwrap();
+        let r4 = host.issue_command("Run cargo test in Terminal").unwrap();
+        assert_eq!(r4.error_code.as_deref(), Some("category_locked"));
+        assert!(util.0.lock().unwrap().is_empty());
+
+        host.shutdown().unwrap();
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv_handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

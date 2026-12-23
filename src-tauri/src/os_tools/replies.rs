@@ -1,5 +1,7 @@
-use super::calendar::{CalendarEventInfo, ClockOutcome, NoteContent, NoteSummary, ReminderInfo};
+use super::browser::ActiveTabInfo;
+use super::calendar::{CalendarEventInfo, ClockOp, ClockOutcome, NoteContent, NoteSummary, ReminderInfo};
 use super::communication::{CallKind, ContactInfo, EmailSummary};
+use super::domain11::{DefinitionResult, FindMyTarget, PhotoItem};
 use super::files::FileMetadataInfo;
 use super::media::{AudioDeviceInfo, AudioVolumeState};
 use super::network::{ProxyInfo, SpeedTestResult};
@@ -1144,4 +1146,275 @@ pub fn searched_web(ar: bool, query: &str) -> String {
         format!("Searched the web for {query}."),
         format!("تم البحث على الويب عن {query}."),
     )
+}
+
+pub fn active_tab(ar: bool, tab: &ActiveTabInfo) -> String {
+    if tab.title.is_empty() {
+        msg(
+            ar,
+            format!("Active tab in {}: {}.", tab.browser, tab.url),
+            format!("علامة التبويب النشطة في {}: {}.", tab.browser, tab.url),
+        )
+    } else {
+        msg(
+            ar,
+            format!("Active tab in {}: '{}' ({}).", tab.browser, tab.title, tab.url),
+            format!("علامة التبويب النشطة في {}: '{}' ({}).", tab.browser, tab.title, tab.url),
+        )
+    }
+}
+
+pub fn page_text(ar: bool, browser: &str, text: &str) -> String {
+    if text.trim().is_empty() {
+        msg(
+            ar,
+            format!("No readable text found on the active {browser} tab."),
+            format!("لم يتم العثور على نص قابل للقراءة في علامة تبويب {browser} النشطة."),
+        )
+    } else {
+        msg(
+            ar,
+            format!("Page text from {browser}: {text}"),
+            format!("نص الصفحة من {browser}: {text}"),
+        )
+    }
+}
+
+pub fn added_to_reading_list(ar: bool, url: &str) -> String {
+    msg(
+        ar,
+        format!("Added {url} to Safari Reading List."),
+        format!("تمت إضافة {url} إلى قائمة القراءة في Safari."),
+    )
+}
+
+pub fn ran_javascript(ar: bool, browser: &str, result: &str) -> String {
+    if result.trim().is_empty() {
+        msg(
+            ar,
+            format!("Executed JavaScript in {browser}."),
+            format!("تم تنفيذ JavaScript في {browser}."),
+        )
+    } else {
+        msg(
+            ar,
+            format!("JavaScript result from {browser}: {result}"),
+            format!("نتيجة JavaScript من {browser}: {result}"),
+        )
+    }
+}
+
+pub fn shortcuts_listed(ar: bool, items: &[String]) -> String {
+    if items.is_empty() {
+        return msg(
+            ar,
+            "No shortcuts are installed.".to_string(),
+            "لا توجد اختصارات مثبّتة.".to_string(),
+        );
+    }
+    let preview = items.iter().take(20).cloned().collect::<Vec<_>>().join(", ");
+    msg(
+        ar,
+        format!("Available shortcuts ({}): {preview}.", items.len()),
+        format!("الاختصارات المتاحة ({}): {preview}.", items.len()),
+    )
+}
+
+pub fn shortcut_ran(ar: bool, name: &str, output: &str) -> String {
+    if output.trim().is_empty() {
+        msg(
+            ar,
+            format!("Ran shortcut '{name}'."),
+            format!("تم تشغيل الاختصار '{name}'."),
+        )
+    } else {
+        msg(
+            ar,
+            format!("Ran shortcut '{name}': {output}"),
+            format!("تم تشغيل الاختصار '{name}': {output}"),
+        )
+    }
+}
+
+pub fn terminal_command_ran(ar: bool, app: &str, command: &str) -> String {
+    msg(
+        ar,
+        format!("Ran command in {app}: {command}"),
+        format!("تم تشغيل الأمر في {app}: {command}"),
+    )
+}
+
+pub fn screen_sharing_opened(ar: bool, host: &str) -> String {
+    msg(
+        ar,
+        format!("Opened Screen Sharing to {host}."),
+        format!("تم فتح مشاركة الشاشة إلى {host}."),
+    )
+}
+
+pub fn native_prompt_result(ar: bool, result: &str) -> String {
+    if result.trim().is_empty() {
+        msg(
+            ar,
+            "Displayed native prompt.".to_string(),
+            "تم عرض النافذة الحوارية.".to_string(),
+        )
+    } else {
+        msg(
+            ar,
+            format!("Prompt response: {result}."),
+            format!("استجابة النافذة الحوارية: {result}."),
+        )
+    }
+}
+
+pub fn clock_op_result(ar: bool, op: ClockOp, outcome: &ClockOutcome) -> String {
+    match op {
+        ClockOp::SetTimer => clock_result(ar, true, outcome),
+        ClockOp::CreateAlarm => clock_result(ar, false, outcome),
+        ClockOp::PauseTimer => msg(ar, "Paused timer.".to_string(), "تم إيقاف المؤقت مؤقتًا.".to_string()),
+        ClockOp::ResumeTimer => msg(ar, "Resumed timer.".to_string(), "تم استئناف المؤقت.".to_string()),
+        ClockOp::CancelTimer => msg(ar, "Cancelled timer.".to_string(), "تم إلغاء المؤقت.".to_string()),
+        ClockOp::UpdateAlarm => msg(
+            ar,
+            format!("Updated alarm ({}).", outcome.target),
+            format!("تم تحديث المنبه ({}).", outcome.target),
+        ),
+        ClockOp::DeleteAlarm => msg(
+            ar,
+            format!("Deleted alarm ({}).", outcome.target),
+            format!("تم حذف المنبه ({}).", outcome.target),
+        ),
+        ClockOp::SnoozeAlarm => msg(ar, "Snoozed alarm.".to_string(), "تم تأجيل المنبه.".to_string()),
+        ClockOp::DismissAlarm => msg(ar, "Dismissed alarm.".to_string(), "تم إيقاف المنبه.".to_string()),
+        ClockOp::StartStopwatch => msg(ar, "Started stopwatch.".to_string(), "تم بدء ساعة الإيقاف.".to_string()),
+        ClockOp::StopStopwatch => msg(ar, "Stopped stopwatch.".to_string(), "تم إيقاف ساعة الإيقاف.".to_string()),
+        ClockOp::LapStopwatch => msg(ar, "Recorded stopwatch lap.".to_string(), "تم تسجيل جولة في ساعة الإيقاف.".to_string()),
+        ClockOp::ResetStopwatch => msg(ar, "Reset stopwatch.".to_string(), "تمت إعادة ضبط ساعة الإيقاف.".to_string()),
+    }
+}
+
+pub fn definition_result(ar: bool, res: &DefinitionResult) -> String {
+    if let Some(def) = res.definition.as_deref().filter(|s| !s.is_empty()) {
+        msg(
+            ar,
+            format!("Definition of '{}': {def}", res.word),
+            format!("تعريف '{}': {def}", res.word),
+        )
+    } else {
+        msg(
+            ar,
+            format!("Opened Dictionary app for '{}'.", res.word),
+            format!("تم فتح تطبيق القاموس لكلمة '{}'.", res.word),
+        )
+    }
+}
+
+pub fn maps_opened(ar: bool, target: &str, is_directions: bool) -> String {
+    if is_directions {
+        msg(
+            ar,
+            format!("Opened Maps directions to {target}."),
+            format!("تم فتح الاتجاهات في الخرائط إلى {target}."),
+        )
+    } else {
+        msg(
+            ar,
+            format!("Opened Maps for {target}."),
+            format!("تم فتح الخرائط للبحث عن {target}."),
+        )
+    }
+}
+
+pub fn weather_result(ar: bool, output: &str, location: Option<&str>) -> String {
+    if !output.trim().is_empty() {
+        return msg(ar, output.to_string(), format!("حالة الطقس: {output}"));
+    }
+    match location.filter(|s| !s.trim().is_empty()) {
+        Some(loc) => msg(
+            ar,
+            format!("Opened Weather for {loc}."),
+            format!("تم فتح تطبيق الطقس لموقع {loc}."),
+        ),
+        None => msg(
+            ar,
+            "Opened Weather app.".to_string(),
+            "تم فتح تطبيق الطقس.".to_string(),
+        ),
+    }
+}
+
+pub fn find_my_opened(ar: bool, target: FindMyTarget) -> String {
+    msg(
+        ar,
+        format!("Opened Find My ({}).", target.label()),
+        format!("تم فتح تطبيق تحديد الموقع ({}).", target.label()),
+    )
+}
+
+pub fn podcasts_opened(ar: bool) -> String {
+    msg(
+        ar,
+        "Opened Apple Podcasts.".to_string(),
+        "تم فتح تطبيق Apple Podcasts.".to_string(),
+    )
+}
+
+pub fn photos_listed(ar: bool, items: &[PhotoItem]) -> String {
+    if items.is_empty() {
+        return msg(
+            ar,
+            "No matching photos found.".to_string(),
+            "لم يتم العثور على صور مطابقة.".to_string(),
+        );
+    }
+    let preview = items
+        .iter()
+        .take(10)
+        .map(|p| {
+            if p.name.is_empty() {
+                p.filename.clone()
+            } else {
+                p.name.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    msg(
+        ar,
+        format!("Found {} photos: {preview}.", items.len()),
+        format!("تم العثور على {} صور: {preview}.", items.len()),
+    )
+}
+
+pub fn slideshow_started(ar: bool, target: &str) -> String {
+    msg(
+        ar,
+        format!("Started Photos slideshow for '{target}'."),
+        format!("تم بدء عرض الشرائح في الصور لـ '{target}'."),
+    )
+}
+
+pub fn photos_exported(ar: bool, summary: &str) -> String {
+    msg(
+        ar,
+        format!("Exported photos: {summary}."),
+        format!("تم تصدير الصور: {summary}."),
+    )
+}
+
+pub fn photo_container_deleted(ar: bool, kind: &str, name: &str) -> String {
+    msg(
+        ar,
+        format!("Deleted Photos {kind} '{name}'."),
+        format!("تم حذف {kind} '{name}' من تطبيق الصور."),
+    )
+}
+
+pub fn shortcut_action_done(ar: bool, en_label: String, ar_label: String, output: &str) -> String {
+    if output.trim().is_empty() {
+        msg(ar, en_label, ar_label)
+    } else {
+        msg(ar, format!("{en_label} ({output})"), format!("{ar_label} ({output})"))
+    }
 }

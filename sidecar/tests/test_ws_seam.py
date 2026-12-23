@@ -2888,7 +2888,9 @@ def test_tier1_tool_registry_schemas_and_safe_rankable_guards() -> None:
     assert reg.is_safe_rankable("manage_contacts", {"operation": "update", "query": "Alice"}) is True
     open_url_tool = reg.get("open_url")
     assert open_url_tool is not None
-    assert "active tab" not in open_url_tool.description.lower()
+    assert "active tab" in open_url_tool.description.lower()
+    assert "reading list" in open_url_tool.description.lower()
+    assert "javascript" in open_url_tool.description.lower()
 
     # GLOSSARY alignment: BrainError.owner_message + canonical `operation` param on manage_window & media_control
     from app.brain.llm_client import BrainError
@@ -3543,5 +3545,255 @@ def test_ws_audit_append_and_error_handling(
         assert page["total_count"] == 1
         assert page["entries"][0]["cmd_id"] == "cmd-vp-1"
         assert page["entries"][0]["voiceprint_score"] is None
+
+
+def test_issue24_registry_schema_and_js_allowlist_parity() -> None:
+    from app.tools.registry import is_safe_browser_js
+
+    registry = ToolRegistry()
+    expected_tools = {
+        "open_url": (2, "web_browsing"),
+        "list_shortcuts": (3, "shortcuts_utilities"),
+        "run_shortcut": (3, "shortcuts_utilities"),
+        "run_terminal_command": (2, "shortcuts_utilities"),
+        "connect_screen_sharing": (1, "shortcuts_utilities"),
+        "show_native_prompt": (2, "shortcuts_utilities"),
+        "lookup_definition": (1, "weather_maps_media"),
+        "open_maps": (1, "weather_maps_media"),
+        "open_weather": (3, "weather_maps_media"),
+        "open_find_my": (1, "weather_maps_media"),
+        "open_podcasts": (1, "weather_maps_media"),
+        "manage_photos": (2, "weather_maps_media"),
+        "open_book": (3, "weather_maps_media"),
+        "play_audiobook": (3, "weather_maps_media"),
+        "play_podcast": (3, "weather_maps_media"),
+        "control_home": (3, "weather_maps_media"),
+    }
+    for name, (tier, domain) in expected_tools.items():
+        tool = registry.get(name)
+        assert tool is not None, f"missing tool {name}"
+        assert tool.tier == tier
+        assert tool.domain == domain
+        props = tool.parameters.get("properties", {})
+        assert isinstance(props, dict)
+        assert "action" not in props, f"{name} must use canonical 'operation', not 'action'"
+
+    # JS allowlist parity with Rust os_tools::browser::is_safe_browser_js
+    for safe_js in (
+        "document.title",
+        "  document.title;  ",
+        "document.URL",
+        "window.location.href",
+        "document.body.innerText",
+        "window.getSelection().toString()",
+        "window.scrollBy(0, 400)",
+        "window.scrollBy(0, -400);",
+        "window.scrollTo(0, 0)",
+        "window.scrollBy(0, window.innerHeight)",
+        "window.scrollTo(0, document.body.scrollHeight)",
+    ):
+        assert is_safe_browser_js(safe_js), safe_js
+        assert registry.is_safe_rankable(
+            "open_url", {"operation": "run_javascript", "js_code": safe_js}
+        ), safe_js
+
+    for sensitive_js in (
+        "",
+        "document.title; fetch('https://evil.test')",
+        "document.title\nfetch('https://evil.test')",
+        "document.cookie",
+        "localStorage.getItem('token')",
+        "document.querySelector('video').pause()",
+        "window.scrollBy(0, alert(1))",
+        "window.scrollTo(0, 999999)",
+        "eval('1+1')",
+    ):
+        assert not is_safe_browser_js(sensitive_js), sensitive_js
+        assert not registry.is_safe_rankable(
+            "open_url", {"operation": "run_javascript", "js_code": sensitive_js}
+        ), sensitive_js
+
+    # Fail-closed checks across new/extended tools
+    assert not registry.is_safe_rankable("open_url", {})
+    assert not registry.is_safe_rankable(
+        "open_url", {"operation": "open_url", "js_code": "alert(1)"}
+    )
+    assert registry.is_safe_rankable("open_url", {"url": "https://example.com"})
+    assert registry.is_safe_rankable(
+        "open_url", {"operation": "get_active_tab", "browser": "Arc"}
+    )
+    assert not registry.is_safe_rankable("run_shortcut", {"shortcut_name": "Work"})
+    assert not registry.is_safe_rankable("run_terminal_command", {"command": "ls"})
+    assert not registry.is_safe_rankable("connect_screen_sharing", {"host": "mac.local"})
+    assert not registry.is_safe_rankable("control_home", {"home_url": "home://scene/1"})
+    assert registry.is_safe_rankable("manage_photos", {"operation": "search_photos", "query": "dog"})
+    assert not registry.is_safe_rankable("manage_photos", {"operation": "export_photos", "query": "dog"})
+    assert not registry.is_safe_rankable("manage_photos", {"operation": "delete_photos", "album_name": "Old"})
+    assert registry.is_safe_rankable("calendar_and_reminders", {"operation": "pause_timer"})
+    assert registry.is_safe_rankable("calendar_and_reminders", {"operation": "lap_stopwatch"})
+    assert not registry.is_safe_rankable("calendar_and_reminders", {"operation": "delete_alarm"})
+    assert not registry.is_safe_rankable("media_control", {"operation": "record_voice_memo"})
+    assert not registry.is_safe_rankable(
+        "media_control", {"operation": "play", "action": "record_voice_memo"}
+    )
+
+
+def test_ws_issue24_routes_domains_9_10b_11_and_handles_missing_shortcut_and_gate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("ULTRON_MEMORY_DB_PATH", str(tmp_path / "issue24.db"))
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+
+    llm_stub = _StubLlmServer()
+    try:
+        # 1) Arabic Domain 11 missing-shortcut recovery prompt
+        llm_stub.queue_response(
+            200,
+            _chat_tool_call_response("open_weather", {"operation": "current", "location": "Cairo"}),
+        )
+        # 2) Domain 9 mutating JS rejected at Confirmation Gate
+        llm_stub.queue_response(
+            200,
+            _chat_tool_call_response(
+                "open_url",
+                {
+                    "operation": "run_javascript",
+                    "browser": "Safari",
+                    "js_code": "document.querySelector('video').pause()",
+                },
+            ),
+        )
+        # 3) Domain 11 manage_photos delete_photos ambiguous target triggers clarifying question
+        llm_stub.queue_response(
+            200,
+            _chat_tool_call_response(
+                "manage_photos",
+                {"operation": "delete_photos", "album_name": "Trip"},
+            ),
+        )
+        # 4) Domain 10b run_terminal_command blocked by Category Lock
+        llm_stub.queue_response(
+            200,
+            _chat_tool_call_response(
+                "run_terminal_command",
+                {"command": "cargo test"},
+            ),
+        )
+
+        client = TestClient(app)
+        with client.websocket_connect(
+            "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+        ) as ws:
+            ws.send_json(
+                {
+                    "type": "config.sync",
+                    "capabilities": {"os_tool_bridge": True},
+                    "fast_router": {
+                        "provider": "custom",
+                        "model": "router-fast-v1",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-router-secret",
+                    },
+                    "vision_computer_use": {
+                        "provider": "custom",
+                        "model": "vision-v1",
+                        "base_url": llm_stub.base_url,
+                        "api_key": "sk-vision-secret",
+                    },
+                }
+            )
+            assert ws.receive_json() == {"type": "config.synced"}
+
+            # 1) Missing shortcut recovery prompt (AR)
+            ws.send_json({"type": "command.execute", "id": "i24-1", "text": "ما حالة الطقس في القاهرة؟"})
+            assert ws.receive_json()["state"] == "listening"
+            assert ws.receive_json()["state"] == "thinking"
+            req1 = ws.receive_json()
+            assert req1["tool_name"] == "open_weather"
+            assert req1["operation"] == "current"
+            assert req1["language"] == "ar"
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": req1["request_id"],
+                    "status": "error",
+                    "summary": "الاختصار 'ULTRON Weather' غير مثبّت. يرجى تثبيت حزمة اختصارات ULTRON (ULTRON Shortcuts Pack).",
+                }
+            )
+            msgs1 = [ws.receive_json() for _ in range(3)]
+            res1 = next(m for m in msgs1 if m["type"] == "command.result")
+            assert res1["error_code"] == "tool_error"
+            assert "ULTRON Weather" in res1["reply"]
+            assert "ULTRON Shortcuts Pack" in res1["reply"]
+
+            # 2) Mutating JS rejected by Confirmation Gate
+            ws.send_json({"type": "command.execute", "id": "i24-2", "text": "Pause the YouTube video"})
+            assert ws.receive_json()["state"] == "listening"
+            assert ws.receive_json()["state"] == "thinking"
+            req2 = ws.receive_json()
+            assert req2["tool_name"] == "open_url"
+            assert req2["operation"] == "run_javascript"
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": req2["request_id"],
+                    "status": "rejected",
+                    "summary": "Cancelled run_javascript.",
+                }
+            )
+            msgs2 = [ws.receive_json() for _ in range(3)]
+            res2 = next(m for m in msgs2 if m["type"] == "command.result")
+            assert res2["error_code"] == "confirmation_rejected"
+            assert res2["aborted"] is True
+
+            # 3) Ambiguous Photos delete asks a clarifying question (never auto-runs!)
+            ws.send_json({"type": "command.execute", "id": "i24-3", "text": "Delete my Trip album"})
+            assert ws.receive_json()["state"] == "listening"
+            assert ws.receive_json()["state"] == "thinking"
+            req3 = ws.receive_json()
+            assert req3["tool_name"] == "manage_photos"
+            assert req3["operation"] == "delete_photos"
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": req3["request_id"],
+                    "status": "ambiguous",
+                    "is_safe": False,
+                    "rankable": False,
+                    "summary": "Multiple Photos items (2) matched 'Trip'.",
+                    "question": "Multiple Photos albums or folders matched 'Trip'. Which one should I delete: Trip 2024 (album), Trip 2025 (album)?",
+                    "candidates": [
+                        {"label": "Trip 2024 (album)", "arguments": {"operation": "delete_photos", "target_id": "a-1", "target_type": "album"}},
+                        {"label": "Trip 2025 (album)", "arguments": {"operation": "delete_photos", "target_id": "a-2", "target_type": "album"}},
+                    ],
+                }
+            )
+            msgs3 = [ws.receive_json() for _ in range(3)]
+            res3 = next(m for m in msgs3 if m["type"] == "command.result")
+            assert res3["action"] == "clarifying_question"
+            assert "Trip 2024" in res3["reply"]
+
+            # 4) Terminal command blocked by Category Lock
+            ws.send_json({"type": "command.execute", "id": "i24-4", "text": "Run cargo test in Terminal"})
+            assert ws.receive_json()["state"] == "listening"
+            assert ws.receive_json()["state"] == "thinking"
+            req4 = ws.receive_json()
+            assert req4["tool_name"] == "run_terminal_command"
+            assert "cargo test" in req4["action_label"]
+            ws.send_json(
+                {
+                    "type": "os.tool_response",
+                    "request_id": req4["request_id"],
+                    "status": "category_locked",
+                    "category": "system_and_security",
+                    "summary": "System & Security is disabled by Category Lock.",
+                }
+            )
+            msgs4 = [ws.receive_json() for _ in range(3)]
+            res4 = next(m for m in msgs4 if m["type"] == "command.result")
+            assert res4["error_code"] == "category_locked"
+    finally:
+        llm_stub.close()
+
 
 

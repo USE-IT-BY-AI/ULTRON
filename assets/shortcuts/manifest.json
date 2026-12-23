@@ -1,0 +1,156 @@
+{
+  "pack_name": "ULTRON Shortcuts Pack",
+  "version": "1.0.0",
+  "shortcuts": [
+    {
+      "name": "ULTRON Focus",
+      "file": "ULTRON_Focus.shortcut",
+      "domain": "system_settings",
+      "risk": "safe",
+      "app_intent": "DoNotDisturbAppIntents.SetFocusState",
+      "input_format": "<focus_name>|<on|off>",
+      "description_en": "Enable or disable Do Not Disturb or a named macOS Focus mode.",
+      "description_ar": "تفعيل أو إيقاف وضع عدم الإزعاج أو أحد أوضاع التركيز في macOS."
+    },
+    {
+      "name": "ULTRON Night Shift",
+      "file": "ULTRON_Night_Shift.shortcut",
+      "domain": "system_settings",
+      "risk": "safe",
+      "app_intent": "DisplaysSettingsIntentsExtension.SetNightShiftEnabledIntent",
+      "input_format": "<on|off>",
+      "description_en": "Toggle macOS Night Shift display warmth.",
+      "description_ar": "تشغيل أو إيقاف وضع Night Shift للشاشة."
+    },
+    {
+      "name": "ULTRON True Tone",
+      "file": "ULTRON_True_Tone.shortcut",
+      "domain": "system_settings",
+      "risk": "safe",
+      "app_intent": "DisplaysSettingsIntentsExtension.SetTrueToneEnabledIntent",
+      "input_format": "<on|off>",
+      "description_en": "Toggle macOS True Tone display color adaptation.",
+      "description_ar": "تشغيل أو إيقاف ميزة True Tone لضبط ألوان الشاشة."
+    },
+    {
+      "name": "ULTRON Low Power Mode",
+      "file": "ULTRON_Low_Power_Mode.shortcut",
+      "domain": "system_settings",
+      "risk": "safe",
+      "app_intent": "BatterySettingsIntentsExtension.ToggleLowPowerModeIntent",
+      "input_format": "<on|off>",
+      "description_en": "Enable or disable macOS Low Power Mode without sudo.",
+      "description_ar": "تفعيل أو إيقاف وضع الطاقة المنخفضة دون صلاحية المسؤول."
+    },
+    {
+      "name": "ULTRON Bluetooth",
+      "file": "ULTRON_Bluetooth.shortcut",
+      "domain": "networking",
+      "risk": "sensitive",
+      "app_intent": "BluetoothSettingsAppIntentsWidgetExtension.UpdateBluetoothPowerEntityValueIntent",
+      "input_format": "<on|off>",
+      "description_en": "Turn macOS Bluetooth power on or off (Sensitive).",
+      "description_ar": "تشغيل أو إيقاف البلوتوث في macOS (إجراء حساس)."
+    },
+    {
+      "name": "ULTRON AirDrop",
+      "file": "ULTRON_AirDrop.shortcut",
+      "domain": "networking",
+      "risk": "sensitive",
+      "app_intent": "AirDropHandoffIntentsExtension.UpdateAirDropEntityValueIntent",
+      "input_format": "<Off|Contacts Only|Everyone>",
+      "description_en": "Set AirDrop receiving mode to Off, Contacts Only, or Everyone (Sensitive).",
+      "description_ar": "ضبط وضع استقبال AirDrop على إيقاف أو جهات الاتصال فقط أو الجميع (إجراء حساس)."
+    },
+    {
+      "name": "ULTRON Brightness",
+      "file": "ULTRON_Brightness.shortcut",
+      "domain": "system_settings",
+      "risk": "safe",
+      "app_intent": "ControlCenter.DisplayControls.SetBrightness",
+      "input_format": "<0.00..1.00 or +delta/-delta>",
+      "description_en": "Set or adjust macOS display brightness.",
+      "description_ar": "ضبط أو تعديل سطوع شاشة macOS."
+    },
+    {
+      "name": "ULTRON Timer",
+      "file": "ULTRON_Timer.shortcut",
+      "domain": "calendar_notes_clock",
+      "risk": "safe",
+      "app_intent": "ClockAppIntentsSupport.SetTimerIntent",
+      "input_format": "<set|pause|resume|cancel>|<label>|<seconds_or_when>",
+      "description_en": "Create, pause, resume, or cancel macOS Clock timers.",
+      "description_ar": "إنشاء أو إيقاف مؤقت أو استئناف أو إلغاء مؤقتات تطبيق الساعة."
+    },
+    {
+      "name": "ULTRON Alarm",
+      "file": "ULTRON_Alarm.shortcut",
+      "domain": "calendar_notes_clock",
+      "risk": "sensitive",
+      "app_intent": "ClockAppIntentsSupport.AlarmIntent",
+      "input_format": "<create|update|delete|snooze|dismiss>|<label>|<time_or_id>",
+      "description_en": "Create, update, snooze, dismiss, or delete macOS Clock alarms (delete is Sensitive).",
+      "description_ar": "إنشاء أو تعديل أو تأجيل أو إيقاف أو حذف منبهات تطبيق الساعة (الحذف حساس)."
+    },
+    {
+      "name": "ULTRON Stopwatch",
+      "file": "ULTRON_Stopwatch.shortcut",
+      "domain": "calendar_notes_clock",
+      "risk": "safe",
+      "app_intent": "ClockAppIntentsSupport.StopwatchIntent",
+      "input_format": "<start|stop|lap|reset>",
+      "description_en": "Start, stop, lap, or reset the macOS Clock stopwatch.",
+      "description_ar": "بدء أو إيقاف أو تسجيل جولة أو إعادة ضبط ساعة الإيقاف."
+    },
+    {
+      "name": "ULTRON Voice Memo",
+      "file": "ULTRON_Voice_Memo.shortcut",
+      "domain": "media_capture",
+      "risk": "sensitive",
+      "app_intent": "com.apple.VoiceMemos.RecordVoiceMemoIntent",
+      "input_format": "<record|stop>|<label_or_output_path>",
+      "description_en": "Start or stop recording in Apple Voice Memos (recording is Sensitive).",
+      "description_ar": "بدء أو إيقاف التسجيل في تطبيق المذكرات الصوتية (التسجيل حساس)."
+    },
+    {
+      "name": "ULTRON Weather",
+      "file": "ULTRON_Weather.shortcut",
+      "domain": "weather_maps_media",
+      "risk": "safe",
+      "app_intent": "com.apple.weather.OpenWeatherAirQualityIntent",
+      "input_format": "<open|current|forecast|air_quality>|<location>",
+      "description_en": "Read current weather, forecast, or air quality for a location.",
+      "description_ar": "قراءة الطقس الحالي أو التوقعات أو جودة الهواء لموقع محدد."
+    },
+    {
+      "name": "ULTRON Books",
+      "file": "ULTRON_Books.shortcut",
+      "domain": "weather_maps_media",
+      "risk": "safe",
+      "app_intent": "com.apple.iBooksX.OpenMostRecentBookIntent",
+      "input_format": "<open_book|play_audiobook>|<book_title>",
+      "description_en": "Open a book or play an audiobook in Apple Books.",
+      "description_ar": "فتح كتاب أو تشغيل كتاب صوتي في تطبيق Apple Books."
+    },
+    {
+      "name": "ULTRON Podcasts",
+      "file": "ULTRON_Podcasts.shortcut",
+      "domain": "weather_maps_media",
+      "risk": "safe",
+      "app_intent": "com.apple.podcasts.PlayPodcastTopHitAction",
+      "input_format": "<play_podcast>|<podcast_name>",
+      "description_en": "Play a podcast or latest episode in Apple Podcasts.",
+      "description_ar": "تشغيل بودكاست أو أحدث حلقة في تطبيق Apple Podcasts."
+    },
+    {
+      "name": "ULTRON Home",
+      "file": "ULTRON_Home.shortcut",
+      "domain": "weather_maps_media",
+      "risk": "sensitive",
+      "app_intent": "com.apple.Home.OpenURLInHomeIntent",
+      "input_format": "<home_url_or_scene>|<target>",
+      "description_en": "Open or control a HomeKit accessory or scene in Apple Home (Sensitive).",
+      "description_ar": "فتح أو التحكم في ملحق أو مشهد HomeKit في تطبيق المنزل (إجراء حساس)."
+    }
+  ]
+}

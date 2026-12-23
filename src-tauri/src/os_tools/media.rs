@@ -1,10 +1,12 @@
 use super::files::expand_tilde_path;
+use super::shortcuts::{MacOsShortcutsAdapter, ShortcutsAdapter};
 use super::utilities::current_bundle_identifier;
 use super::{
     dlopen_sym, run_checked_command, run_osascript, try_private_with_fallback, wait_slot_timeout,
     AsyncResultSlot, FallbackOutcome, OsToolError,
 };
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +54,7 @@ pub enum RecordingKind {
     Screen,
     Audio,
     Movie,
+    VoiceMemo,
 }
 
 pub trait MediaAdapter: Send + Sync {
@@ -83,7 +86,18 @@ pub trait MediaAdapter: Send + Sync {
         kind: RecordingKind,
         output_path: Option<&str>,
     ) -> Result<String, OsToolError>;
+    fn start_recording_localized(
+        &self,
+        kind: RecordingKind,
+        output_path: Option<&str>,
+        _ar: bool,
+    ) -> Result<String, OsToolError> {
+        self.start_recording(kind, output_path)
+    }
     fn stop_recording(&self) -> Result<String, OsToolError>;
+    fn stop_recording_localized(&self, _ar: bool) -> Result<String, OsToolError> {
+        self.stop_recording()
+    }
 }
 
 pub(crate) trait MediaPrivateHooks: Send + Sync {
@@ -784,21 +798,31 @@ impl MediaPrivateHooks for LiveMediaHooks {
 }
 
 pub struct MacOsMediaAdapter {
+    shortcuts: Arc<dyn ShortcutsAdapter>,
     hooks: Box<dyn MediaPrivateHooks>,
 }
 
 impl Default for MacOsMediaAdapter {
     fn default() -> Self {
         Self {
+            shortcuts: Arc::new(MacOsShortcutsAdapter),
             hooks: Box::new(LiveMediaHooks),
         }
     }
 }
 
 impl MacOsMediaAdapter {
+    pub fn with_shortcuts(mut self, shortcuts: Arc<dyn ShortcutsAdapter>) -> Self {
+        self.shortcuts = shortcuts;
+        self
+    }
+
     #[cfg(test)]
     fn with_hooks(hooks: Box<dyn MediaPrivateHooks>) -> Self {
-        Self { hooks }
+        Self {
+            shortcuts: Arc::new(MacOsShortcutsAdapter),
+            hooks,
+        }
     }
 }
 
@@ -1056,6 +1080,31 @@ end run"#;
         kind: RecordingKind,
         output_path: Option<&str>,
     ) -> Result<String, OsToolError> {
+        self.start_recording_localized(kind, output_path, false)
+    }
+
+    fn start_recording_localized(
+        &self,
+        kind: RecordingKind,
+        output_path: Option<&str>,
+        ar: bool,
+    ) -> Result<String, OsToolError> {
+        if matches!(kind, RecordingKind::VoiceMemo) {
+            let label = output_path.map(str::trim).unwrap_or("");
+            self.shortcuts
+                .run_pack_shortcut("ULTRON Voice Memo", &format!("record|{label}"), ar)?;
+            return Ok("voice_memo".to_string());
+        }
+        if matches!(kind, RecordingKind::Audio) {
+            let label = output_path.map(str::trim).unwrap_or("");
+            if self
+                .shortcuts
+                .run_pack_shortcut("ULTRON Voice Memo", &format!("record|{label}"), ar)
+                .is_ok()
+            {
+                return Ok("voice_memo".to_string());
+            }
+        }
         if matches!(kind, RecordingKind::Screen) {
             if let Some(raw_out) = output_path.map(str::trim).filter(|s| !s.is_empty()) {
                 let target = expand_tilde_path(raw_out)?;
@@ -1070,7 +1119,7 @@ end run"#;
         }
         let kind_arg = match kind {
             RecordingKind::Screen => "screen",
-            RecordingKind::Audio => "audio",
+            RecordingKind::Audio | RecordingKind::VoiceMemo => "audio",
             RecordingKind::Movie => "movie",
         };
         let script = r#"on run argv
@@ -1092,6 +1141,10 @@ end run"#;
     }
 
     fn stop_recording(&self) -> Result<String, OsToolError> {
+        self.stop_recording_localized(false)
+    }
+
+    fn stop_recording_localized(&self, ar: bool) -> Result<String, OsToolError> {
         let script = r#"tell application "QuickTime Player"
     if (count of documents) > 0 then
         stop document 1
@@ -1100,6 +1153,11 @@ end run"#;
     return "none"
 end tell"#;
         let out = run_osascript(script, &[], "stop QuickTime recording")?;
+        if out == "none" {
+            self.shortcuts
+                .run_pack_shortcut("ULTRON Voice Memo", "stop|", ar)?;
+            return Ok("stopped".to_string());
+        }
         Ok(out)
     }
 }

@@ -688,6 +688,33 @@ pub fn normalize_tier1_operation(
                 effective_op = Some("create_event_with_invites".to_string());
             }
         }
+        "open_url" => {
+            let op_lower = effective_op
+                .as_deref()
+                .map(str::to_lowercase)
+                .unwrap_or_default();
+            let js_code = arguments
+                .and_then(|args| args.get("js_code").or_else(|| args.get("script")))
+                .and_then(|v| v.as_str());
+            let is_js_op = js_code.is_some_and(|s| !s.trim().is_empty())
+                || matches!(
+                    op_lower.as_str(),
+                    "run_javascript"
+                        | "run_safe_javascript"
+                        | "execute_javascript"
+                        | "run_js"
+                        | "javascript"
+                        | "js"
+                );
+            if is_js_op {
+                let safe = js_code.is_some_and(crate::os_tools::browser::is_safe_browser_js);
+                effective_op = Some(if safe {
+                    "run_safe_javascript".to_string()
+                } else {
+                    "run_javascript".to_string()
+                });
+            }
+        }
         "media_control" => {
             let primary = arguments
                 .and_then(|v| v.get("operation"))
@@ -701,9 +728,11 @@ pub fn normalize_tier1_operation(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_lowercase);
-            // Fail closed: if legacy `action` specifies a recording operation, never let
-            // another arg downgrade it; otherwise prefer canonical `operation` over `action`.
-            if legacy.as_deref().is_some_and(|a| a.contains("record") && a != "stop_recording") {
+            // Fail closed: if legacy `action` specifies a recording/voice-memo operation,
+            // never let another arg downgrade it; otherwise prefer canonical `operation`.
+            if legacy.as_deref().is_some_and(|a| {
+                (a.contains("record") && a != "stop_recording") || a.contains("voice_memo")
+            }) {
                 effective_op = legacy;
             } else if primary.is_some() {
                 effective_op = primary;
@@ -888,7 +917,85 @@ pub fn classify_action_risk(target: &SensitiveActionTarget) -> ActionRisk {
                 .unwrap_or_default();
 
             match tool.as_str() {
-                "open_application" | "search_files" | "open_url" => ActionRisk::Safe,
+                "open_application"
+                | "search_files"
+                | "list_shortcuts"
+                | "show_native_prompt"
+                | "lookup_definition"
+                | "open_maps"
+                | "open_weather"
+                | "open_find_my"
+                | "open_podcasts"
+                | "open_book"
+                | "play_audiobook"
+                | "play_podcast" => ActionRisk::Safe,
+                "open_url" => {
+                    if matches!(
+                        op.as_str(),
+                        "" | "open"
+                            | "open_url"
+                            | "web_search"
+                            | "search"
+                            | "get_active_tab"
+                            | "active_tab"
+                            | "extract_page_text"
+                            | "get_page_text"
+                            | "read_page"
+                            | "add_to_reading_list"
+                            | "reading_list"
+                            | "run_safe_javascript"
+                    ) {
+                        ActionRisk::Safe
+                    } else {
+                        ActionRisk::Sensitive {
+                            category: CategoryLock::SystemAndSecurity,
+                            reason: format!(
+                                "executing browser JavaScript or unclassified browser operation '{op}' ({target_summary})"
+                            ),
+                        }
+                    }
+                }
+                "run_shortcut" => ActionRisk::Sensitive {
+                    category: CategoryLock::SystemAndSecurity,
+                    reason: format!("running macOS Shortcut '{target_summary}'"),
+                },
+                "run_terminal_command" => ActionRisk::Sensitive {
+                    category: CategoryLock::SystemAndSecurity,
+                    reason: format!("executing Terminal command '{target_summary}'"),
+                },
+                "connect_screen_sharing" => ActionRisk::Sensitive {
+                    category: CategoryLock::SystemAndSecurity,
+                    reason: format!("connecting Screen Sharing (VNC) to '{target_summary}'"),
+                },
+                "control_home" => ActionRisk::Sensitive {
+                    category: CategoryLock::SystemAndSecurity,
+                    reason: format!("controlling HomeKit accessory or scene '{target_summary}'"),
+                },
+                "manage_photos" => {
+                    if matches!(
+                        op.as_str(),
+                        "search" | "search_photos" | "slideshow" | "start_slideshow"
+                    ) {
+                        ActionRisk::Safe
+                    } else if matches!(
+                        op.as_str(),
+                        "delete" | "delete_photos" | "delete_album" | "delete_folder"
+                    ) {
+                        ActionRisk::Sensitive {
+                            category: CategoryLock::FileDeletion,
+                            reason: format!(
+                                "deleting Photos album/folder via '{op}' ({target_summary})"
+                            ),
+                        }
+                    } else {
+                        ActionRisk::Sensitive {
+                            category: CategoryLock::SystemAndSecurity,
+                            reason: format!(
+                                "exporting or modifying Photos media via '{op}' ({target_summary})"
+                            ),
+                        }
+                    }
+                }
                 "trash_file" => ActionRisk::Sensitive {
                     category: CategoryLock::FileDeletion,
                     reason: format!("deleting/trashing '{target_summary}'"),
@@ -1226,7 +1333,23 @@ pub fn classify_action_risk(target: &SensitiveActionTarget) -> ActionRisk {
                             | "create_note"
                             | "append_note"
                             | "set_timer"
+                            | "start_timer"
+                            | "pause_timer"
+                            | "resume_timer"
+                            | "cancel_timer"
+                            | "cancel_timers"
+                            | "stop_timer"
                             | "create_alarm"
+                            | "add_alarm"
+                            | "set_alarm"
+                            | "update_alarm"
+                            | "toggle_alarm"
+                            | "snooze_alarm"
+                            | "dismiss_alarm"
+                            | "start_stopwatch"
+                            | "stop_stopwatch"
+                            | "lap_stopwatch"
+                            | "reset_stopwatch"
                     ) {
                         ActionRisk::Safe
                     } else if matches!(op.as_str(), "create_event_with_invites" | "send_invite") {
@@ -2801,5 +2924,102 @@ mod tests {
             false,
         );
         assert_eq!(rec_op.as_deref(), Some("record_screen"));
+    }
+
+    #[test]
+    fn issue24_confirmation_gate_and_category_locks_cover_domains_9_10b_11_and_tier3() {
+        let engine = ConfirmationGateEngine::with_timeout(
+            Duration::from_millis(50),
+            Arc::new(MockAuthenticator::ok()),
+        );
+        let no_locks = CategoryLocks::default();
+
+        // Safe bypass checks across Domains 9, 10b, 11, and Domain 7 Clock
+        let safe_requests = [
+            ("open_url", Some("open_url"), Some(serde_json::json!({"url": "https://example.com"}))),
+            ("open_url", Some("web_search"), Some(serde_json::json!({"query": "rust"}))),
+            ("open_url", Some("get_active_tab"), Some(serde_json::json!({"browser": "Safari"}))),
+            ("open_url", Some("extract_page_text"), Some(serde_json::json!({"browser": "Arc"}))),
+            ("open_url", Some("add_to_reading_list"), Some(serde_json::json!({"url": "https://example.com"}))),
+            ("open_url", Some("run_javascript"), Some(serde_json::json!({"browser": "Safari", "js_code": "window.scrollBy(0, 400)"}))),
+            ("open_url", Some("run_javascript"), Some(serde_json::json!({"browser": "Google Chrome", "js_code": "document.title"}))),
+            ("list_shortcuts", None, None),
+            ("show_native_prompt", Some("alert"), Some(serde_json::json!({"message": "Hi"}))),
+            ("lookup_definition", None, Some(serde_json::json!({"word": "serendipity"}))),
+            ("open_maps", Some("directions"), Some(serde_json::json!({"destination": "Cairo"}))),
+            ("open_weather", Some("current"), Some(serde_json::json!({"location": "Cairo"}))),
+            ("open_find_my", None, Some(serde_json::json!({"target": "items"}))),
+            ("open_podcasts", None, None),
+            ("manage_photos", Some("search_photos"), Some(serde_json::json!({"query": "beach"}))),
+            ("manage_photos", Some("start_slideshow"), Some(serde_json::json!({"album_name": "Favorites"}))),
+            ("open_book", None, Some(serde_json::json!({"book_title": "Dune"}))),
+            ("play_audiobook", None, Some(serde_json::json!({"book_title": "Dune"}))),
+            ("play_podcast", None, Some(serde_json::json!({"podcast_name": "Acquired"}))),
+            ("calendar_and_reminders", Some("pause_timer"), None),
+            ("calendar_and_reminders", Some("resume_timer"), None),
+            ("calendar_and_reminders", Some("cancel_timer"), None),
+            ("calendar_and_reminders", Some("update_alarm"), None),
+            ("calendar_and_reminders", Some("snooze_alarm"), None),
+            ("calendar_and_reminders", Some("dismiss_alarm"), None),
+            ("calendar_and_reminders", Some("start_stopwatch"), None),
+            ("calendar_and_reminders", Some("stop_stopwatch"), None),
+            ("calendar_and_reminders", Some("lap_stopwatch"), None),
+            ("calendar_and_reminders", Some("reset_stopwatch"), None),
+        ];
+        for (tool, op, args) in safe_requests {
+            let norm_op = normalize_tier1_operation(tool, op, args.as_ref(), false);
+            let target = SensitiveActionTarget::Tool {
+                name: tool.into(),
+                operation: norm_op,
+                target_summary: "test".into(),
+            };
+            assert_eq!(
+                engine.evaluate_and_wait(&target, tool, &no_locks, false, |_| {}),
+                GateOutcome::SafeAllowed,
+                "expected SafeAllowed for {tool}:{op:?}"
+            );
+        }
+
+        // Sensitive gating & Category Lock checks (fail-closed)
+        let sensitive_requests = [
+            ("open_url", Some("run_javascript"), Some(serde_json::json!({"js_code": "document.querySelector('video').pause()"})), CategoryLock::SystemAndSecurity),
+            ("open_url", Some("open_url"), Some(serde_json::json!({"url": "https://example.com", "js_code": "alert(1)"})), CategoryLock::SystemAndSecurity),
+            ("open_url", Some("run_safe_javascript"), Some(serde_json::json!({"js_code": "document.cookie"})), CategoryLock::SystemAndSecurity),
+            ("open_url", Some("run_javascript"), Some(serde_json::json!({})), CategoryLock::SystemAndSecurity),
+            ("run_shortcut", None, Some(serde_json::json!({"shortcut_name": "Work space"})), CategoryLock::SystemAndSecurity),
+            ("run_terminal_command", None, Some(serde_json::json!({"command": "cargo test"})), CategoryLock::SystemAndSecurity),
+            ("connect_screen_sharing", None, Some(serde_json::json!({"host": "mac-mini.local"})), CategoryLock::SystemAndSecurity),
+            ("control_home", None, Some(serde_json::json!({"home_url": "home://scene/night"})), CategoryLock::SystemAndSecurity),
+            ("manage_photos", Some("export_photos"), Some(serde_json::json!({"query": "beach", "dest_dir": "~/Desktop"})), CategoryLock::SystemAndSecurity),
+            ("manage_photos", Some("delete_photos"), Some(serde_json::json!({"album_name": "Temp"})), CategoryLock::FileDeletion),
+            ("calendar_and_reminders", Some("delete_alarm"), Some(serde_json::json!({"title": "7am"})), CategoryLock::FileDeletion),
+            ("manage_network", Some("toggle_bluetooth"), Some(serde_json::json!({"enabled": false})), CategoryLock::SystemAndSecurity),
+            ("manage_network", Some("set_airdrop"), Some(serde_json::json!({"mode": "Everyone"})), CategoryLock::SystemAndSecurity),
+            ("media_control", Some("record_voice_memo"), Some(serde_json::json!({"title": "Note"})), CategoryLock::SystemAndSecurity),
+            ("media_control", Some("play"), Some(serde_json::json!({"action": "record_voice_memo", "operation": "play"})), CategoryLock::SystemAndSecurity),
+        ];
+        for (tool, op, args, expected_lock) in sensitive_requests {
+            let norm_op = normalize_tier1_operation(tool, op, args.as_ref(), false);
+            let target = SensitiveActionTarget::Tool {
+                name: tool.into(),
+                operation: norm_op.clone(),
+                target_summary: "test".into(),
+            };
+            match classify_action_risk(&target) {
+                ActionRisk::Sensitive { category, .. } => {
+                    assert_eq!(category, expected_lock, "wrong lock for {tool}:{norm_op:?}");
+                }
+                ActionRisk::Safe => panic!("expected Sensitive for {tool}:{op:?}"),
+            }
+            let mut locks = CategoryLocks::default();
+            locks.set_locked(expected_lock, true);
+            assert!(
+                matches!(
+                    engine.evaluate_and_wait(&target, tool, &locks, false, |_| {}),
+                    GateOutcome::CategoryLocked { category, .. } if category == expected_lock
+                ),
+                "expected CategoryLocked for {tool}:{op:?}"
+            );
+        }
     }
 }

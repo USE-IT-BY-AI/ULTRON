@@ -1,4 +1,7 @@
 use super::apps::{AppManagerAdapter, LaunchAppOptions, MacOsAppManager};
+use super::browser::{
+    validate_http_url, BrowserAdapter, BrowserKind, MacOsBrowserAdapter, SearchEngine,
+};
 use super::calendar::{
     CalendarNotesAdapter, ClockOp, CreateEventInput, CreateReminderInput, EventQuery,
     MacOsCalendarNotesAdapter,
@@ -6,6 +9,9 @@ use super::calendar::{
 use super::communication::{
     CallKind, CommunicationAdapter, ContactInfo, CreateContactInput, EmailDraftInput,
     EmailSummary, MacOsCommunicationAdapter, MessageService, UpdateContactInput,
+};
+use super::domain11::{
+    Domain11Adapter, FindMyTarget, MacOsDomain11Adapter, MapsMode, PhotoContainer, WeatherOp,
 };
 use super::files::{FileManagerAdapter, ImageConvertOptions, MacOsFileManager};
 use super::media::{
@@ -15,10 +21,13 @@ use super::media::{
 use super::network::{MacOsNetworkAdapter, NetworkAdapter};
 use super::replies;
 use super::secure_input::{MacOsSecureInputGuard, SecureInputGuard, SecureInputState};
+use super::shortcuts::{MacOsShortcutsAdapter, RunShortcutOptions, ShortcutsAdapter};
 use super::system::{
     MacOsSystemSettingsAdapter, PowerAction, SystemSettingsAdapter, TimeMachineOp,
 };
-use super::utilities::{MacOsUtilityAdapter, NotificationRequest, UtilityAdapter};
+use super::utilities::{
+    MacOsUtilityAdapter, NativePromptKind, NativePromptRequest, NotificationRequest, UtilityAdapter,
+};
 use super::windows::{
     parse_menu_path, MacOsWindowManager, ScreenRect, SnapPreset, SpacesView, WindowManagerAdapter,
     WindowTarget,
@@ -46,52 +55,8 @@ pub struct MacOsUrlOpener;
 
 impl UrlOpenerAdapter for MacOsUrlOpener {
     fn open_url(&self, url: &str) -> Result<(), OsToolError> {
-        run_checked_command("/usr/bin/open", &[url], "open URL").map(|_| ())
+        run_checked_command("/usr/bin/open", &["--", url], "open URL").map(|_| ())
     }
-}
-
-fn validate_http_url(raw: &str) -> Result<String, OsToolError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(OsToolError::InvalidInput(
-            "URL cannot be empty or contain whitespace/control characters".to_string(),
-        ));
-    }
-    let lowered = trimmed.to_ascii_lowercase();
-    let rest = if let Some(r) = lowered.strip_prefix("https://") {
-        r
-    } else if let Some(r) = lowered.strip_prefix("http://") {
-        r
-    } else {
-        return Err(OsToolError::InvalidInput(
-            "only http:// and https:// URLs are supported".to_string(),
-        ));
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
-    let host = host_port.split(':').next().unwrap_or("");
-    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
-        return Err(OsToolError::InvalidInput(format!(
-            "invalid HTTP(S) host in URL '{trimmed}'"
-        )));
-    }
-    Ok(trimmed.to_string())
-}
-
-fn encode_url_query(query: &str) -> String {
-    let mut encoded = String::with_capacity(query.len());
-    for byte in query.as_bytes() {
-        match *byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                encoded.push(*byte as char);
-            }
-            _ => {
-                use std::fmt::Write;
-                let _ = write!(&mut encoded, "%{byte:02X}");
-            }
-        }
-    }
-    encoded
 }
 
 pub struct NativeOsToolExecutor {
@@ -107,6 +72,10 @@ pub struct NativeOsToolExecutor {
     calendar: Arc<dyn CalendarNotesAdapter>,
     communication: Arc<dyn CommunicationAdapter>,
     url_opener: Arc<dyn UrlOpenerAdapter>,
+    has_custom_url_opener: bool,
+    shortcuts: Arc<dyn ShortcutsAdapter>,
+    browser: Arc<dyn BrowserAdapter>,
+    domain11: Arc<dyn Domain11Adapter>,
 }
 
 impl NativeOsToolExecutor {
@@ -118,6 +87,7 @@ impl NativeOsToolExecutor {
         os_executor: Option<Arc<OsExecutor>>,
         secure_input: Arc<dyn SecureInputGuard>,
     ) -> Self {
+        let shortcuts: Arc<dyn ShortcutsAdapter> = Arc::new(MacOsShortcutsAdapter);
         Self {
             apps,
             windows,
@@ -125,12 +95,16 @@ impl NativeOsToolExecutor {
             utilities,
             os_executor,
             secure_input,
-            system: Arc::new(MacOsSystemSettingsAdapter::default()),
-            network: Arc::new(MacOsNetworkAdapter::default()),
-            media: Arc::new(MacOsMediaAdapter::default()),
-            calendar: Arc::new(MacOsCalendarNotesAdapter),
+            system: Arc::new(MacOsSystemSettingsAdapter::default().with_shortcuts(shortcuts.clone())),
+            network: Arc::new(MacOsNetworkAdapter::default().with_shortcuts(shortcuts.clone())),
+            media: Arc::new(MacOsMediaAdapter::default().with_shortcuts(shortcuts.clone())),
+            calendar: Arc::new(MacOsCalendarNotesAdapter::new(shortcuts.clone())),
             communication: Arc::new(MacOsCommunicationAdapter),
             url_opener: Arc::new(MacOsUrlOpener),
+            has_custom_url_opener: false,
+            browser: Arc::new(MacOsBrowserAdapter),
+            domain11: Arc::new(MacOsDomain11Adapter::new(shortcuts.clone())),
+            shortcuts,
         }
     }
 
@@ -159,9 +133,30 @@ impl NativeOsToolExecutor {
         self
     }
 
+    pub fn with_shortcuts(mut self, shortcuts: Arc<dyn ShortcutsAdapter>) -> Self {
+        self.system = Arc::new(MacOsSystemSettingsAdapter::default().with_shortcuts(shortcuts.clone()));
+        self.network = Arc::new(MacOsNetworkAdapter::default().with_shortcuts(shortcuts.clone()));
+        self.media = Arc::new(MacOsMediaAdapter::default().with_shortcuts(shortcuts.clone()));
+        self.calendar = Arc::new(MacOsCalendarNotesAdapter::new(shortcuts.clone()));
+        self.domain11 = Arc::new(MacOsDomain11Adapter::new(shortcuts.clone()));
+        self.shortcuts = shortcuts;
+        self
+    }
+
+    pub fn with_browser(mut self, browser: Arc<dyn BrowserAdapter>) -> Self {
+        self.browser = browser;
+        self
+    }
+
+    pub fn with_domain11(mut self, domain11: Arc<dyn Domain11Adapter>) -> Self {
+        self.domain11 = domain11;
+        self
+    }
+
     #[cfg(test)]
     pub fn with_url_opener(mut self, url_opener: Arc<dyn UrlOpenerAdapter>) -> Self {
         self.url_opener = url_opener;
+        self.has_custom_url_opener = true;
         self
     }
 
@@ -173,6 +168,7 @@ impl NativeOsToolExecutor {
         os_executor: Option<Arc<OsExecutor>>,
         main_thread: Option<Arc<dyn MainThreadRunner>>,
     ) -> Self {
+        let shortcuts: Arc<dyn ShortcutsAdapter> = Arc::new(MacOsShortcutsAdapter);
         Self::new(
             Arc::new(MacOsAppManager),
             Arc::new(MacOsWindowManager::new(main_thread.clone())),
@@ -181,7 +177,10 @@ impl NativeOsToolExecutor {
             os_executor,
             Arc::new(MacOsSecureInputGuard::new(main_thread.clone())),
         )
-        .with_system(Arc::new(MacOsSystemSettingsAdapter::new(main_thread)))
+        .with_shortcuts(shortcuts.clone())
+        .with_system(Arc::new(
+            MacOsSystemSettingsAdapter::new(main_thread).with_shortcuts(shortcuts),
+        ))
     }
 
     fn arg_str<'a>(args: Option<&'a Value>, key: &str) -> Option<&'a str> {
@@ -229,24 +228,82 @@ impl NativeOsToolExecutor {
 
     fn handle_open_url(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
         let args = req.arguments.as_ref();
-        if let Some(raw_url) = Self::arg_str(args, "url") {
-            let validated = validate_http_url(raw_url)?;
-            self.url_opener.open_url(&validated)?;
-            return Ok(replies::opened_url(ar, &validated));
-        }
-        if let Some(query) = Self::arg_str(args, "query") {
-            if query.chars().any(char::is_control) {
-                return Err(OsToolError::InvalidInput(
-                    "search query cannot contain control characters".to_string(),
-                ));
+        let op = req.effective_operation().unwrap_or_default().to_lowercase();
+        let browser = Self::arg_str(args, "browser")
+            .map(BrowserKind::parse)
+            .transpose()?;
+        match op.as_str() {
+            "get_active_tab" | "active_tab" => {
+                let target = browser.unwrap_or(BrowserKind::Safari);
+                let tab = self.browser.get_active_tab(target)?;
+                Ok(replies::active_tab(ar, &tab))
             }
-            let search_url = format!("https://www.google.com/search?q={}", encode_url_query(query));
-            self.url_opener.open_url(&search_url)?;
-            return Ok(replies::searched_web(ar, query));
+            "extract_page_text" | "get_page_text" | "read_page" => {
+                let target = browser.unwrap_or(BrowserKind::Safari);
+                let text = self.browser.extract_page_text(target)?;
+                Ok(replies::page_text(ar, target.app_name(), &text))
+            }
+            "add_to_reading_list" | "reading_list" => {
+                let raw_url = Self::arg_str(args, "url").ok_or_else(|| {
+                    OsToolError::InvalidInput("url is required for add_to_reading_list".to_string())
+                })?;
+                let validated = validate_http_url(raw_url)?;
+                let title = Self::arg_str(args, "title");
+                self.browser.add_to_reading_list(&validated, title)?;
+                Ok(replies::added_to_reading_list(ar, &validated))
+            }
+            "run_javascript" | "run_safe_javascript" | "execute_javascript" | "run_js"
+            | "javascript" | "js" => {
+                let js_code = Self::arg_str(args, "js_code")
+                    .or_else(|| Self::arg_str(args, "script"))
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("js_code is required for run_javascript".to_string())
+                    })?;
+                let target = browser.unwrap_or(BrowserKind::Safari);
+                let result = self.browser.run_javascript(target, js_code)?;
+                Ok(replies::ran_javascript(ar, target.app_name(), &result))
+            }
+            "web_search" | "search" => {
+                let query = Self::arg_str(args, "query").ok_or_else(|| {
+                    OsToolError::InvalidInput("query is required for web_search".to_string())
+                })?;
+                let engine = SearchEngine::parse(Self::arg_str(args, "engine"))?;
+                if browser.is_none() && self.has_custom_url_opener {
+                    let search_url = engine.search_url(query)?;
+                    self.url_opener.open_url(&search_url)?;
+                } else {
+                    let _ = self.browser.web_search(query, engine, browser)?;
+                }
+                Ok(replies::searched_web(ar, query))
+            }
+            "" | "open_url" | "open" => {
+                if let Some(raw_url) = Self::arg_str(args, "url") {
+                    let validated = validate_http_url(raw_url)?;
+                    if browser.is_none() && self.has_custom_url_opener {
+                        self.url_opener.open_url(&validated)?;
+                    } else {
+                        self.browser.open_url(&validated, browser)?;
+                    }
+                    return Ok(replies::opened_url(ar, &validated));
+                }
+                if let Some(query) = Self::arg_str(args, "query") {
+                    let engine = SearchEngine::parse(Self::arg_str(args, "engine"))?;
+                    if browser.is_none() && self.has_custom_url_opener {
+                        let search_url = engine.search_url(query)?;
+                        self.url_opener.open_url(&search_url)?;
+                    } else {
+                        let _ = self.browser.web_search(query, engine, browser)?;
+                    }
+                    return Ok(replies::searched_web(ar, query));
+                }
+                Err(OsToolError::InvalidInput(
+                    "open_url requires a validated 'url' or 'query'".to_string(),
+                ))
+            }
+            other => Err(OsToolError::InvalidInput(format!(
+                "unsupported open_url operation '{other}'"
+            ))),
         }
-        Err(OsToolError::InvalidInput(
-            "open_url requires a validated 'url' or 'query'".to_string(),
-        ))
     }
 
     fn handle_open_application(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
@@ -965,12 +1022,12 @@ impl NativeOsToolExecutor {
                 Ok(replies::text_status(ar, "حالة البطارية", &status))
             }
             "get_low_power_mode" => {
-                let state = self.system.low_power_mode(None)?;
+                let state = self.system.low_power_mode_localized(None, ar)?;
                 Ok(replies::low_power_mode(ar, state))
             }
             "set_low_power_mode" | "low_power_mode" => {
                 let enabled = Self::parse_opt_bool(args, &["enabled", "value"]);
-                let state = self.system.low_power_mode(enabled)?;
+                let state = self.system.low_power_mode_localized(enabled, ar)?;
                 Ok(replies::low_power_mode(ar, state))
             }
             "dark_mode" => {
@@ -981,12 +1038,12 @@ impl NativeOsToolExecutor {
             "brightness" => {
                 let level = Self::parse_brightness_scalar(args, &["level", "value"]);
                 let delta = Self::parse_brightness_scalar(args, &["delta"]);
-                let outcome = self.system.set_brightness(level, delta)?;
+                let outcome = self.system.set_brightness_localized(level, delta, ar)?;
                 Ok(replies::brightness(ar, outcome.value, delta))
             }
             "night_shift" => {
                 let enabled = Self::parse_opt_bool(args, &["enabled", "value"]).unwrap_or(true);
-                let outcome = self.system.set_night_shift(enabled)?;
+                let outcome = self.system.set_night_shift_localized(enabled, ar)?;
                 Ok(replies::feature_toggled_or_opened(
                     ar,
                     "Night Shift",
@@ -997,7 +1054,7 @@ impl NativeOsToolExecutor {
             }
             "true_tone" => {
                 let enabled = Self::parse_opt_bool(args, &["enabled", "value"]).unwrap_or(true);
-                let outcome = self.system.set_true_tone(enabled)?;
+                let outcome = self.system.set_true_tone_localized(enabled, ar)?;
                 Ok(replies::feature_toggled_or_opened(
                     ar,
                     "True Tone",
@@ -1040,7 +1097,7 @@ impl NativeOsToolExecutor {
                         )
                     })
                 });
-                let out = self.system.set_focus_mode(mode, enabled)?;
+                let out = self.system.set_focus_mode_localized(mode, enabled, ar)?;
                 Ok(replies::feature_toggled_or_opened(
                     ar,
                     &format!("Focus ({})", out.label),
@@ -1133,7 +1190,7 @@ impl NativeOsToolExecutor {
             }
             "toggle_bluetooth" => {
                 let enabled = Self::parse_opt_bool(args, &["enabled", "value"]).unwrap_or(true);
-                let outcome = self.network.toggle_bluetooth(enabled)?;
+                let outcome = self.network.toggle_bluetooth_localized(enabled, ar)?;
                 Ok(replies::feature_toggled(
                     ar,
                     "Bluetooth",
@@ -1249,7 +1306,7 @@ impl NativeOsToolExecutor {
                     .ok_or_else(|| {
                         OsToolError::InvalidInput("mode is required for AirDrop".to_string())
                     })?;
-                let applied = self.network.set_airdrop(mode)?;
+                let applied = self.network.set_airdrop_localized(mode, ar)?;
                 Ok(replies::airdrop_set(ar, &applied))
             }
             "speed_test" => {
@@ -1398,14 +1455,17 @@ impl NativeOsToolExecutor {
                 let outcome = self.media.take_screenshot(&opts)?;
                 Ok(replies::screenshot_saved(ar, &outcome.value))
             }
-            "record_screen" | "record_audio" | "record_movie" | "start_recording" => {
+            "record_screen" | "record_audio" | "record_voice_memo" | "voice_memo"
+            | "record_movie" | "start_recording" => {
                 let kind = match op.as_str() {
+                    "record_voice_memo" | "voice_memo" => RecordingKind::VoiceMemo,
                     "record_audio" => RecordingKind::Audio,
                     "record_movie" => RecordingKind::Movie,
                     _ => match Self::arg_str(args, "kind")
                         .map(str::to_lowercase)
                         .as_deref()
                     {
+                        Some("voice_memo") => RecordingKind::VoiceMemo,
                         Some("audio") => RecordingKind::Audio,
                         Some("movie") | Some("video") => RecordingKind::Movie,
                         _ => RecordingKind::Screen,
@@ -1414,8 +1474,8 @@ impl NativeOsToolExecutor {
                 if matches!(kind, RecordingKind::Screen) {
                     self.ensure_screen_capture_safe(ar, "screen recordings", "تسجيل الشاشة")?;
                 }
-                let out = Self::arg_str(args, "output_path");
-                let started = self.media.start_recording(kind, out)?;
+                let out = Self::arg_str(args, "output_path").or_else(|| Self::arg_str(args, "title"));
+                let started = self.media.start_recording_localized(kind, out, ar)?;
                 Ok(replies::msg(
                     ar,
                     format!("Started {started} recording."),
@@ -1423,7 +1483,7 @@ impl NativeOsToolExecutor {
                 ))
             }
             "stop_recording" => {
-                let _ = self.media.stop_recording()?;
+                let _ = self.media.stop_recording_localized(ar)?;
                 Ok(replies::msg(
                     ar,
                     "Stopped active recording.".to_string(),
@@ -1667,24 +1727,24 @@ impl NativeOsToolExecutor {
                     format!("تم حذف الملاحظة '{deleted}'."),
                 ))
             }
-            "set_timer" | "create_alarm" => {
-                let clock_op = if op == "set_timer" {
-                    ClockOp::SetTimer
-                } else {
-                    ClockOp::CreateAlarm
-                };
+            other if ClockOp::parse(other).is_some() => {
+                let clock_op = ClockOp::parse(other).expect("checked Some");
                 let when_or_secs = Self::arg_str(args, "when")
+                    .or_else(|| Self::arg_str(args, "alarm_id"))
                     .map(str::to_string)
-                    .or_else(|| Self::arg_u32(args, "duration_seconds").map(|s| s.to_string()))
-                    .ok_or_else(|| {
-                        OsToolError::InvalidInput("when or duration_seconds is required".to_string())
-                    })?;
-                let outcome = self.calendar.set_timer_or_alarm(
+                    .or_else(|| Self::arg_u32(args, "duration_seconds").map(|s| s.to_string()));
+                if clock_op.requires_value() && when_or_secs.is_none() {
+                    return Err(OsToolError::InvalidInput(
+                        "when or duration_seconds is required".to_string(),
+                    ));
+                }
+                let outcome = self.calendar.execute_clock_op(
                     clock_op,
                     Self::arg_str(args, "title"),
-                    &when_or_secs,
+                    when_or_secs.as_deref(),
+                    ar,
                 )?;
-                Ok(replies::clock_result(ar, op == "set_timer", &outcome))
+                Ok(replies::clock_op_result(ar, clock_op, &outcome))
             }
             other => Err(OsToolError::InvalidInput(format!(
                 "unsupported calendar_and_reminders operation '{other}'"
@@ -1968,6 +2028,338 @@ impl NativeOsToolExecutor {
                 "unsupported manage_contacts operation '{other}'"
             ))),
         }
+    }
+
+    fn handle_list_shortcuts(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
+        let folder = Self::arg_str(req.arguments.as_ref(), "folder");
+        let items = self.shortcuts.list_shortcuts(folder)?;
+        Ok(replies::shortcuts_listed(ar, &items))
+    }
+
+    fn handle_run_shortcut(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
+        let args = req.arguments.as_ref();
+        let name = Self::arg_str(args, "shortcut_name")
+            .or_else(|| Self::arg_str(args, "name"))
+            .ok_or_else(|| {
+                OsToolError::InvalidInput("shortcut_name is required for run_shortcut".to_string())
+            })?;
+        let opts = RunShortcutOptions {
+            input_text: Self::arg_str(args, "input_text"),
+            input_path: Self::arg_str(args, "input_path"),
+            output_path: Self::arg_str(args, "output_path"),
+        };
+        let out = self.shortcuts.run_named_shortcut(name, &opts, ar)?;
+        Ok(replies::shortcut_ran(ar, name, &out))
+    }
+
+    fn handle_run_terminal_command(
+        &self,
+        req: &OsToolRequest,
+        ar: bool,
+    ) -> Result<String, OsToolError> {
+        let args = req.arguments.as_ref();
+        let cmd = Self::arg_str(args, "command").ok_or_else(|| {
+            OsToolError::InvalidInput("command is required for run_terminal_command".to_string())
+        })?;
+        let terminal_app = Self::arg_str(args, "terminal_app");
+        let app = self.utilities.run_terminal_command(cmd, terminal_app)?;
+        Ok(replies::terminal_command_ran(ar, &app, cmd))
+    }
+
+    fn handle_connect_screen_sharing(
+        &self,
+        req: &OsToolRequest,
+        ar: bool,
+    ) -> Result<String, OsToolError> {
+        let args = req.arguments.as_ref();
+        let host = Self::arg_str(args, "host").ok_or_else(|| {
+            OsToolError::InvalidInput("host is required for connect_screen_sharing".to_string())
+        })?;
+        let connected = self.utilities.connect_screen_sharing(host)?;
+        Ok(replies::screen_sharing_opened(ar, &connected))
+    }
+
+    fn handle_show_native_prompt(
+        &self,
+        req: &OsToolRequest,
+        ar: bool,
+    ) -> Result<String, OsToolError> {
+        let args = req.arguments.as_ref();
+        let kind = NativePromptKind::parse(req.effective_operation().as_deref())?;
+        let prompt = NativePromptRequest {
+            kind,
+            title: Self::arg_str(args, "title").unwrap_or("ULTRON").to_string(),
+            message: Self::arg_str(args, "message")
+                .or_else(|| Self::arg_str(args, "body"))
+                .unwrap_or("")
+                .to_string(),
+            buttons: Self::arg_str_list(args, "buttons"),
+            items: Self::arg_str_list(args, "items"),
+            default_answer: Self::arg_str(args, "default_answer").map(str::to_string),
+        };
+        let out = self.utilities.show_native_prompt(&prompt)?;
+        Ok(replies::native_prompt_result(ar, &out))
+    }
+
+    fn handle_lookup_definition(
+        &self,
+        req: &OsToolRequest,
+        ar: bool,
+    ) -> Result<String, OsToolError> {
+        let word = Self::arg_str(req.arguments.as_ref(), "word").ok_or_else(|| {
+            OsToolError::InvalidInput("word is required for lookup_definition".to_string())
+        })?;
+        let outcome = self.domain11.lookup_definition(word)?;
+        Ok(replies::definition_result(ar, &outcome.value))
+    }
+
+    fn handle_open_maps(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
+        let args = req.arguments.as_ref();
+        let op = req.effective_operation().unwrap_or_default().to_lowercase();
+        let destination = Self::arg_str(args, "destination");
+        if op == "directions" || destination.is_some() {
+            let dest = destination
+                .or_else(|| Self::arg_str(args, "query"))
+                .ok_or_else(|| {
+                    OsToolError::InvalidInput("destination is required for Maps directions".to_string())
+                })?;
+            let mode = MapsMode::parse(Self::arg_str(args, "mode"))?;
+            let source = Self::arg_str(args, "source");
+            self.domain11.open_maps_directions(dest, source, mode)?;
+            return Ok(replies::maps_opened(ar, dest, true));
+        }
+        let query = Self::arg_str(args, "query").ok_or_else(|| {
+            OsToolError::InvalidInput("query or destination is required for open_maps".to_string())
+        })?;
+        self.domain11.open_maps_search(query)?;
+        Ok(replies::maps_opened(ar, query, false))
+    }
+
+    fn handle_open_weather(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
+        let args = req.arguments.as_ref();
+        let op = WeatherOp::parse(req.effective_operation().as_deref())?;
+        let loc = Self::arg_str(args, "location");
+        let output = self.domain11.open_weather(op, loc, ar)?;
+        Ok(replies::weather_result(ar, &output, loc))
+    }
+
+    fn handle_open_find_my(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
+        let target = FindMyTarget::parse(Self::arg_str(req.arguments.as_ref(), "target"))?;
+        let opened = self.domain11.open_find_my(target)?;
+        Ok(replies::find_my_opened(ar, opened))
+    }
+
+    fn handle_open_podcasts(&self, ar: bool) -> Result<String, OsToolError> {
+        self.domain11.open_podcasts()?;
+        Ok(replies::podcasts_opened(ar))
+    }
+
+    fn resolve_photo_container_target(
+        &self,
+        req: &OsToolRequest,
+        ar: bool,
+    ) -> Result<Result<PhotoContainer, AmbiguousToolPayload>, OsToolError> {
+        let args = req.arguments.as_ref();
+        if let Some(target_id) = Self::arg_str(args, "target_id") {
+            let kind = Self::arg_str(args, "target_type")
+                .unwrap_or("album")
+                .to_lowercase();
+            let name = Self::arg_str(args, "album_name")
+                .or_else(|| Self::arg_str(args, "query"))
+                .unwrap_or(target_id)
+                .to_string();
+            return Ok(Ok(PhotoContainer {
+                id: target_id.to_string(),
+                name,
+                kind,
+            }));
+        }
+        let q = Self::arg_str(args, "album_name")
+            .or_else(|| Self::arg_str(args, "query"))
+            .ok_or_else(|| {
+                OsToolError::InvalidInput(
+                    "album_name, query, or target_id is required for delete_photos".to_string(),
+                )
+            })?;
+        let kind = Self::arg_str(args, "target_type");
+        let matches = self.domain11.list_photo_containers(q, kind)?;
+        if matches.is_empty() {
+            return Err(OsToolError::Execution(format!(
+                "no Photos album or folder matched '{q}'"
+            )));
+        }
+        if matches.len() == 1 {
+            return Ok(Ok(matches.into_iter().next().unwrap()));
+        }
+        let candidates: Vec<OsToolCandidate> = matches
+            .iter()
+            .take(5)
+            .map(|c| {
+                let mut arg_map = serde_json::Map::new();
+                arg_map.insert("operation".to_string(), json!("delete_photos"));
+                arg_map.insert("target_id".to_string(), json!(c.id));
+                arg_map.insert("target_type".to_string(), json!(c.kind));
+                arg_map.insert("album_name".to_string(), json!(c.name));
+                OsToolCandidate {
+                    label: format!("{} ({})", c.name, c.kind),
+                    score: None,
+                    arguments: Some(Value::Object(arg_map)),
+                }
+            })
+            .collect();
+        let choice_labels: Vec<String> = candidates.iter().take(3).map(|c| c.label.clone()).collect();
+        let question = if ar {
+            format!(
+                "تم العثور على عدة ألبومات أو مجلدات صور مطابقة لـ '{q}'. أيّها تريد حذفه: {}؟",
+                choice_labels.join("، ")
+            )
+        } else {
+            format!(
+                "Multiple Photos albums or folders matched '{q}'. Which one should I delete: {}?",
+                choice_labels.join(", ")
+            )
+        };
+        let summary = if ar {
+            format!("تم العثور على {} عناصر مطابقة في الصور لـ '{q}'.", matches.len())
+        } else {
+            format!("Multiple Photos items ({}) matched '{q}'.", matches.len())
+        };
+        Ok(Err(AmbiguousToolPayload {
+            summary,
+            is_safe: false,
+            rankable: false,
+            candidates,
+            question: Some(question),
+        }))
+    }
+
+    fn handle_manage_photos_outcome(
+        &self,
+        req: &OsToolRequest,
+        ar: bool,
+    ) -> Result<ToolExecutionOutcome, OsToolError> {
+        let args = req.arguments.as_ref();
+        let op = req.effective_operation().unwrap_or_default().to_lowercase();
+        match op.as_str() {
+            "search" | "search_photos" => {
+                let q = Self::arg_str(args, "query").ok_or_else(|| {
+                    OsToolError::InvalidInput("query is required for search_photos".to_string())
+                })?;
+                let limit = Self::arg_u32(args, "limit").unwrap_or(10) as usize;
+                let items = self.domain11.search_photos(q, limit)?;
+                Ok(ToolExecutionOutcome::Executed(replies::photos_listed(ar, &items)))
+            }
+            "slideshow" | "start_slideshow" => {
+                let album = Self::arg_str(args, "album_name");
+                let q = Self::arg_str(args, "query");
+                let started = self.domain11.start_slideshow(album, q)?;
+                Ok(ToolExecutionOutcome::Executed(replies::slideshow_started(ar, &started)))
+            }
+            "export" | "export_photos" => {
+                let q = Self::arg_str(args, "query")
+                    .or_else(|| Self::arg_str(args, "album_name"))
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("query is required for export_photos".to_string())
+                    })?;
+                let dest = Self::arg_str(args, "dest_dir")
+                    .or_else(|| Self::arg_str(args, "output_path"))
+                    .ok_or_else(|| {
+                        OsToolError::InvalidInput("dest_dir is required for export_photos".to_string())
+                    })?;
+                let originals = Self::arg_bool(args, "originals").unwrap_or(false);
+                let summary = self.domain11.export_photos(q, dest, originals)?;
+                Ok(ToolExecutionOutcome::Executed(replies::photos_exported(ar, &summary)))
+            }
+            "delete" | "delete_photos" | "delete_album" | "delete_folder" => {
+                match self.resolve_photo_container_target(req, ar)? {
+                    Err(ambiguous) => Ok(ToolExecutionOutcome::Ambiguous(ambiguous)),
+                    Ok(container) => {
+                        let removed = self
+                            .domain11
+                            .delete_photo_container(&container.id, &container.kind)?;
+                        Ok(ToolExecutionOutcome::Executed(replies::photo_container_deleted(
+                            ar,
+                            &container.kind,
+                            &removed,
+                        )))
+                    }
+                }
+            }
+            other => Err(OsToolError::InvalidInput(format!(
+                "unsupported manage_photos operation '{other}'"
+            ))),
+        }
+    }
+
+    fn handle_books_shortcut(
+        &self,
+        req: &OsToolRequest,
+        ar: bool,
+        is_audiobook: bool,
+    ) -> Result<String, OsToolError> {
+        let title = Self::arg_str(req.arguments.as_ref(), "book_title")
+            .or_else(|| Self::arg_str(req.arguments.as_ref(), "title"));
+        let out = if is_audiobook {
+            self.domain11.play_audiobook(title, ar)?
+        } else {
+            self.domain11.open_book(title, ar)?
+        };
+        let (label_en, label_ar) = match (is_audiobook, title) {
+            (false, Some(t)) => (
+                format!("Opened book '{t}' in Apple Books."),
+                format!("تم فتح الكتاب '{t}' في Apple Books."),
+            ),
+            (false, None) => (
+                "Opened most recent book in Apple Books.".to_string(),
+                "تم فتح أحدث كتاب في Apple Books.".to_string(),
+            ),
+            (true, Some(t)) => (
+                format!("Playing audiobook '{t}' in Apple Books."),
+                format!("تم تشغيل الكتاب الصوتي '{t}' في Apple Books."),
+            ),
+            (true, None) => (
+                "Resumed most recent audiobook in Apple Books.".to_string(),
+                "تم استئناف أحدث كتاب صوتي في Apple Books.".to_string(),
+            ),
+        };
+        Ok(replies::shortcut_action_done(ar, label_en, label_ar, &out))
+    }
+
+    fn handle_open_book(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
+        self.handle_books_shortcut(req, ar, false)
+    }
+
+    fn handle_play_audiobook(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
+        self.handle_books_shortcut(req, ar, true)
+    }
+
+    fn handle_play_podcast(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
+        let name = Self::arg_str(req.arguments.as_ref(), "podcast_name")
+            .or_else(|| Self::arg_str(req.arguments.as_ref(), "query"))
+            .ok_or_else(|| {
+                OsToolError::InvalidInput("podcast_name is required for play_podcast".to_string())
+            })?;
+        let out = self.domain11.play_podcast(name, ar)?;
+        Ok(replies::shortcut_action_done(
+            ar,
+            format!("Playing podcast '{name}'."),
+            format!("تم تشغيل البودكاست '{name}'."),
+            &out,
+        ))
+    }
+
+    fn handle_control_home(&self, req: &OsToolRequest, ar: bool) -> Result<String, OsToolError> {
+        let args = req.arguments.as_ref();
+        let home_url = Self::arg_str(args, "home_url");
+        let target = Self::arg_str(args, "target");
+        let out = self.domain11.control_home(home_url, target, ar)?;
+        let label = target.or(home_url).unwrap_or("Home");
+        Ok(replies::shortcut_action_done(
+            ar,
+            format!("Executed Home action for '{label}'."),
+            format!("تم تنفيذ إجراء تطبيق المنزل لـ '{label}'."),
+            &out,
+        ))
     }
 
     fn handle_send_message_outcome(
@@ -2387,6 +2779,22 @@ impl ToolExecutor for NativeOsToolExecutor {
                     }
                 }
             }
+            ("manage_photos", "delete" | "delete_photos" | "delete_album" | "delete_folder") => {
+                match self
+                    .resolve_photo_container_target(request, ar)
+                    .map_err(|e| replies::format_error(ar, e))?
+                {
+                    Err(ambiguous) => Ok(Some(PreparedSensitiveTarget::Ambiguous(ambiguous))),
+                    Ok(container) => {
+                        let confirmation_label = if ar {
+                            format!("حذف {} الصور '{}'", container.kind, container.name)
+                        } else {
+                            format!("Delete Photos {} '{}'", container.kind, container.name)
+                        };
+                        Ok(Some(PreparedSensitiveTarget::Ready { confirmation_label }))
+                    }
+                }
+            }
             _ => Ok(None),
         }
     }
@@ -2443,6 +2851,49 @@ impl ToolExecutor for NativeOsToolExecutor {
             "manage_contacts" => self.handle_manage_contacts_outcome(request, ar),
             "open_url" => self
                 .handle_open_url(request, ar)
+                .map(ToolExecutionOutcome::Executed),
+            "list_shortcuts" => self
+                .handle_list_shortcuts(request, ar)
+                .map(ToolExecutionOutcome::Executed),
+            "run_shortcut" => self
+                .handle_run_shortcut(request, ar)
+                .map(ToolExecutionOutcome::Executed),
+            "run_terminal_command" => self
+                .handle_run_terminal_command(request, ar)
+                .map(ToolExecutionOutcome::Executed),
+            "connect_screen_sharing" => self
+                .handle_connect_screen_sharing(request, ar)
+                .map(ToolExecutionOutcome::Executed),
+            "show_native_prompt" => self
+                .handle_show_native_prompt(request, ar)
+                .map(ToolExecutionOutcome::Executed),
+            "lookup_definition" => self
+                .handle_lookup_definition(request, ar)
+                .map(ToolExecutionOutcome::Executed),
+            "open_maps" => self
+                .handle_open_maps(request, ar)
+                .map(ToolExecutionOutcome::Executed),
+            "open_weather" => self
+                .handle_open_weather(request, ar)
+                .map(ToolExecutionOutcome::Executed),
+            "open_find_my" => self
+                .handle_open_find_my(request, ar)
+                .map(ToolExecutionOutcome::Executed),
+            "open_podcasts" => self
+                .handle_open_podcasts(ar)
+                .map(ToolExecutionOutcome::Executed),
+            "manage_photos" => self.handle_manage_photos_outcome(request, ar),
+            "open_book" => self
+                .handle_open_book(request, ar)
+                .map(ToolExecutionOutcome::Executed),
+            "play_audiobook" => self
+                .handle_play_audiobook(request, ar)
+                .map(ToolExecutionOutcome::Executed),
+            "play_podcast" => self
+                .handle_play_podcast(request, ar)
+                .map(ToolExecutionOutcome::Executed),
+            "control_home" => self
+                .handle_control_home(request, ar)
                 .map(ToolExecutionOutcome::Executed),
             other => Err(OsToolError::InvalidInput(format!(
                 "tool '{other}' is not handled by native OS executor"
@@ -4425,5 +4876,439 @@ mod tests {
             ..Default::default()
         }).unwrap();
         assert!(matches!(resolved, ToolExecutionOutcome::Executed(msg) if msg.contains("Alice Updated")));
+    }
+
+    #[test]
+    fn issue24_domains_9_10b_11_and_shortcuts_pack_execute_in_en_and_ar() {
+        use crate::os_tools::browser::ActiveTabInfo;
+        use crate::os_tools::calendar::ClockOutcome;
+        use crate::os_tools::domain11::{DefinitionResult, PhotoItem};
+        use crate::os_tools::shortcuts::RunShortcutOptions;
+        use crate::os_tools::ExecutionPath;
+        use crate::os_tools::FallbackOutcome;
+
+        #[derive(Default)]
+        struct MockBrowser(Mutex<Vec<String>>);
+        impl BrowserAdapter for MockBrowser {
+            fn open_url(&self, url: &str, browser: Option<BrowserKind>) -> Result<(), OsToolError> {
+                self.0.lock().unwrap().push(format!("open:{url}:{browser:?}"));
+                Ok(())
+            }
+            fn web_search(&self, q: &str, e: SearchEngine, b: Option<BrowserKind>) -> Result<String, OsToolError> {
+                let u = e.search_url(q)?;
+                self.0.lock().unwrap().push(format!("search:{u}:{b:?}"));
+                Ok(u)
+            }
+            fn get_active_tab(&self, b: BrowserKind) -> Result<ActiveTabInfo, OsToolError> {
+                Ok(ActiveTabInfo {
+                    browser: b.app_name().to_string(),
+                    title: "ULTRON Repo".to_string(),
+                    url: "https://github.com/USE-IT-BY-AI/ULTRON".to_string(),
+                })
+            }
+            fn extract_page_text(&self, b: BrowserKind) -> Result<String, OsToolError> {
+                Ok(format!("Readable content from {}", b.app_name()))
+            }
+            fn add_to_reading_list(&self, url: &str, title: Option<&str>) -> Result<(), OsToolError> {
+                self.0.lock().unwrap().push(format!("rl:{url}:{}", title.unwrap_or("")));
+                Ok(())
+            }
+            fn run_javascript(&self, b: BrowserKind, js: &str) -> Result<String, OsToolError> {
+                self.0.lock().unwrap().push(format!("js:{}:{js}", b.app_name()));
+                Ok("scrolled".to_string())
+            }
+        }
+
+        struct MockShortcuts {
+            installed: Vec<String>,
+            calls: Mutex<Vec<String>>,
+        }
+        impl ShortcutsAdapter for MockShortcuts {
+            fn list_shortcuts(&self, _folder: Option<&str>) -> Result<Vec<String>, OsToolError> {
+                Ok(self.installed.clone())
+            }
+            fn run_shortcut(&self, name: &str, opts: &RunShortcutOptions<'_>) -> Result<String, OsToolError> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("{name}:{}", opts.input_text.unwrap_or("")));
+                Ok(format!("ok:{name}"))
+            }
+        }
+
+        #[derive(Default)]
+        struct MockUtil10b(Mutex<Vec<String>>);
+        impl UtilityAdapter for MockUtil10b {
+            fn read_clipboard(&self) -> Result<Option<String>, OsToolError> { Ok(None) }
+            fn write_clipboard(&self, _: &str) -> Result<(), OsToolError> { Ok(()) }
+            fn send_notification(&self, _: &NotificationRequest) -> Result<NotificationDelivery, OsToolError> {
+                Ok(NotificationDelivery { backend: NotificationBackend::OsascriptUnbundledFallback })
+            }
+            fn run_terminal_command(&self, cmd: &str, app: Option<&str>) -> Result<String, OsToolError> {
+                self.0.lock().unwrap().push(format!("term:{cmd}"));
+                Ok(app.unwrap_or("Terminal").to_string())
+            }
+            fn connect_screen_sharing(&self, host: &str) -> Result<String, OsToolError> {
+                self.0.lock().unwrap().push(format!("vnc:{host}"));
+                Ok(host.to_string())
+            }
+            fn show_native_prompt(&self, p: &NativePromptRequest) -> Result<String, OsToolError> {
+                self.0.lock().unwrap().push(format!("prompt:{:?}:{}", p.kind, p.title));
+                Ok("OK".to_string())
+            }
+        }
+
+        #[derive(Default)]
+        struct MockDomain11(Mutex<Vec<String>>);
+        impl Domain11Adapter for MockDomain11 {
+            fn lookup_definition(&self, word: &str) -> Result<FallbackOutcome<DefinitionResult>, OsToolError> {
+                Ok(FallbackOutcome {
+                    value: DefinitionResult {
+                        word: word.to_string(),
+                        definition: Some("happy chance".to_string()),
+                        opened_dictionary_app: false,
+                    },
+                    path: ExecutionPath::Native,
+                    used_fallback: false,
+                })
+            }
+            fn open_maps_search(&self, q: &str) -> Result<String, OsToolError> {
+                self.0.lock().unwrap().push(format!("maps_search:{q}"));
+                Ok(q.to_string())
+            }
+            fn open_maps_directions(&self, d: &str, s: Option<&str>, m: MapsMode) -> Result<String, OsToolError> {
+                self.0.lock().unwrap().push(format!("maps_dir:{d}:{}:{:?}", s.unwrap_or(""), m));
+                Ok(d.to_string())
+            }
+            fn open_weather(&self, op: WeatherOp, loc: Option<&str>, _: bool) -> Result<String, OsToolError> {
+                Ok(format!("weather:{}:{}", op.as_str(), loc.unwrap_or("")))
+            }
+            fn open_find_my(&self, t: FindMyTarget) -> Result<FindMyTarget, OsToolError> { Ok(t) }
+            fn open_podcasts(&self) -> Result<(), OsToolError> { Ok(()) }
+            fn search_photos(&self, q: &str, _: usize) -> Result<Vec<PhotoItem>, OsToolError> {
+                Ok(vec![PhotoItem { id: "p-1".into(), name: format!("Beach {q}"), filename: "IMG_1.JPG".into() }])
+            }
+            fn start_slideshow(&self, album: Option<&str>, q: Option<&str>) -> Result<String, OsToolError> {
+                Ok(album.or(q).unwrap_or("all").to_string())
+            }
+            fn export_photos(&self, q: &str, dest: &str, _: bool) -> Result<String, OsToolError> {
+                Ok(format!("2 items for {q} -> {dest}"))
+            }
+            fn list_photo_containers(&self, q: &str, _: Option<&str>) -> Result<Vec<PhotoContainer>, OsToolError> {
+                if q == "Trip" {
+                    Ok(vec![
+                        PhotoContainer { id: "a-1".into(), name: "Trip 2024".into(), kind: "album".into() },
+                        PhotoContainer { id: "a-2".into(), name: "Trip 2025".into(), kind: "album".into() },
+                    ])
+                } else {
+                    Ok(vec![PhotoContainer { id: "a-9".into(), name: q.into(), kind: "album".into() }])
+                }
+            }
+            fn delete_photo_container(&self, id: &str, _: &str) -> Result<String, OsToolError> {
+                self.0.lock().unwrap().push(format!("del_photo:{id}"));
+                Ok(format!("Album {id}"))
+            }
+            fn open_book(&self, t: Option<&str>, _: bool) -> Result<String, OsToolError> {
+                Ok(t.unwrap_or("recent").to_string())
+            }
+            fn play_audiobook(&self, t: Option<&str>, _: bool) -> Result<String, OsToolError> {
+                Ok(t.unwrap_or("recent").to_string())
+            }
+            fn play_podcast(&self, name: &str, _: bool) -> Result<String, OsToolError> {
+                Ok(name.to_string())
+            }
+            fn control_home(&self, url: Option<&str>, target: Option<&str>, _: bool) -> Result<String, OsToolError> {
+                Ok(url.or(target).unwrap_or("").to_string())
+            }
+        }
+
+        type ClockCallRecord = (ClockOp, Option<String>, Option<String>, bool);
+        struct MockClockCalendar(Mutex<Vec<ClockCallRecord>>);
+        impl CalendarNotesAdapter for MockClockCalendar {
+            fn list_calendars(&self) -> Result<Vec<String>, OsToolError> { Ok(vec![]) }
+            fn list_events(&self, _: &EventQuery) -> Result<Vec<crate::os_tools::calendar::CalendarEventInfo>, OsToolError> { Ok(vec![]) }
+            fn create_event(&self, _: &CreateEventInput) -> Result<crate::os_tools::calendar::CalendarEventInfo, OsToolError> { unreachable!() }
+            fn delete_event(&self, _: &str, _: Option<&str>) -> Result<String, OsToolError> { unreachable!() }
+            fn list_reminders(&self, _: Option<&str>, _: bool) -> Result<Vec<crate::os_tools::calendar::ReminderInfo>, OsToolError> { Ok(vec![]) }
+            fn create_reminder(&self, _: &CreateReminderInput) -> Result<crate::os_tools::calendar::ReminderInfo, OsToolError> { unreachable!() }
+            fn complete_reminder(&self, _: &str, _: Option<&str>) -> Result<String, OsToolError> { unreachable!() }
+            fn delete_reminder(&self, _: &str, _: Option<&str>) -> Result<String, OsToolError> { unreachable!() }
+            fn open_calendar_view(&self, _: &str, _: Option<&str>) -> Result<String, OsToolError> { unreachable!() }
+            fn list_notes(&self, _: Option<&str>, _: usize) -> Result<Vec<crate::os_tools::calendar::NoteSummary>, OsToolError> { Ok(vec![]) }
+            fn search_notes(&self, _: &str, _: usize) -> Result<Vec<crate::os_tools::calendar::NoteSummary>, OsToolError> { Ok(vec![]) }
+            fn get_note(&self, _: &str, _: Option<&str>) -> Result<crate::os_tools::calendar::NoteContent, OsToolError> { unreachable!() }
+            fn create_note(&self, _: &str, _: &str, _: Option<&str>) -> Result<String, OsToolError> { unreachable!() }
+            fn append_note(&self, _: &str, _: &str, _: Option<&str>) -> Result<String, OsToolError> { unreachable!() }
+            fn delete_note(&self, _: &str, _: Option<&str>) -> Result<String, OsToolError> { unreachable!() }
+            fn set_timer_or_alarm(&self, _: ClockOp, _: Option<&str>, _: &str) -> Result<ClockOutcome, OsToolError> { unreachable!() }
+            fn execute_clock_op(
+                &self,
+                op: ClockOp,
+                label: Option<&str>,
+                when_or_seconds: Option<&str>,
+                ar: bool,
+            ) -> Result<ClockOutcome, OsToolError> {
+                self.0.lock().unwrap().push((
+                    op,
+                    label.map(str::to_string),
+                    when_or_seconds.map(str::to_string),
+                    ar,
+                ));
+                Ok(ClockOutcome {
+                    target: when_or_seconds.or(label).unwrap_or("ok").to_string(),
+                    opened_clock_only: false,
+                })
+            }
+        }
+
+        let browser = Arc::new(MockBrowser::default());
+        let shortcuts = Arc::new(MockShortcuts {
+            installed: vec!["Work space".into()],
+            calls: Mutex::new(vec![]),
+        });
+        let util = Arc::new(MockUtil10b::default());
+        let d11 = Arc::new(MockDomain11::default());
+        let clock = Arc::new(MockClockCalendar(Mutex::new(vec![])));
+
+        let exec = NativeOsToolExecutor::new(
+            Arc::new(MockApps::default()),
+            Arc::new(MockWindows::default()),
+            Arc::new(MockFiles::default()),
+            util.clone(),
+            None,
+            Arc::new(StaticSecureInput(SecureInputState::Clear)),
+        )
+        .with_browser(browser.clone())
+        .with_shortcuts(shortcuts.clone())
+        .with_domain11(d11.clone())
+        .with_calendar(clock.clone());
+
+        // Domain 9
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "b1".into(),
+            tool_name: "open_url".into(),
+            operation: Some("get_active_tab".into()),
+            arguments: Some(json!({"operation": "get_active_tab", "browser": "Arc"})),
+            ..Default::default()
+        }).unwrap().contains("ULTRON Repo"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "b2".into(),
+            tool_name: "open_url".into(),
+            operation: Some("extract_page_text".into()),
+            language: Some("ar".into()),
+            arguments: Some(json!({"operation": "extract_page_text", "browser": "Google Chrome"})),
+            ..Default::default()
+        }).unwrap().contains("نص الصفحة"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "b3".into(),
+            tool_name: "open_url".into(),
+            operation: Some("add_to_reading_list".into()),
+            arguments: Some(json!({"operation": "add_to_reading_list", "url": "https://example.com", "title": "Ex"})),
+            ..Default::default()
+        }).unwrap().contains("Reading List"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "b4".into(),
+            tool_name: "open_url".into(),
+            operation: Some("run_javascript".into()),
+            arguments: Some(json!({"operation": "run_javascript", "browser": "Safari", "js_code": "window.scrollBy(0, 400)"})),
+            ..Default::default()
+        }).unwrap().contains("scrolled"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "b5".into(),
+            tool_name: "open_url".into(),
+            operation: Some("web_search".into()),
+            arguments: Some(json!({"operation": "web_search", "query": "CoreAudio", "engine": "duckduckgo"})),
+            ..Default::default()
+        }).unwrap().contains("CoreAudio"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "b-bad".into(),
+            tool_name: "open_url".into(),
+            operation: Some("get_active_tab".into()),
+            arguments: Some(json!({"operation": "get_active_tab", "browser": "Unknown"})),
+            ..Default::default()
+        }).is_err());
+
+        // Domain 10b
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "u1".into(),
+            tool_name: "list_shortcuts".into(),
+            ..Default::default()
+        }).unwrap().contains("Work space"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "u2".into(),
+            tool_name: "run_shortcut".into(),
+            arguments: Some(json!({"shortcut_name": "Work space"})),
+            ..Default::default()
+        }).unwrap().contains("ok:Work space"));
+        let missing_pack = exec.execute(&OsToolRequest {
+            request_id: "u2-miss".into(),
+            tool_name: "run_shortcut".into(),
+            language: Some("ar".into()),
+            arguments: Some(json!({"shortcut_name": "ULTRON Focus"})),
+            ..Default::default()
+        }).unwrap_err();
+        assert!(missing_pack.contains("ULTRON Shortcuts Pack") && missing_pack.contains("ULTRON Focus"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "u3".into(),
+            tool_name: "run_terminal_command".into(),
+            arguments: Some(json!({"command": "cargo test"})),
+            ..Default::default()
+        }).unwrap().contains("cargo test"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "u4".into(),
+            tool_name: "connect_screen_sharing".into(),
+            arguments: Some(json!({"host": "mac-mini.local"})),
+            ..Default::default()
+        }).unwrap().contains("mac-mini.local"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "u5".into(),
+            tool_name: "show_native_prompt".into(),
+            operation: Some("alert".into()),
+            arguments: Some(json!({"operation": "alert", "title": "Confirm", "message": "Proceed?"})),
+            ..Default::default()
+        }).unwrap().contains("OK"));
+
+        // Domain 11
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "d1".into(),
+            tool_name: "lookup_definition".into(),
+            arguments: Some(json!({"word": "serendipity"})),
+            ..Default::default()
+        }).unwrap().contains("happy chance"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "d2".into(),
+            tool_name: "open_maps".into(),
+            operation: Some("directions".into()),
+            arguments: Some(json!({"operation": "directions", "destination": "Cairo Airport", "mode": "driving"})),
+            ..Default::default()
+        }).unwrap().contains("Cairo Airport"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "d3".into(),
+            tool_name: "open_weather".into(),
+            operation: Some("current".into()),
+            arguments: Some(json!({"operation": "current", "location": "Cairo"})),
+            ..Default::default()
+        }).unwrap().contains("weather:current:Cairo"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "d4".into(),
+            tool_name: "open_find_my".into(),
+            arguments: Some(json!({"target": "devices"})),
+            ..Default::default()
+        }).unwrap().contains("devices"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "d5".into(),
+            tool_name: "open_podcasts".into(),
+            ..Default::default()
+        }).unwrap().contains("Podcasts"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "d6".into(),
+            tool_name: "manage_photos".into(),
+            operation: Some("search_photos".into()),
+            arguments: Some(json!({"operation": "search_photos", "query": "sunset"})),
+            ..Default::default()
+        }).unwrap().contains("Beach sunset"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "d7".into(),
+            tool_name: "manage_photos".into(),
+            operation: Some("start_slideshow".into()),
+            arguments: Some(json!({"operation": "start_slideshow", "album_name": "Favorites"})),
+            ..Default::default()
+        }).unwrap().contains("Favorites"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "d8".into(),
+            tool_name: "manage_photos".into(),
+            operation: Some("export_photos".into()),
+            arguments: Some(json!({"operation": "export_photos", "query": "sunset", "dest_dir": "~/Desktop"})),
+            ..Default::default()
+        }).unwrap().contains("Exported photos"));
+        // Photos delete: ambiguous returns PreparedSensitiveTarget::Ambiguous (is_safe=false)
+        let ambig_prep = exec.prepare_sensitive_target(&OsToolRequest {
+            request_id: "d9-ambig".into(),
+            tool_name: "manage_photos".into(),
+            operation: Some("delete_photos".into()),
+            arguments: Some(json!({"operation": "delete_photos", "album_name": "Trip"})),
+            ..Default::default()
+        }).unwrap();
+        assert!(matches!(ambig_prep, Some(PreparedSensitiveTarget::Ambiguous(p)) if !p.is_safe && p.candidates.len() == 2));
+        let single_del = exec.execute_outcome(&OsToolRequest {
+            request_id: "d9-single".into(),
+            tool_name: "manage_photos".into(),
+            operation: Some("delete_photos".into()),
+            arguments: Some(json!({"operation": "delete_photos", "target_id": "a-9", "target_type": "album", "album_name": "Old"})),
+            ..Default::default()
+        }).unwrap();
+        assert!(matches!(single_del, ToolExecutionOutcome::Executed(msg) if msg.contains("Deleted Photos album")));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "d10".into(),
+            tool_name: "open_book".into(),
+            arguments: Some(json!({"book_title": "Dune"})),
+            ..Default::default()
+        }).unwrap().contains("Dune"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "d11".into(),
+            tool_name: "play_audiobook".into(),
+            arguments: Some(json!({"book_title": "Dune"})),
+            ..Default::default()
+        }).unwrap().contains("Dune"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "d12".into(),
+            tool_name: "play_podcast".into(),
+            arguments: Some(json!({"podcast_name": "Acquired"})),
+            ..Default::default()
+        }).unwrap().contains("Acquired"));
+        assert!(exec.execute(&OsToolRequest {
+            request_id: "d13".into(),
+            tool_name: "control_home".into(),
+            language: Some("ar".into()),
+            arguments: Some(json!({"home_url": "home://scene/night"})),
+            ..Default::default()
+        }).unwrap().contains("المنزل"));
+
+        // Domain 7 Clock completion (all remaining Timer/Alarm/Stopwatch operations)
+        for op in [
+            "pause_timer",
+            "resume_timer",
+            "cancel_timer",
+            "update_alarm",
+            "delete_alarm",
+            "snooze_alarm",
+            "dismiss_alarm",
+            "start_stopwatch",
+            "stop_stopwatch",
+            "lap_stopwatch",
+            "reset_stopwatch",
+        ] {
+            exec.execute(&OsToolRequest {
+                request_id: format!("clk-{op}"),
+                tool_name: "calendar_and_reminders".into(),
+                operation: Some(op.into()),
+                arguments: Some(json!({"operation": op, "title": "7am"})),
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("clock op {op} failed: {e}"));
+        }
+        assert_eq!(clock.0.lock().unwrap().len(), 11);
+
+        // Missing-shortcut EN/AR recovery across Tier 3 live adapters using fake shortcuts
+        let missing_cal = MacOsCalendarNotesAdapter::new(shortcuts.clone());
+        let cal_err_ar = missing_cal
+            .execute_clock_op(ClockOp::PauseTimer, None, None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(cal_err_ar.contains("ULTRON Timer") && cal_err_ar.contains("ULTRON Shortcuts Pack"));
+
+        let missing_media = MacOsMediaAdapter::default().with_shortcuts(shortcuts.clone());
+        let vm_err_en = missing_media
+            .start_recording_localized(RecordingKind::VoiceMemo, Some("Note"), false)
+            .unwrap_err()
+            .to_string();
+        assert!(vm_err_en.contains("ULTRON Voice Memo") && vm_err_en.contains("ULTRON Shortcuts Pack"));
+
+        let missing_sys = MacOsSystemSettingsAdapter::default().with_shortcuts(shortcuts);
+        let focus_err_ar = missing_sys
+            .set_focus_mode_localized(Some("Work"), true, true)
+            .unwrap_err()
+            .to_string();
+        assert!(focus_err_ar.contains("ULTRON Focus") && focus_err_ar.contains("ULTRON Shortcuts Pack"));
     }
 }

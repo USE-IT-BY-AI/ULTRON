@@ -1,8 +1,8 @@
 use super::files::expand_tilde_path;
+use super::shortcuts::{MacOsShortcutsAdapter, ShortcutsAdapter};
 use super::{
     dlopen_sym, run_checked_command, run_on_main_thread_sync, run_osascript,
-    run_shortcut_with_input, try_private_with_fallback, FallbackOutcome, MainThreadRunner,
-    OsToolError,
+    try_private_with_fallback, FallbackOutcome, MainThreadRunner, OsToolError,
 };
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
@@ -91,14 +91,43 @@ pub trait SystemSettingsAdapter: Send + Sync {
     fn caffeinate_stop(&self) -> Result<bool, OsToolError>;
     fn battery_status(&self) -> Result<String, OsToolError>;
     fn low_power_mode(&self, enabled: Option<bool>) -> Result<Option<bool>, OsToolError>;
+    fn low_power_mode_localized(
+        &self,
+        enabled: Option<bool>,
+        _ar: bool,
+    ) -> Result<Option<bool>, OsToolError> {
+        self.low_power_mode(enabled)
+    }
     fn set_dark_mode(&self, enabled: Option<bool>) -> Result<bool, OsToolError>;
     fn set_brightness(
         &self,
         level: Option<f32>,
         delta: Option<f32>,
     ) -> Result<FallbackOutcome<Option<f32>>, OsToolError>;
+    fn set_brightness_localized(
+        &self,
+        level: Option<f32>,
+        delta: Option<f32>,
+        _ar: bool,
+    ) -> Result<FallbackOutcome<Option<f32>>, OsToolError> {
+        self.set_brightness(level, delta)
+    }
     fn set_night_shift(&self, enabled: bool) -> Result<FallbackOutcome<ToggleOutcome>, OsToolError>;
+    fn set_night_shift_localized(
+        &self,
+        enabled: bool,
+        _ar: bool,
+    ) -> Result<FallbackOutcome<ToggleOutcome>, OsToolError> {
+        self.set_night_shift(enabled)
+    }
     fn set_true_tone(&self, enabled: bool) -> Result<FallbackOutcome<ToggleOutcome>, OsToolError>;
+    fn set_true_tone_localized(
+        &self,
+        enabled: bool,
+        _ar: bool,
+    ) -> Result<FallbackOutcome<ToggleOutcome>, OsToolError> {
+        self.set_true_tone(enabled)
+    }
     fn set_wallpaper(&self, path: &str) -> Result<String, OsToolError>;
     fn configure_dock(
         &self,
@@ -113,6 +142,14 @@ pub trait SystemSettingsAdapter: Send + Sync {
         ))
     }
     fn set_focus_mode(&self, mode: Option<&str>, enabled: bool) -> Result<FocusOutcome, OsToolError>;
+    fn set_focus_mode_localized(
+        &self,
+        mode: Option<&str>,
+        enabled: bool,
+        _ar: bool,
+    ) -> Result<FocusOutcome, OsToolError> {
+        self.set_focus_mode(mode, enabled)
+    }
     fn open_settings_pane(&self, pane: &str) -> Result<String, OsToolError>;
     fn system_info(&self) -> Result<String, OsToolError>;
     fn check_software_updates(&self) -> Result<String, OsToolError>;
@@ -132,14 +169,37 @@ pub(crate) trait SystemPrivateHooks: Send + Sync {
         level: Option<f32>,
         delta: Option<f32>,
     ) -> Result<Option<f32>, OsToolError>;
+    fn public_brightness_fallback_localized(
+        &self,
+        level: Option<f32>,
+        delta: Option<f32>,
+        _ar: bool,
+    ) -> Result<Option<f32>, OsToolError> {
+        self.public_brightness_fallback(level, delta)
+    }
     fn private_set_night_shift(&self, enabled: bool) -> Result<ToggleOutcome, OsToolError>;
     fn public_night_shift_fallback(&self, enabled: bool) -> Result<ToggleOutcome, OsToolError>;
+    fn public_night_shift_fallback_localized(
+        &self,
+        enabled: bool,
+        _ar: bool,
+    ) -> Result<ToggleOutcome, OsToolError> {
+        self.public_night_shift_fallback(enabled)
+    }
     fn private_set_true_tone(&self, enabled: bool) -> Result<ToggleOutcome, OsToolError>;
     fn public_true_tone_fallback(&self, enabled: bool) -> Result<ToggleOutcome, OsToolError>;
+    fn public_true_tone_fallback_localized(
+        &self,
+        enabled: bool,
+        _ar: bool,
+    ) -> Result<ToggleOutcome, OsToolError> {
+        self.public_true_tone_fallback(enabled)
+    }
 }
 
-#[derive(Default)]
-struct LiveSystemPrivateHooks;
+struct LiveSystemPrivateHooks {
+    shortcuts: Arc<dyn ShortcutsAdapter>,
+}
 
 #[cfg(target_os = "macos")]
 mod macos_priv {
@@ -316,27 +376,46 @@ impl SystemPrivateHooks for LiveSystemPrivateHooks {
         level: Option<f32>,
         delta: Option<f32>,
     ) -> Result<Option<f32>, OsToolError> {
+        self.public_brightness_fallback_localized(level, delta, false)
+    }
+
+    fn public_brightness_fallback_localized(
+        &self,
+        level: Option<f32>,
+        delta: Option<f32>,
+        ar: bool,
+    ) -> Result<Option<f32>, OsToolError> {
         let (reset_first, code, steps) = brightness_key_plan(level, delta);
         if let Some(target) = level {
             let clamped = target.clamp(0.0, 1.0);
             let input = format!("{:.2}", clamped);
-            if run_shortcut_with_input("ULTRON Brightness", &input).is_ok() {
-                return Ok(Some(clamped));
-            }
-            run_brightness_key_codes(reset_first, code, steps, "AppleScript brightness fallback")?;
+            let shortcut_err = match self
+                .shortcuts
+                .run_pack_shortcut("ULTRON Brightness", &input, ar)
+            {
+                Ok(_) => return Ok(Some(clamped)),
+                Err(err) => err,
+            };
+            run_brightness_key_codes(reset_first, code, steps, "AppleScript brightness fallback")
+                .map_err(|_| shortcut_err)?;
             return Ok(Some(clamped));
         }
         let d = delta.unwrap_or(0.1);
         let input = format!("{:+.2}", d);
-        if run_shortcut_with_input("ULTRON Brightness", &input).is_ok() {
-            return Ok(None);
-        }
+        let shortcut_err = match self
+            .shortcuts
+            .run_pack_shortcut("ULTRON Brightness", &input, ar)
+        {
+            Ok(_) => return Ok(None),
+            Err(err) => err,
+        };
         run_brightness_key_codes(
             reset_first,
             code,
             steps,
             "AppleScript brightness step fallback",
-        )?;
+        )
+        .map_err(|_| shortcut_err)?;
         Ok(None)
     }
 
@@ -358,7 +437,15 @@ impl SystemPrivateHooks for LiveSystemPrivateHooks {
     }
 
     fn public_night_shift_fallback(&self, enabled: bool) -> Result<ToggleOutcome, OsToolError> {
-        displays_shortcut_or_settings_fallback("ULTRON Night Shift", enabled)
+        self.public_night_shift_fallback_localized(enabled, false)
+    }
+
+    fn public_night_shift_fallback_localized(
+        &self,
+        enabled: bool,
+        ar: bool,
+    ) -> Result<ToggleOutcome, OsToolError> {
+        displays_shortcut_fallback(self.shortcuts.as_ref(), "ULTRON Night Shift", enabled, ar)
     }
 
     fn private_set_true_tone(&self, enabled: bool) -> Result<ToggleOutcome, OsToolError> {
@@ -379,29 +466,29 @@ impl SystemPrivateHooks for LiveSystemPrivateHooks {
     }
 
     fn public_true_tone_fallback(&self, enabled: bool) -> Result<ToggleOutcome, OsToolError> {
-        displays_shortcut_or_settings_fallback("ULTRON True Tone", enabled)
+        self.public_true_tone_fallback_localized(enabled, false)
+    }
+
+    fn public_true_tone_fallback_localized(
+        &self,
+        enabled: bool,
+        ar: bool,
+    ) -> Result<ToggleOutcome, OsToolError> {
+        displays_shortcut_fallback(self.shortcuts.as_ref(), "ULTRON True Tone", enabled, ar)
     }
 }
 
-fn displays_shortcut_or_settings_fallback(
+fn displays_shortcut_fallback(
+    shortcuts: &dyn ShortcutsAdapter,
     shortcut_name: &str,
     enabled: bool,
+    ar: bool,
 ) -> Result<ToggleOutcome, OsToolError> {
     let mode = if enabled { "on" } else { "off" };
-    if run_shortcut_with_input(shortcut_name, mode).is_ok() {
-        return Ok(ToggleOutcome {
-            enabled,
-            opened_settings_only: false,
-        });
-    }
-    run_checked_command(
-        "/usr/bin/open",
-        &["--", "x-apple.systempreferences:com.apple.Displays-Settings.extension"],
-        "open Displays settings fallback",
-    )?;
+    shortcuts.run_pack_shortcut(shortcut_name, mode, ar)?;
     Ok(ToggleOutcome {
         enabled,
-        opened_settings_only: true,
+        opened_settings_only: false,
     })
 }
 
@@ -434,6 +521,7 @@ pub fn settings_pane_url(pane: &str) -> Result<&'static str, OsToolError> {
 
 pub struct MacOsSystemSettingsAdapter {
     main_thread: Option<Arc<dyn MainThreadRunner>>,
+    shortcuts: Arc<dyn ShortcutsAdapter>,
     hooks: Box<dyn SystemPrivateHooks>,
     caffeinate_child: Mutex<Option<Child>>,
 }
@@ -457,17 +545,30 @@ impl Drop for MacOsSystemSettingsAdapter {
 
 impl MacOsSystemSettingsAdapter {
     pub fn new(main_thread: Option<Arc<dyn MainThreadRunner>>) -> Self {
+        let shortcuts: Arc<dyn ShortcutsAdapter> = Arc::new(MacOsShortcutsAdapter);
         Self {
             main_thread,
-            hooks: Box::new(LiveSystemPrivateHooks),
+            hooks: Box::new(LiveSystemPrivateHooks {
+                shortcuts: shortcuts.clone(),
+            }),
+            shortcuts,
             caffeinate_child: Mutex::new(None),
         }
+    }
+
+    pub fn with_shortcuts(mut self, shortcuts: Arc<dyn ShortcutsAdapter>) -> Self {
+        self.hooks = Box::new(LiveSystemPrivateHooks {
+            shortcuts: shortcuts.clone(),
+        });
+        self.shortcuts = shortcuts;
+        self
     }
 
     #[cfg(test)]
     fn with_hooks(hooks: Box<dyn SystemPrivateHooks>) -> Self {
         Self {
             main_thread: None,
+            shortcuts: Arc::new(MacOsShortcutsAdapter),
             hooks,
             caffeinate_child: Mutex::new(None),
         }
@@ -535,6 +636,14 @@ impl SystemSettingsAdapter for MacOsSystemSettingsAdapter {
     }
 
     fn low_power_mode(&self, enabled: Option<bool>) -> Result<Option<bool>, OsToolError> {
+        self.low_power_mode_localized(enabled, false)
+    }
+
+    fn low_power_mode_localized(
+        &self,
+        enabled: Option<bool>,
+        ar: bool,
+    ) -> Result<Option<bool>, OsToolError> {
         match enabled {
             None => {
                 let raw = run_checked_command("/usr/bin/pmset", &["-g"], "read power settings")?;
@@ -551,18 +660,19 @@ impl SystemSettingsAdapter for MacOsSystemSettingsAdapter {
             }
             Some(flag) => {
                 let arg = if flag { "1" } else { "0" };
-                if run_checked_command("/usr/bin/pmset", &["-a", "lowpowermode", arg], "set low power mode")
-                    .is_ok()
+                if run_checked_command(
+                    "/usr/bin/pmset",
+                    &["-a", "lowpowermode", arg],
+                    "set low power mode",
+                )
+                .is_ok()
                 {
                     return Ok(Some(flag));
                 }
                 let shortcut_mode = if flag { "on" } else { "off" };
-                if run_shortcut_with_input("ULTRON Low Power Mode", shortcut_mode).is_ok() {
-                    return Ok(Some(flag));
-                }
-                Err(OsToolError::PermissionDenied(
-                    "Low Power Mode requires administrator access or shortcut setup".to_string(),
-                ))
+                self.shortcuts
+                    .run_pack_shortcut("ULTRON Low Power Mode", shortcut_mode, ar)?;
+                Ok(Some(flag))
             }
         }
     }
@@ -597,23 +707,48 @@ end run"#;
         level: Option<f32>,
         delta: Option<f32>,
     ) -> Result<FallbackOutcome<Option<f32>>, OsToolError> {
+        self.set_brightness_localized(level, delta, false)
+    }
+
+    fn set_brightness_localized(
+        &self,
+        level: Option<f32>,
+        delta: Option<f32>,
+        ar: bool,
+    ) -> Result<FallbackOutcome<Option<f32>>, OsToolError> {
         try_private_with_fallback(
             || self.hooks.private_set_brightness(level, delta),
-            || self.hooks.public_brightness_fallback(level, delta),
+            || self.hooks.public_brightness_fallback_localized(level, delta, ar),
         )
     }
 
     fn set_night_shift(&self, enabled: bool) -> Result<FallbackOutcome<ToggleOutcome>, OsToolError> {
+        self.set_night_shift_localized(enabled, false)
+    }
+
+    fn set_night_shift_localized(
+        &self,
+        enabled: bool,
+        ar: bool,
+    ) -> Result<FallbackOutcome<ToggleOutcome>, OsToolError> {
         try_private_with_fallback(
             || self.hooks.private_set_night_shift(enabled),
-            || self.hooks.public_night_shift_fallback(enabled),
+            || self.hooks.public_night_shift_fallback_localized(enabled, ar),
         )
     }
 
     fn set_true_tone(&self, enabled: bool) -> Result<FallbackOutcome<ToggleOutcome>, OsToolError> {
+        self.set_true_tone_localized(enabled, false)
+    }
+
+    fn set_true_tone_localized(
+        &self,
+        enabled: bool,
+        ar: bool,
+    ) -> Result<FallbackOutcome<ToggleOutcome>, OsToolError> {
         try_private_with_fallback(
             || self.hooks.private_set_true_tone(enabled),
-            || self.hooks.public_true_tone_fallback(enabled),
+            || self.hooks.public_true_tone_fallback_localized(enabled, ar),
         )
     }
 
@@ -719,28 +854,27 @@ end run"#;
     }
 
     fn set_focus_mode(&self, mode: Option<&str>, enabled: bool) -> Result<FocusOutcome, OsToolError> {
+        self.set_focus_mode_localized(mode, enabled, false)
+    }
+
+    fn set_focus_mode_localized(
+        &self,
+        mode: Option<&str>,
+        enabled: bool,
+        ar: bool,
+    ) -> Result<FocusOutcome, OsToolError> {
         let label = mode
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("Do Not Disturb")
             .to_string();
         let payload = format!("{}|{}", label, if enabled { "on" } else { "off" });
-        if run_shortcut_with_input("ULTRON Focus", &payload).is_ok() {
-            return Ok(FocusOutcome {
-                label,
-                enabled,
-                opened_settings_only: false,
-            });
-        }
-        run_checked_command(
-            "/usr/bin/open",
-            &["--", "x-apple.systempreferences:com.apple.Focus-Settings.extension"],
-            "open Focus settings",
-        )?;
+        self.shortcuts
+            .run_pack_shortcut("ULTRON Focus", &payload, ar)?;
         Ok(FocusOutcome {
             label,
             enabled,
-            opened_settings_only: true,
+            opened_settings_only: false,
         })
     }
 

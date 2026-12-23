@@ -1,12 +1,15 @@
 pub mod apps;
+pub mod browser;
 pub mod calendar;
 pub mod communication;
+pub mod domain11;
 pub mod executor;
 pub mod files;
 pub mod media;
 pub mod network;
 pub mod replies;
 pub mod secure_input;
+pub mod shortcuts;
 pub mod system;
 pub mod utilities;
 pub mod windows;
@@ -88,6 +91,16 @@ pub(crate) fn run_checked_command(
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+pub(crate) fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        raw.to_string()
+    } else {
+        let mut out: String = raw.chars().take(max_chars).collect();
+        out.push_str("...");
+        out
+    }
+}
+
 pub(crate) fn run_osascript(
     script: &str,
     argv: &[&str],
@@ -101,33 +114,6 @@ pub(crate) fn run_osascript(
         args.extend_from_slice(argv);
     }
     run_checked_command("/usr/bin/osascript", &args, err_ctx)
-}
-
-pub(crate) fn run_shortcut_with_input(
-    shortcut_name: &str,
-    input: &str,
-) -> Result<(), OsToolError> {
-    use std::io::Write;
-    let mut child = std::process::Command::new("/usr/bin/shortcuts")
-        .args(["run", shortcut_name])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| OsToolError::Execution(format!("failed to invoke shortcut '{shortcut_name}': {e}")))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(input.as_bytes());
-    }
-    let status = child
-        .wait()
-        .map_err(|e| OsToolError::Execution(format!("shortcut '{shortcut_name}' wait failed: {e}")))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(OsToolError::Execution(format!(
-            "shortcut '{shortcut_name}' exited with non-zero status"
-        )))
-    }
 }
 
 #[cfg(target_os = "macos")]

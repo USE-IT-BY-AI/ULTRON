@@ -36,6 +36,73 @@ _TRASH_MAILBOX_SUBSTRINGS = (
 )
 _BIN_TOKEN_RE = re.compile(r"\bbin\b", re.IGNORECASE)
 
+_SAFE_READ_ONLY_JS = frozenset(
+    {
+        "document.title",
+        "document.URL",
+        "window.location.href",
+        "location.href",
+        "document.body.innerText",
+        "document.body.textContent",
+        "document.documentElement.innerText",
+        "document.documentElement.textContent",
+        "document.getSelection().toString()",
+        "window.getSelection().toString()",
+        "window.scrollY",
+        "window.scrollX",
+        "document.documentElement.scrollHeight",
+        "document.body.scrollHeight",
+        "window.innerHeight",
+        "window.innerWidth",
+    }
+)
+_SAFE_SCROLL_PROPS = frozenset(
+    {
+        "window.innerHeight",
+        "-window.innerHeight",
+        "window.innerWidth",
+        "-window.innerWidth",
+        "document.body.scrollHeight",
+        "document.documentElement.scrollHeight",
+    }
+)
+_SAFE_SCROLL_INT_RE = re.compile(r"^-?\d{1,5}$")
+_BROWSER_JS_OPS = frozenset(
+    {
+        "run_javascript",
+        "run_safe_javascript",
+        "execute_javascript",
+        "run_js",
+        "javascript",
+        "js",
+    }
+)
+
+
+def _is_safe_scroll_arg(raw: str) -> bool:
+    arg = raw.strip()
+    return arg in _SAFE_SCROLL_PROPS or bool(_SAFE_SCROLL_INT_RE.fullmatch(arg))
+
+
+def is_safe_browser_js(js_code: str) -> bool:
+    """Fail-closed allowlist matching Rust os_tools::browser::is_safe_browser_js."""
+    trimmed = js_code.strip()
+    if not trimmed or any(ord(ch) < 32 or ord(ch) == 127 for ch in trimmed):
+        return False
+    normalized = trimmed[:-1].strip() if trimmed.endswith(";") else trimmed
+    if not normalized or ";" in normalized:
+        return False
+    if normalized in _SAFE_READ_ONLY_JS:
+        return True
+    for prefix in ("window.scrollBy(", "window.scrollTo("):
+        if normalized.startswith(prefix) and normalized.endswith(")"):
+            args_str = normalized[len(prefix) : -1]
+            if "(" in args_str or ")" in args_str:
+                return False
+            parts = args_str.split(",")
+            return len(parts) == 2 and all(_is_safe_scroll_arg(p) for p in parts)
+    return False
+
 
 def _is_trash_mailbox_name(mailbox: str) -> bool:
     lower = mailbox.strip().lower()
@@ -84,9 +151,23 @@ class ToolDefinition:
                 if raw_op is not None and str(raw_op).strip():
                     op = str(raw_op).strip().lower()
                     break
+            if self.name == "open_url":
+                raw_js = arguments.get("js_code")
+                if raw_js is None:
+                    raw_js = arguments.get("script")
+                js_str = raw_js if isinstance(raw_js, str) else ""
+                if js_str.strip() or op in _BROWSER_JS_OPS:
+                    return is_safe_browser_js(js_str)
+                if not op:
+                    return bool(
+                        str(arguments.get("url") or "").strip()
+                        or str(arguments.get("query") or "").strip()
+                    )
             if self.name == "media_control":
                 legacy_action = str(arguments.get("action") or "").strip().lower()
-                if "record" in legacy_action and legacy_action != "stop_recording":
+                if (
+                    "record" in legacy_action and legacy_action != "stop_recording"
+                ) or "voice_memo" in legacy_action:
                     return False
             if self.name == "send_message" and op == "move_email":
                 dest_vals = [
@@ -582,8 +663,8 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                         "toggle_mute, mic_volume, list_audio_devices, switch_audio_device, "
                         "play_pause, play, pause, next_track, previous_track, now_playing, "
                         "music, spotify, apple_tv, say, play_sound, screenshot, "
-                        "record_screen (Sensitive), record_audio (Sensitive), record_movie (Sensitive), "
-                        "stop_recording."
+                        "record_screen (Sensitive), record_audio (Sensitive), record_voice_memo (Sensitive), "
+                        "record_movie (Sensitive), stop_recording."
                     ),
                 },
                 "subcommand": {
@@ -640,6 +721,24 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                 "search_notes",
                 "get_note",
                 "read_note",
+                "set_timer",
+                "start_timer",
+                "pause_timer",
+                "resume_timer",
+                "cancel_timer",
+                "cancel_timers",
+                "stop_timer",
+                "create_alarm",
+                "add_alarm",
+                "set_alarm",
+                "update_alarm",
+                "toggle_alarm",
+                "snooze_alarm",
+                "dismiss_alarm",
+                "start_stopwatch",
+                "stop_stopwatch",
+                "lap_stopwatch",
+                "reset_stopwatch",
             }
         ),
         parameters={
@@ -651,11 +750,15 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                         "Operation: list_calendars, list_events, create_event, delete_event, "
                         "list_reminders, create_reminder, complete_reminder, delete_reminder, "
                         "open_calendar_view, list_notes, search_notes, get_note, create_note, "
-                        "append_note, delete_note, set_timer, create_alarm."
+                        "append_note, delete_note, set_timer, pause_timer, resume_timer, "
+                        "cancel_timer, create_alarm, update_alarm, delete_alarm (Sensitive), "
+                        "snooze_alarm, dismiss_alarm, start_stopwatch, stop_stopwatch, "
+                        "lap_stopwatch, reset_stopwatch."
                     ),
                 },
                 "title": {"type": "string"},
                 "when": {"type": "string"},
+                "alarm_id": {"type": "string"},
                 "start": {"type": "string"},
                 "end": {"type": "string"},
                 "calendar_name": {"type": "string"},
@@ -777,15 +880,321 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
     ),
     ToolDefinition(
         name="open_url",
-        description="Open a validated http/https URL or web search in the default browser.",
+        description=(
+            "Browse and automate Safari, Google Chrome, or Arc: open a validated http/https URL, "
+            "run web searches, inspect the active tab URL and title, extract page text, save to "
+            "Safari Reading List, or run JavaScript (read-only/scroll-only JS allowlist is Safe; "
+            "mutating or arbitrary JS is Sensitive and gated by the Confirmation Gate)."
+        ),
         tier=2,
         domain="web_browsing",
-        safe_rankable=True,
+        primary_op_keys=("operation",),
+        safe_operations=frozenset(
+            {
+                "open",
+                "open_url",
+                "web_search",
+                "search",
+                "get_active_tab",
+                "active_tab",
+                "extract_page_text",
+                "get_page_text",
+                "read_page",
+                "add_to_reading_list",
+                "reading_list",
+            }
+        ),
         parameters={
             "type": "object",
             "properties": {
+                "operation": {
+                    "type": "string",
+                    "description": (
+                        "Browser operation: open_url, web_search, get_active_tab, "
+                        "extract_page_text, add_to_reading_list (Safari), or run_javascript "
+                        "(Safe only for allowlisted read-only/scroll-only JS; otherwise Sensitive)."
+                    ),
+                },
+                "browser": {
+                    "type": "string",
+                    "description": "Target browser: Safari, Google Chrome, or Arc.",
+                },
                 "url": {"type": "string"},
                 "query": {"type": "string"},
+                "engine": {
+                    "type": "string",
+                    "description": "Search engine: google, duckduckgo, or bing.",
+                },
+                "title": {"type": "string"},
+                "js_code": {"type": "string"},
+            },
+        },
+    ),
+    ToolDefinition(
+        name="list_shortcuts",
+        description="List installed macOS Shortcuts via `shortcuts list` (optionally filtered by folder).",
+        tier=3,
+        domain="shortcuts_utilities",
+        safe_rankable=True,
+        primary_op_keys=("operation",),
+        parameters={
+            "type": "object",
+            "properties": {
+                "folder": {"type": "string"},
+            },
+        },
+    ),
+    ToolDefinition(
+        name="run_shortcut",
+        description="Invoke a named macOS Shortcut via `shortcuts run` (Sensitive; requires Confirmation Gate).",
+        tier=3,
+        domain="shortcuts_utilities",
+        primary_op_keys=("operation",),
+        parameters={
+            "type": "object",
+            "properties": {
+                "shortcut_name": {"type": "string"},
+                "input_text": {"type": "string"},
+                "input_path": {"type": "string"},
+                "output_path": {"type": "string"},
+            },
+            "required": ["shortcut_name"],
+        },
+    ),
+    ToolDefinition(
+        name="run_terminal_command",
+        description="Run a shell command in Terminal.app via Terminal.sdef (Sensitive; requires Confirmation Gate).",
+        tier=2,
+        domain="shortcuts_utilities",
+        primary_op_keys=("operation",),
+        parameters={
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "terminal_app": {
+                    "type": "string",
+                    "description": "Terminal application (Terminal).",
+                },
+            },
+            "required": ["command"],
+        },
+    ),
+    ToolDefinition(
+        name="connect_screen_sharing",
+        description="Open macOS Screen Sharing to a validated vnc:// host (Sensitive; requires Confirmation Gate).",
+        tier=1,
+        domain="shortcuts_utilities",
+        primary_op_keys=("operation",),
+        parameters={
+            "type": "object",
+            "properties": {
+                "host": {"type": "string"},
+            },
+            "required": ["host"],
+        },
+    ),
+    ToolDefinition(
+        name="show_native_prompt",
+        description="Display a native macOS StandardAdditions alert, dialog, or choose-from-list prompt.",
+        tier=2,
+        domain="shortcuts_utilities",
+        safe_rankable=True,
+        primary_op_keys=("operation",),
+        parameters={
+            "type": "object",
+            "properties": {
+                "operation": {
+                    "type": "string",
+                    "description": "Prompt kind: alert, dialog, or choose.",
+                },
+                "title": {"type": "string"},
+                "message": {"type": "string"},
+                "buttons": {"type": "array", "items": {"type": "string"}},
+                "items": {"type": "array", "items": {"type": "string"}},
+                "default_answer": {"type": "string"},
+            },
+            "required": ["message"],
+        },
+    ),
+    ToolDefinition(
+        name="lookup_definition",
+        description="Look up a word definition natively via macOS CoreServices DCSCopyTextDefinition (dict:// fallback).",
+        tier=1,
+        domain="weather_maps_media",
+        safe_rankable=True,
+        primary_op_keys=("operation",),
+        parameters={
+            "type": "object",
+            "properties": {
+                "word": {"type": "string"},
+            },
+            "required": ["word"],
+        },
+    ),
+    ToolDefinition(
+        name="open_maps",
+        description="Open Apple Maps to search a place or show directions (driving, walking, or transit).",
+        tier=1,
+        domain="weather_maps_media",
+        safe_rankable=True,
+        primary_op_keys=("operation",),
+        parameters={
+            "type": "object",
+            "properties": {
+                "operation": {
+                    "type": "string",
+                    "description": "Maps operation: search or directions.",
+                },
+                "query": {"type": "string"},
+                "destination": {"type": "string"},
+                "source": {"type": "string"},
+                "mode": {
+                    "type": "string",
+                    "description": "Travel mode: driving (d), walking (w), or transit (r).",
+                },
+            },
+        },
+    ),
+    ToolDefinition(
+        name="open_weather",
+        description="Open Apple Weather or query current conditions, forecast, or air quality via the ULTRON Shortcuts Pack.",
+        tier=3,
+        domain="weather_maps_media",
+        safe_rankable=True,
+        primary_op_keys=("operation",),
+        parameters={
+            "type": "object",
+            "properties": {
+                "operation": {
+                    "type": "string",
+                    "description": "Weather operation: open, current, forecast, or air_quality.",
+                },
+                "location": {"type": "string"},
+            },
+        },
+    ),
+    ToolDefinition(
+        name="open_find_my",
+        description="Open Apple Find My focused on devices, items, or people.",
+        tier=1,
+        domain="weather_maps_media",
+        safe_rankable=True,
+        primary_op_keys=("operation",),
+        parameters={
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "Target view: devices, items, or people.",
+                },
+            },
+        },
+    ),
+    ToolDefinition(
+        name="open_podcasts",
+        description="Open Apple Podcasts via podcasts://.",
+        tier=1,
+        domain="weather_maps_media",
+        safe_rankable=True,
+        primary_op_keys=("operation",),
+        parameters={
+            "type": "object",
+            "properties": {},
+        },
+    ),
+    ToolDefinition(
+        name="manage_photos",
+        description=(
+            "Search Apple Photos or start slideshows (Safe), or export photos / delete albums "
+            "and folders via Photos.sdef (Sensitive; requires Confirmation Gate)."
+        ),
+        tier=2,
+        domain="weather_maps_media",
+        primary_op_keys=("operation",),
+        safe_operations=frozenset(
+            {"search", "search_photos", "slideshow", "start_slideshow"}
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "operation": {
+                    "type": "string",
+                    "description": (
+                        "Operation: search_photos, start_slideshow, export_photos (Sensitive), "
+                        "or delete_photos (Sensitive; Photos.sdef deletes albums/folders)."
+                    ),
+                },
+                "query": {"type": "string"},
+                "album_name": {"type": "string"},
+                "target_id": {"type": "string"},
+                "target_type": {
+                    "type": "string",
+                    "description": "Container type for delete_photos: album or folder.",
+                },
+                "dest_dir": {"type": "string"},
+                "originals": {"type": "boolean"},
+                "limit": {"type": "integer"},
+            },
+            "required": ["operation"],
+        },
+    ),
+    ToolDefinition(
+        name="open_book",
+        description="Open a book (or the most recent book) in Apple Books via the ULTRON Shortcuts Pack.",
+        tier=3,
+        domain="weather_maps_media",
+        safe_rankable=True,
+        primary_op_keys=("operation",),
+        parameters={
+            "type": "object",
+            "properties": {
+                "book_title": {"type": "string"},
+            },
+        },
+    ),
+    ToolDefinition(
+        name="play_audiobook",
+        description="Play an audiobook (or resume the most recent audiobook) in Apple Books via the ULTRON Shortcuts Pack.",
+        tier=3,
+        domain="weather_maps_media",
+        safe_rankable=True,
+        primary_op_keys=("operation",),
+        parameters={
+            "type": "object",
+            "properties": {
+                "book_title": {"type": "string"},
+            },
+        },
+    ),
+    ToolDefinition(
+        name="play_podcast",
+        description="Play a podcast or latest episode in Apple Podcasts via the ULTRON Shortcuts Pack.",
+        tier=3,
+        domain="weather_maps_media",
+        safe_rankable=True,
+        primary_op_keys=("operation",),
+        parameters={
+            "type": "object",
+            "properties": {
+                "podcast_name": {"type": "string"},
+            },
+            "required": ["podcast_name"],
+        },
+    ),
+    ToolDefinition(
+        name="control_home",
+        description=(
+            "Open or control an Apple HomeKit accessory or scene via the ULTRON Shortcuts Pack "
+            "(Sensitive; requires Confirmation Gate)."
+        ),
+        tier=3,
+        domain="weather_maps_media",
+        primary_op_keys=("operation",),
+        parameters={
+            "type": "object",
+            "properties": {
+                "home_url": {"type": "string"},
+                "target": {"type": "string"},
             },
         },
     ),

@@ -11,6 +11,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DEFAULT_PBS_VERSION="20261201"
 DEFAULT_PBS_PYTHON="3.12.16"
 DEFAULT_PBS_URL="https://github.com/astral-sh/python-build-standalone/releases/download/${DEFAULT_PBS_VERSION}/cpython-${DEFAULT_PBS_PYTHON}+${DEFAULT_PBS_VERSION}-aarch64-apple-darwin-install_only_stripped.tar.gz"
+DEFAULT_PBS_SHA256="36a3944fac60849b70a557f7b3ae6bbe71ffd8776a903b836e9517067de83f65"
 
 DEST=""
 SIDECAR_DEST=""
@@ -93,16 +94,25 @@ if [[ -n "${FROM_VENV}" ]]; then
   /usr/bin/ditto "${VENV_SITE}" "${DEST_SITE}"
 else
   ARCHIVE_PATH="${PYTHON_ARCHIVE}"
+  EXPECTED_SHA="${PBS_SHA256:-}"
   if [[ -z "${ARCHIVE_PATH}" ]]; then
     ARCHIVE_PATH="${TMP_DIR}/pbs.tar.gz"
     URL="${PBS_URL:-${DEFAULT_PBS_URL}}"
+    if [[ -z "${EXPECTED_SHA}" ]]; then
+      if [[ "${URL}" == "${DEFAULT_PBS_URL}" ]]; then
+        EXPECTED_SHA="${DEFAULT_PBS_SHA256}"
+      else
+        echo "Error: PBS_SHA256 is required when overriding PBS_URL." >&2
+        exit 1
+      fi
+    fi
     echo "Downloading python-build-standalone from ${URL}..."
     /usr/bin/curl -fsSL --retry 3 -o "${ARCHIVE_PATH}" "${URL}"
   fi
-  if [[ -n "${PBS_SHA256:-}" ]]; then
+  if [[ -n "${EXPECTED_SHA}" ]]; then
     ACTUAL_SHA="$(/usr/bin/shasum -a 256 "${ARCHIVE_PATH}" | awk '{print $1}')"
-    if [[ "${ACTUAL_SHA}" != "${PBS_SHA256}" ]]; then
-      echo "Error: SHA-256 mismatch for ${ARCHIVE_PATH}: expected ${PBS_SHA256}, got ${ACTUAL_SHA}" >&2
+    if [[ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]]; then
+      echo "Error: SHA-256 mismatch for ${ARCHIVE_PATH}: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}" >&2
       exit 1
     fi
   fi

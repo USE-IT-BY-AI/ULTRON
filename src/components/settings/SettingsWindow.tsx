@@ -29,9 +29,8 @@ import { createSettingsClient } from "../../packages/settings/bridge.ts";
 import {
   createDefaultPrivacySettingsSnapshot,
   createDefaultUpdateStatusSnapshot,
-  type PrivacySettingsSnapshot,
-  type ScrubbedCrashReport,
-  type UpdateStatusSnapshot,
+  createUpdatesPrivacyController,
+  type UpdatesPrivacyState,
 } from "../../packages/settings/updates.ts";
 import {
   createDefaultShortcutsPackStatus,
@@ -103,13 +102,16 @@ export function SettingsWindow() {
   const [shortcuts, setShortcuts] = useState<ShortcutsPackStatus>(
     createDefaultShortcutsPackStatus
   );
-  const [updateStatus, setUpdateStatus] = useState<UpdateStatusSnapshot>(
-    createDefaultUpdateStatusSnapshot
+  const updatesController = useMemo(
+    () => createUpdatesPrivacyController(client),
+    [client]
   );
-  const [privacySettings, setPrivacySettings] =
-    useState<PrivacySettingsSnapshot>(createDefaultPrivacySettingsSnapshot);
-  const [crashPreview, setCrashPreview] = useState<ScrubbedCrashReport | null>(
-    null
+  const [updatesPrivacy, setUpdatesPrivacy] = useState<UpdatesPrivacyState>(
+    () => ({
+      update: createDefaultUpdateStatusSnapshot(),
+      privacy: createDefaultPrivacySettingsSnapshot(),
+      previewReport: null,
+    })
   );
   const [enrolling, setEnrolling] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -177,8 +179,7 @@ export function SettingsWindow() {
           loadedSafety,
           loadedTcc,
           loadedShortcuts,
-          loadedUpdate,
-          loadedPrivacy,
+          loadedUpdatesPrivacy,
         ] = await Promise.all([
           client.getSettings(),
           client
@@ -193,12 +194,7 @@ export function SettingsWindow() {
           onboardingClient
             .getShortcutsPackStatus()
             .catch(() => createDefaultShortcutsPackStatus()),
-          client
-            .getUpdateStatus()
-            .catch(() => createDefaultUpdateStatusSnapshot()),
-          client
-            .getPrivacySettings()
-            .catch(() => createDefaultPrivacySettingsSnapshot()),
+          updatesController.hydrate(),
         ]);
         if (!active) {
           return;
@@ -217,8 +213,7 @@ export function SettingsWindow() {
         setStepLimitDraft(loadedSafety.computer_use_step_limit);
         setTcc(loadedTcc);
         setShortcuts(loadedShortcuts);
-        setUpdateStatus(loadedUpdate);
-        setPrivacySettings(loadedPrivacy);
+        setUpdatesPrivacy(loadedUpdatesPrivacy);
         if (pendingSectionRef.current) {
           const target = pendingSectionRef.current;
           pendingSectionRef.current = null;
@@ -1121,57 +1116,58 @@ export function SettingsWindow() {
 
         <div ref={updatesRef}>
           <UpdatesSection
-            status={updateStatus}
+            status={updatesPrivacy.update}
             busy={busy}
             onCheck={() =>
               void runBusyAction(async () => {
-                const next = await client.checkForUpdates();
-                setUpdateStatus(next);
-                setStatusMessage(next.message);
-                setErrorMessage(null);
+                const { state, feedback } =
+                  await updatesController.checkForUpdates();
+                setUpdatesPrivacy(state);
+                setStatusMessage(feedback.statusMessage);
+                setErrorMessage(feedback.errorMessage);
               })
             }
             onApproveInstall={(version) =>
               void runBusyAction(async () => {
-                const next = await client.installApprovedUpdate(version, true);
-                setUpdateStatus(next);
-                setStatusMessage(next.message);
-                setErrorMessage(null);
+                const { state, feedback } =
+                  await updatesController.approveAndInstall(version);
+                setUpdatesPrivacy(state);
+                setStatusMessage(feedback.statusMessage);
+                setErrorMessage(feedback.errorMessage);
               })
             }
             onDismiss={() =>
               void runBusyAction(async () => {
-                const next = await client.dismissUpdate();
-                setUpdateStatus(next);
-                setStatusMessage("Dismissed pending update notification.");
-                setErrorMessage(null);
+                const { state, feedback } =
+                  await updatesController.dismissUpdate();
+                setUpdatesPrivacy(state);
+                setStatusMessage(feedback.statusMessage);
+                setErrorMessage(feedback.errorMessage);
               })
             }
           />
         </div>
 
         <PrivacyTelemetrySection
-          privacy={privacySettings}
-          previewReport={crashPreview}
+          privacy={updatesPrivacy.privacy}
+          previewReport={updatesPrivacy.previewReport}
           busy={busy}
           onToggleCrashReporting={(enabled) =>
             void runBusyAction(async () => {
-              const next = await client.updatePrivacySettings(enabled);
-              setPrivacySettings(next);
-              setStatusMessage(
-                next.crash_reporting_enabled
-                  ? "Enabled opt-in scrubbed crash reporting (telemetry remains off)."
-                  : "Disabled crash reporting (zero telemetry)."
-              );
-              setErrorMessage(null);
+              const { state, feedback } =
+                await updatesController.setCrashReporting(enabled);
+              setUpdatesPrivacy(state);
+              setStatusMessage(feedback.statusMessage);
+              setErrorMessage(feedback.errorMessage);
             })
           }
           onPreviewReport={() =>
             void runBusyAction(async () => {
-              const sample = await client.previewScrubbedCrashReport();
-              setCrashPreview(sample);
-              setStatusMessage("Loaded sample scrubbed crash report preview.");
-              setErrorMessage(null);
+              const { state, feedback } =
+                await updatesController.previewCrashReport();
+              setUpdatesPrivacy(state);
+              setStatusMessage(feedback.statusMessage);
+              setErrorMessage(feedback.errorMessage);
             })
           }
         />

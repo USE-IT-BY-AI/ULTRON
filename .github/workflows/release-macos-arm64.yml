@@ -66,9 +66,12 @@ jobs:
           TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          REQUIRE_NOTARIZED_INPUT: ${{ inputs.require_notarized }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
         run: |
           ARGS=(--download-voices --require-voices)
-          if [[ "${{ inputs.require_notarized }}" == "true" ]]; then
+          if [[ "${GITHUB_REF_TYPE}" == "tag" || "${REQUIRE_NOTARIZED_INPUT}" == "true" ]]; then
             ARGS+=(--require-notarized)
           fi
           ./scripts/package-macos-arm64.sh "${ARGS[@]}"
@@ -81,6 +84,7 @@ jobs:
             src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
             src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.app.tar.gz
             src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.app.tar.gz.sig
+            src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/latest.json
 
       - name: Cleanup temporary signing keychain
         if: always()

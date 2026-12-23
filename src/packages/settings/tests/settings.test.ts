@@ -23,6 +23,7 @@ import { createSettingsClient } from "../bridge.ts";
 import {
   createDefaultPrivacySettingsSnapshot,
   createDefaultUpdateStatusSnapshot,
+  createUpdatesPrivacyController,
 } from "../updates.ts";
 
 function assertEqual<T>(actual: T, expected: T, message: string): void {
@@ -912,5 +913,24 @@ export async function runSettingsTests(): Promise<void> {
   assertTrue(
     preview.stripped_fields.includes("command_text"),
     "preview declares stripped fields"
+  );
+
+  const controller = createUpdatesPrivacyController(updateClient);
+  await controller.hydrate();
+  const checked = await controller.checkForUpdates();
+  assertEqual(checked.state.update.state, "available", "controller checks");
+  const dismissed = await controller.dismissUpdate();
+  assertEqual(dismissed.state.update.state, "idle", "controller dismisses");
+  const toggled = await controller.setCrashReporting(true);
+  assertEqual(
+    toggled.state.privacy.crash_reporting_enabled,
+    true,
+    "controller toggles opt-in crash reporting"
+  );
+  const previewed = await controller.previewCrashReport();
+  assertEqual(
+    previewed.state.previewReport?.component,
+    "os_tools",
+    "controller loads scrubbed preview"
   );
 }

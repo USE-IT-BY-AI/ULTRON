@@ -95,8 +95,8 @@ if [[ ! -d "${APP_PATH}" ]]; then
   exit 1
 fi
 
+APP_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${APP_PATH}/Contents/Info.plist" 2>/dev/null || echo "0.1.0")"
 if [[ -z "${OUTPUT_DMG}" ]]; then
-  APP_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${APP_PATH}/Contents/Info.plist" 2>/dev/null || echo "0.1.0")"
   OUTPUT_DMG="${REPO_ROOT}/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/ULTRON_${APP_VERSION}_aarch64.dmg"
 fi
 
@@ -159,12 +159,33 @@ echo "Creating compressed DMG at ${OUTPUT_DMG}..."
   --dmg "${OUTPUT_DMG}" \
   --identity "${IDENTITY}"
 
-# 6. Build signed Tauri Updater tarball from the FINAL signed ULTRON.app when key is configured.
+# 6. Build signed Tauri Updater tarball + latest.json from the FINAL signed/notarized ULTRON.app.
 if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
-  UPDATER_TARBALL="$(dirname "${OUTPUT_DMG}")/ULTRON_${APP_VERSION:-0.1.0}_aarch64.app.tar.gz"
-  echo "Creating signed updater tarball at ${UPDATER_TARBALL}..."
+  OUT_DIR="$(dirname "${OUTPUT_DMG}")"
+  UPDATER_NAME="ULTRON_${APP_VERSION}_aarch64.app.tar.gz"
+  UPDATER_TARBALL="${OUT_DIR}/${UPDATER_NAME}"
+  echo "Creating signed updater tarball at ${UPDATER_TARBALL} (version ${APP_VERSION})..."
   /usr/bin/tar -czf "${UPDATER_TARBALL}" -C "$(dirname "${APP_PATH}")" "$(basename "${APP_PATH}")"
-  (cd "${REPO_ROOT}" && npx tauri signer sign "${UPDATER_TARBALL}")
+  (cd "${REPO_ROOT}" && npx tauri signer sign --app-version "${APP_VERSION}" "${UPDATER_TARBALL}")
+  RELEASE_BASE_URL="${ULTRON_RELEASE_BASE_URL:-https://github.com/USE-IT-BY-AI/ULTRON/releases/download/v${APP_VERSION}}"
+  python3 - "${OUT_DIR}/latest.json" "${APP_VERSION}" "${RELEASE_BASE_URL}/${UPDATER_NAME}" "${UPDATER_TARBALL}.sig" <<'PYEOF'
+import datetime, json, sys
+out_path, version, url, sig_path = sys.argv[1:5]
+sig = open(sig_path, "r", encoding="utf-8").read().strip()
+manifest = {
+    "version": version,
+    "notes": f"ULTRON v{version}",
+    "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "platforms": {
+        "darwin-aarch64": {
+            "signature": sig,
+            "url": url,
+        }
+    },
+}
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump(manifest, fh, indent=2)
+PYEOF
 fi
 
 # 7. Verify final .app and .dmg layout, signatures, and size budget.

@@ -37,16 +37,31 @@ pub struct UpdateStatusSnapshot {
 }
 
 impl UpdateStatusSnapshot {
-    pub fn idle(current_version: impl Into<String>) -> Self {
+    fn new(
+        state: UpdateCheckState,
+        current_version: impl Into<String>,
+        available_update: Option<UpdateInfo>,
+        message: impl Into<String>,
+        restart_required: bool,
+    ) -> Self {
         Self {
-            state: UpdateCheckState::Idle,
+            state,
             current_version: current_version.into(),
-            available_update: None,
-            message: "Updates are never installed automatically. Check manually when ready."
-                .to_string(),
-            restart_required: false,
+            available_update,
+            message: message.into(),
+            restart_required,
             auto_install_enabled: false,
         }
+    }
+
+    pub fn idle(current_version: impl Into<String>) -> Self {
+        Self::new(
+            UpdateCheckState::Idle,
+            current_version,
+            None,
+            "Updates are never installed automatically. Check manually when ready.",
+            false,
+        )
     }
 }
 
@@ -167,48 +182,39 @@ impl OwnerApprovedUpdater {
     pub fn check_for_updates(&self) -> UpdateStatusSnapshot {
         let current = self.backend.current_version();
         if !self.backend.is_configured() {
-            let snap = UpdateStatusSnapshot {
-                state: UpdateCheckState::NotConfigured,
-                current_version: current,
-                available_update: None,
-                message:
-                    "Signed updates are not configured in this local build (missing updater public key). Official signed releases enable Owner-approved updates."
-                        .to_string(),
-                restart_required: false,
-                auto_install_enabled: false,
-            };
+            let snap = UpdateStatusSnapshot::new(
+                UpdateCheckState::NotConfigured,
+                current,
+                None,
+                "Signed updates are not configured in this local build (missing updater public key). Official signed releases enable Owner-approved updates.",
+                false,
+            );
             self.replace_state(snap.clone());
             return snap;
         }
 
         let snap = match self.backend.check() {
-            Ok(Some(info)) => UpdateStatusSnapshot {
-                state: UpdateCheckState::Available,
-                current_version: current,
-                message: format!(
+            Ok(Some(info)) => {
+                let message = format!(
                     "ULTRON v{} is available. Review the release notes and approve before downloading or installing.",
                     info.version
-                ),
-                available_update: Some(info),
-                restart_required: false,
-                auto_install_enabled: false,
-            },
-            Ok(None) => UpdateStatusSnapshot {
-                state: UpdateCheckState::UpToDate,
-                current_version: current.clone(),
-                available_update: None,
-                message: format!("ULTRON v{current} is up to date."),
-                restart_required: false,
-                auto_install_enabled: false,
-            },
-            Err(err) => UpdateStatusSnapshot {
-                state: UpdateCheckState::Error,
-                current_version: current,
-                available_update: None,
-                message: err,
-                restart_required: false,
-                auto_install_enabled: false,
-            },
+                );
+                UpdateStatusSnapshot::new(
+                    UpdateCheckState::Available,
+                    current,
+                    Some(info),
+                    message,
+                    false,
+                )
+            }
+            Ok(None) => UpdateStatusSnapshot::new(
+                UpdateCheckState::UpToDate,
+                current.clone(),
+                None,
+                format!("ULTRON v{current} is up to date."),
+                false,
+            ),
+            Err(err) => UpdateStatusSnapshot::new(UpdateCheckState::Error, current, None, err, false),
         };
         self.replace_state(snap.clone());
         snap
@@ -247,40 +253,37 @@ impl OwnerApprovedUpdater {
             ));
         }
 
-        self.replace_state(UpdateStatusSnapshot {
-            state: UpdateCheckState::Installing,
-            current_version: self.backend.current_version(),
-            available_update: Some(pending.clone()),
-            message: format!("Downloading and verifying signed update v{}...", pending.version),
-            restart_required: false,
-            auto_install_enabled: false,
-        });
+        self.replace_state(UpdateStatusSnapshot::new(
+            UpdateCheckState::Installing,
+            self.backend.current_version(),
+            Some(pending.clone()),
+            format!("Downloading and verifying signed update v{}...", pending.version),
+            false,
+        ));
 
         match self.backend.download_and_install(&pending.version) {
             Ok(()) => {
-                let done = UpdateStatusSnapshot {
-                    state: UpdateCheckState::Installed,
-                    current_version: self.backend.current_version(),
-                    available_update: Some(pending.clone()),
-                    message: format!(
+                let done = UpdateStatusSnapshot::new(
+                    UpdateCheckState::Installed,
+                    self.backend.current_version(),
+                    Some(pending.clone()),
+                    format!(
                         "Signed update v{} installed. Restart ULTRON when ready to apply it.",
                         pending.version
                     ),
-                    restart_required: true,
-                    auto_install_enabled: false,
-                };
+                    true,
+                );
                 self.replace_state(done.clone());
                 Ok(done)
             }
             Err(err) => {
-                let failed = UpdateStatusSnapshot {
-                    state: UpdateCheckState::Error,
-                    current_version: self.backend.current_version(),
-                    available_update: Some(pending),
-                    message: err.clone(),
-                    restart_required: false,
-                    auto_install_enabled: false,
-                };
+                let failed = UpdateStatusSnapshot::new(
+                    UpdateCheckState::Error,
+                    self.backend.current_version(),
+                    Some(pending),
+                    err.clone(),
+                    false,
+                );
                 self.replace_state(failed);
                 Err(err)
             }

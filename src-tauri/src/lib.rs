@@ -31,7 +31,8 @@ use crate::settings::audit::{
     AuditLogPage, AuditLogQuery, AuditPurgeRequest, AuditPurgeResult, SidecarCliAuditStore,
 };
 use crate::settings::crash_report::{
-    sample_scrubbed_crash_report, PrivacySettingsSnapshot, ScrubbedCrashReport,
+    record_scrubbed_crash_if_opted_in, sample_scrubbed_crash_report, PrivacySettingsSnapshot,
+    RawCrashReport, ScrubbedCrashReport,
 };
 use crate::settings::credentials::{
     validate_configured_credentials, CredentialValidationSnapshot, CurlCredentialProbeClient,
@@ -940,6 +941,29 @@ pub fn run() {
             let updater = Arc::new(OwnerApprovedUpdater::new(Arc::new(TauriUpdateBackend::new(
                 app.handle().clone(),
             ))));
+            let panic_settings = settings.clone();
+            let panic_report_path = config_dir.join("last_crash_report.json");
+            let panic_app_version = app.package_info().version.to_string();
+            let prev_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                let opted_in = panic_settings
+                    .get_privacy_settings()
+                    .map(|p| p.crash_reporting_enabled)
+                    .unwrap_or(false);
+                if opted_in {
+                    let raw = RawCrashReport {
+                        app_version: panic_app_version.clone(),
+                        os_version: std::env::consts::OS.to_string(),
+                        arch: std::env::consts::ARCH.to_string(),
+                        component: "rust_host".to_string(),
+                        error_kind: "panic".to_string(),
+                        message: info.to_string(),
+                        ..Default::default()
+                    };
+                    let _ = record_scrubbed_crash_if_opted_in(true, &panic_report_path, &raw, &[]);
+                }
+                prev_hook(info);
+            }));
             let show_onboarding_on_launch = settings
                 .get_onboarding_settings()
                 .map(|s| !s.onboarding_completed)

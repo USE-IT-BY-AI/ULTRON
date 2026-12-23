@@ -36,16 +36,10 @@ def resolve_voices_dir(
         return Path(env_dir)
 
     root = sidecar_root if sidecar_root is not None else Path(__file__).resolve().parents[2]
-    candidates = [
-        # Bundled layout: ULTRON.app/Contents/Resources/sidecar -> .../Resources/voices
-        root.parent / "voices",
-        # Legacy/alt layout: ULTRON.app/Contents/Helpers/sidecar -> .../Resources/voices
-        root.parent / "Resources" / "voices",
-        root.parents[1] / "Resources" / "voices" if len(root.parents) > 1 else None,
-    ]
-    for candidate in candidates:
-        if candidate is not None and candidate.exists():
-            return candidate
+    # Canonical bundled layout: ULTRON.app/Contents/Resources/sidecar -> .../Resources/voices
+    bundled_voices = root.parent / "voices"
+    if bundled_voices.exists():
+        return bundled_voices
 
     return root / "voices"
 

@@ -61,7 +61,8 @@ sign_macho_file() {
 }
 
 notarize_and_staple() {
-  local artifact="$1"
+  local submit_artifact="$1"
+  local staple_target="${2:-$1}"
   local auth_args=()
 
   if [[ -n "${APPLE_KEYCHAIN_PROFILE:-}" ]]; then
@@ -71,15 +72,15 @@ notarize_and_staple() {
   elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
     auth_args=(--apple-id "${APPLE_ID}" --password "${APPLE_APP_PASSWORD}" --team-id "${APPLE_TEAM_ID}")
   else
-    echo "WARN: Notary credentials not set; skipping notarytool/stapler for ${artifact}."
+    echo "WARN: Notary credentials not set; skipping notarytool/stapler for ${staple_target}."
     return 0
   fi
 
-  echo "Submitting ${artifact} to Apple notarytool..."
-  xcrun notarytool submit "${artifact}" "${auth_args[@]}" --wait
-  echo "Stapling notarization ticket to ${artifact}..."
-  xcrun stapler staple "${artifact}"
-  xcrun stapler validate "${artifact}"
+  echo "Submitting ${submit_artifact} to Apple notarytool..."
+  xcrun notarytool submit "${submit_artifact}" "${auth_args[@]}" --wait
+  echo "Stapling notarization ticket to ${staple_target}..."
+  xcrun stapler staple "${staple_target}"
+  xcrun stapler validate "${staple_target}"
 }
 
 if [[ -n "${APP_PATH}" ]]; then
@@ -103,27 +104,24 @@ if [[ -n "${APP_PATH}" ]]; then
     echo "Signing Python.framework executable..."
     sign_macho_file "${CONTENTS}/Frameworks/Python.framework/Versions/3.12/Python" --entitlements "${SIDECAR_ENTITLEMENTS}"
   fi
-  for py_bin_dir in \
-    "${CONTENTS}/Helpers/python/bin" \
-    "${CONTENTS}/Frameworks/Python.framework/Versions/3.12/bin"; do
-    if [[ -d "${py_bin_dir}" ]]; then
-      echo "Signing Python helper executables in ${py_bin_dir}..."
-      while IFS= read -r -d '' exe; do
-        sign_macho_file "${exe}" --entitlements "${SIDECAR_ENTITLEMENTS}"
-      done < <(find "${py_bin_dir}" -type f -perm -111 -print0)
-    fi
-  done
 
-  # 3. Sign any embedded .framework bundles (inner non-Python Versions/* Mach-O first, then outer .framework).
+  # 3. Sign any embedded .framework bundles inside-out (Versions/* first, then outer .framework).
+  #    Re-apply sidecar.entitlements to Python.framework so Versions/3.12/Python keeps
+  #    com.apple.security.cs.allow-unsigned-executable-memory.
   if [[ -d "${CONTENTS}/Frameworks" ]]; then
     while IFS= read -r -d '' fw; do
       echo "Signing embedded framework ${fw}..."
-      if [[ "$(basename "${fw}")" != "Python.framework" ]]; then
+      if [[ "$(basename "${fw}")" == "Python.framework" ]]; then
+        if [[ -d "${fw}/Versions/3.12" ]]; then
+          /usr/bin/codesign "${SIGN_FLAGS[@]}" --entitlements "${SIDECAR_ENTITLEMENTS}" "${fw}/Versions/3.12"
+        fi
+        /usr/bin/codesign "${SIGN_FLAGS[@]}" --entitlements "${SIDECAR_ENTITLEMENTS}" "${fw}"
+      else
         while IFS= read -r -d '' fw_bin; do
           sign_macho_file "${fw_bin}"
         done < <(find "${fw}/Versions" -type f -perm -111 -print0 2>/dev/null || true)
+        /usr/bin/codesign "${SIGN_FLAGS[@]}" "${fw}"
       fi
-      /usr/bin/codesign "${SIGN_FLAGS[@]}" "${fw}"
     done < <(find "${CONTENTS}/Frameworks" -maxdepth 1 -type d -name '*.framework' -print0)
   fi
 
@@ -146,6 +144,11 @@ if [[ -n "${APP_PATH}" ]]; then
   /usr/bin/codesign --verify --deep --strict --verbose=2 "${APP_PATH}"
 
   if [[ "${IDENTITY}" != "-" ]]; then
+    TMP_ZIP="$(mktemp -u "${TMPDIR:-/tmp}/ultron-notary-XXXXXX").zip"
+    echo "Archiving ${APP_PATH} for notarization..."
+    /usr/bin/ditto -c -k --keepParent "${APP_PATH}" "${TMP_ZIP}"
+    notarize_and_staple "${TMP_ZIP}" "${APP_PATH}"
+    rm -f "${TMP_ZIP}"
     echo "Checking Gatekeeper assessment on ${APP_PATH}..."
     /usr/sbin/spctl --assess --type execute -vvv "${APP_PATH}" || true
   fi

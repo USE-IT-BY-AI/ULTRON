@@ -218,26 +218,9 @@ pub struct DiscoveredSidecarPaths {
 
 fn find_bundled_python(contents_dir: &std::path::Path) -> Option<(PathBuf, PathBuf)> {
     // Per ADR-0007 and Apple bundle rules, all Python Mach-O binaries & native extensions
-    // must live outside Contents/Resources/ — canonically inside Python.framework/Versions/3.12/.
-    let candidates = [
-        (
-            contents_dir.join("Frameworks/Python.framework/Versions/3.12"),
-            contents_dir.join("Frameworks/Python.framework/Versions/3.12/Python"),
-        ),
-        (
-            contents_dir.join("Frameworks/Python.framework/Versions/3.12"),
-            contents_dir.join("Frameworks/Python.framework/Versions/3.12/bin/python3.12"),
-        ),
-        (
-            contents_dir.join("Helpers/python"),
-            contents_dir.join("Helpers/python/bin/python3.12"),
-        ),
-        (
-            contents_dir.join("Helpers/python"),
-            contents_dir.join("Helpers/python/bin/python3"),
-        ),
-    ];
-    for (home, bin) in candidates {
+    // live outside Contents/Resources/ inside Python.framework/Versions/3.12/.
+    let home = contents_dir.join("Frameworks/Python.framework/Versions/3.12");
+    for bin in [home.join("Python"), home.join("bin/python3.12")] {
         if bin.is_file() {
             return Some((home, bin));
         }
@@ -249,7 +232,6 @@ fn find_bundled_sidecar_dir(contents_dir: &std::path::Path) -> Option<PathBuf> {
     let candidates = [
         contents_dir.join("Resources/sidecar"),
         contents_dir.join("Resources/_up_/sidecar"),
-        contents_dir.join("Helpers/sidecar"),
     ];
     candidates
         .into_iter()
@@ -261,9 +243,11 @@ pub fn configure_sidecar_python_cmd(
     python_home: Option<&std::path::Path>,
     voices_dir: Option<&std::path::Path>,
 ) {
-    // Never emit .pyc files inside a signed .app bundle or load user site-packages.
+    // Never emit .pyc files inside a signed .app bundle, load user site-packages,
+    // or fetch remote LiteLLM model cost maps (ADR-0005 offline / zero-telemetry discipline).
     cmd.env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("PYTHONNOUSERSITE", "1");
+        .env("PYTHONNOUSERSITE", "1")
+        .env("LITELLM_LOCAL_MODEL_COST_MAP", "True");
     if let Some(home) = python_home {
         if std::env::var_os("PYTHONHOME").is_none() {
             cmd.env("PYTHONHOME", home);

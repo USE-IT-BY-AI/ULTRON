@@ -1,10 +1,49 @@
 use super::credentials::redact_secrets;
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivacySettingsSnapshot {
     pub crash_reporting_enabled: bool,
     pub default_telemetry_enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrashComponent {
+    RustHost,
+    AudioPipeline,
+    VoiceprintGate,
+    SafetyGuard,
+    OsTools,
+    SidecarIpc,
+    PythonSidecar,
+    ComputerUse,
+    Updater,
+    Settings,
+    Onboarding,
+    Hud,
+    Other,
+}
+
+impl CrashComponent {
+    pub fn from_label(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "rust_host" => Self::RustHost,
+            "audio_pipeline" => Self::AudioPipeline,
+            "voiceprint_gate" => Self::VoiceprintGate,
+            "safety_guard" => Self::SafetyGuard,
+            "os_tools" => Self::OsTools,
+            "sidecar_ipc" => Self::SidecarIpc,
+            "python_sidecar" => Self::PythonSidecar,
+            "computer_use" => Self::ComputerUse,
+            "updater" => Self::Updater,
+            "settings" => Self::Settings,
+            "onboarding" => Self::Onboarding,
+            "hud" => Self::Hud,
+            _ => Self::Other,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,36 +73,12 @@ pub struct ScrubbedCrashReport {
     pub app_version: String,
     pub os_version: String,
     pub arch: String,
-    pub component: String,
+    pub component: CrashComponent,
     pub error_kind: String,
     pub message: String,
     pub backtrace_frames: Vec<String>,
     pub timestamp_utc_hour: Option<String>,
     pub stripped_fields: Vec<String>,
-}
-
-const KNOWN_SAFE_COMPONENTS: &[&str] = &[
-    "rust_host",
-    "audio_pipeline",
-    "voiceprint_gate",
-    "safety_guard",
-    "os_tools",
-    "sidecar_ipc",
-    "python_sidecar",
-    "computer_use",
-    "updater",
-    "settings",
-    "onboarding",
-    "hud",
-];
-
-fn sanitize_component(raw: &str) -> String {
-    let lower = raw.trim().to_ascii_lowercase();
-    if KNOWN_SAFE_COMPONENTS.contains(&lower.as_str()) {
-        lower
-    } else {
-        "other".to_string()
-    }
 }
 
 fn sanitize_short_token(raw: &str, max_len: usize) -> String {
@@ -74,16 +89,16 @@ fn sanitize_short_token(raw: &str, max_len: usize) -> String {
 }
 
 fn strip_data_uri_images(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0usize;
-    while let Some(rel) = input[cursor..].find("data:image/") {
+    while let Some(rel) = lower[cursor..].find("data:image/") {
         let start = cursor + rel;
         let end = input[start..]
             .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',' | ';'))
             .map(|first_delim| {
-                // Skip past ";base64," inside data URIs
                 let after = start + first_delim;
-                if input[after..].starts_with(";base64,") {
+                if lower[after..].starts_with(";base64,") {
                     let payload_start = after + ";base64,".len();
                     let payload_len = input[payload_start..]
                         .bytes()
@@ -106,52 +121,185 @@ fn strip_data_uri_images(input: &str) -> String {
     out
 }
 
+const KV_SECRET_KEYS: &[&str] = &[
+    "x-goog-api-key",
+    "x-api-key",
+    "access_token",
+    "authorization",
+    "api_key",
+    "api-key",
+    "password",
+    "secret",
+    "bearer",
+    "token",
+];
+
 fn strip_kv_secrets(input: &str) -> String {
     let mut result = input.to_string();
-    for marker in [
-        "Bearer ",
-        "bearer ",
-        "api_key=",
-        "api_key:",
-        "api-key=",
-        "api-key:",
-        "token=",
-        "token:",
-        "authorization=",
-        "authorization:",
-        "password=",
-        "password:",
-    ] {
+    for key in KV_SECRET_KEYS {
         let mut rebuilt = String::with_capacity(result.len());
+        let lower = result.to_ascii_lowercase();
         let mut cursor = 0usize;
-        while let Some(rel) = result[cursor..].find(marker) {
+        while let Some(rel) = lower[cursor..].find(key) {
             let start = cursor + rel;
-            let value_start = start + marker.len();
-            let ws_skip = result[value_start..]
-                .bytes()
-                .take_while(|b| *b == b' ' || *b == b'"' || *b == b'\'')
-                .count();
-            let secret_start = value_start + ws_skip;
-            let secret_len = result[secret_start..]
-                .bytes()
-                .take_while(|b| {
-                    !b.is_ascii_whitespace()
-                        && !matches!(*b, b',' | b';' | b'"' | b'\'' | b')' | b']' | b'}')
-                })
-                .count();
-            if secret_len > 0 {
-                rebuilt.push_str(&result[cursor..secret_start]);
-                rebuilt.push_str("[REDACTED]");
-                cursor = secret_start + secret_len;
-            } else {
+            let after_key = start + key.len();
+            // Require word boundary before key so e.g. "tokenizer" does not trigger "token".
+            let valid_left = start == 0
+                || !lower.as_bytes()[start - 1].is_ascii_alphanumeric()
+                    && lower.as_bytes()[start - 1] != b'_';
+            if !valid_left {
+                rebuilt.push_str(&result[cursor..after_key]);
+                cursor = after_key;
+                continue;
+            }
+            let bytes = result.as_bytes();
+            let mut idx = after_key;
+            while idx < bytes.len() && bytes[idx] == b' ' {
+                idx += 1;
+            }
+            let is_bearer = *key == "bearer" && idx > after_key;
+            let has_sep = idx < bytes.len() && (bytes[idx] == b'=' || bytes[idx] == b':');
+            if !is_bearer && !has_sep {
+                rebuilt.push_str(&result[cursor..after_key]);
+                cursor = after_key;
+                continue;
+            }
+            if has_sep {
+                idx += 1;
+            }
+            while idx < bytes.len() && matches!(bytes[idx], b' ' | b'"' | b'\'') {
+                idx += 1;
+            }
+            let value_start = idx;
+            while idx < bytes.len()
+                && !bytes[idx].is_ascii_whitespace()
+                && !matches!(bytes[idx], b',' | b';' | b'"' | b'\'' | b')' | b']' | b'}')
+            {
+                idx += 1;
+            }
+            // Also consume "Bearer <tok>" when Authorization header precedes Bearer.
+            if lower[value_start..idx] == *"bearer" {
+                let mut tok_start = idx;
+                while tok_start < bytes.len() && bytes[tok_start] == b' ' {
+                    tok_start += 1;
+                }
+                let mut tok_end = tok_start;
+                while tok_end < bytes.len()
+                    && !bytes[tok_end].is_ascii_whitespace()
+                    && !matches!(bytes[tok_end], b',' | b';' | b'"' | b'\'' | b')' | b']' | b'}')
+                {
+                    tok_end += 1;
+                }
+                if tok_end > tok_start {
+                    idx = tok_end;
+                }
+            }
+            if idx > value_start {
                 rebuilt.push_str(&result[cursor..value_start]);
-                cursor = value_start;
+                rebuilt.push_str("[REDACTED]");
+                cursor = idx;
+            } else {
+                rebuilt.push_str(&result[cursor..after_key]);
+                cursor = after_key;
             }
         }
         rebuilt.push_str(&result[cursor..]);
         result = rebuilt;
     }
     result
+}
+
+const FILE_EXTENSIONS: &[&str] = &[
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".md", ".csv", ".json",
+    ".yaml", ".yml", ".toml", ".plist", ".shortcut", ".png", ".jpg", ".jpeg", ".heic", ".webp",
+    ".mov", ".mp4", ".mp3", ".wav", ".m4a", ".zip", ".dmg", ".pkg", ".tar", ".gz", ".app", ".db",
+    ".sqlite", ".sql", ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".sh", ".env", ".key", ".pem",
+    ".onnx", ".log", ".pages", ".numbers", ".rtf", ".html", ".xml", ".conf", ".ini", ".cfg",
+];
+
+fn has_file_extension(candidate: &str) -> bool {
+    let stripped = candidate.trim_matches(|c: char| {
+        matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']' | '`' | '.')
+    });
+    // Inspect the last path/colon segment so "foo:bar.pdf" and "https://host/dir/a.pdf" match.
+    let tail = stripped.rsplit(['/', '\\', ':']).next().unwrap_or(stripped);
+    let lower = tail.to_ascii_lowercase();
+    if lower.is_empty() || lower.contains("::") {
+        return false;
+    }
+    FILE_EXTENSIONS
+        .iter()
+        .any(|ext| lower.len() > ext.len() && lower.ends_with(ext))
+}
+
+fn path_prefix_len(slice: &str) -> bool {
+    slice.starts_with("~/")
+        || slice.starts_with("/Users/")
+        || slice.starts_with("/Applications/")
+        || slice.starts_with("/Library/")
+        || slice.starts_with("/System/")
+        || slice.starts_with("/Volumes/")
+        || slice.starts_with("/private/")
+        || slice.starts_with("/var/")
+        || slice.starts_with("/tmp/")
+        || slice.starts_with("/home/")
+        || slice.starts_with("file://")
+        || (slice.len() >= 3
+            && slice.as_bytes()[0].is_ascii_alphabetic()
+            && slice.as_bytes()[1] == b':'
+            && (slice.as_bytes()[2] == b'\\' || slice.as_bytes()[2] == b'/'))
+}
+
+fn scrub_spaced_paths_and_filenames(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let bytes = input.as_bytes();
+    while i < bytes.len() {
+        let rest = &input[i..];
+        let at_word_boundary = i == 0
+            || matches!(
+                bytes[i - 1],
+                b' ' | b'\t' | b'\n' | b'"' | b'\'' | b'(' | b'[' | b'`' | b'=' | b','
+            );
+        if at_word_boundary && path_prefix_len(rest) {
+            // Walk forward across spaces only when followed by another path segment or file extension.
+            let mut end = i;
+            let mut last_safe_end = i;
+            while end < bytes.len() {
+                let b = bytes[end];
+                if matches!(b, b'"' | b'\'' | b'\n' | b'\r' | b')' | b']' | b'`' | b',' | b';') {
+                    break;
+                }
+                if b == b' ' {
+                    let next_word = input[end + 1..]
+                        .split(|c: char| {
+                            c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | ',' | ';')
+                        })
+                        .next()
+                        .unwrap_or("");
+                    if next_word.contains('/')
+                        || next_word.contains('\\')
+                        || has_file_extension(next_word)
+                    {
+                        end += 1;
+                        continue;
+                    }
+                    break;
+                }
+                end += 1;
+                last_safe_end = end;
+            }
+            if last_safe_end > i {
+                out.push_str("[REDACTED_PATH]");
+                i = last_safe_end;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn is_long_base64_token(token: &str) -> bool {
@@ -166,59 +314,10 @@ fn is_long_base64_token(token: &str) -> bool {
             || trimmed.bytes().any(|b| b.is_ascii_digit()))
 }
 
-fn looks_like_file_path(token: &str) -> bool {
-    let t = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']'));
-    if t.starts_with("~/")
-        || t.starts_with("/Users/")
-        || t.starts_with("/Applications/")
-        || t.starts_with("/Library/")
-        || t.starts_with("/System/")
-        || t.starts_with("/Volumes/")
-        || t.starts_with("/private/")
-        || t.starts_with("/var/")
-        || t.starts_with("/tmp/")
-        || t.starts_with("/home/")
-        || t.starts_with("file://")
-    {
-        return true;
-    }
-    if t.len() >= 3
-        && t.as_bytes()[0].is_ascii_alphabetic()
-        && t.as_bytes()[1] == b':'
-        && (t.as_bytes()[2] == b'\\' || t.as_bytes()[2] == b'/')
-    {
-        return true;
-    }
-    t.starts_with('/') && t.len() > 2 && t[1..].contains('/')
-}
-
-const FILE_EXTENSIONS: &[&str] = &[
-    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".md", ".csv", ".json",
-    ".plist", ".shortcut", ".png", ".jpg", ".jpeg", ".heic", ".webp", ".mov", ".mp4", ".mp3",
-    ".wav", ".m4a", ".zip", ".dmg", ".pkg", ".tar", ".gz", ".app", ".db", ".sqlite", ".rs", ".py",
-    ".ts", ".tsx", ".js", ".jsx", ".sh", ".env", ".key", ".pem", ".onnx", ".log",
-];
-
-fn looks_like_filename(token: &str) -> bool {
-    let stripped = token.trim_matches(|c: char| {
-        matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']' | '`')
-    });
-    let base = stripped
-        .split(':')
-        .next()
-        .unwrap_or(stripped)
-        .to_ascii_lowercase();
-    if base.contains("::") || base.contains("http://") || base.contains("https://") {
-        return false;
-    }
-    FILE_EXTENSIONS
-        .iter()
-        .any(|ext| base.len() > ext.len() && base.ends_with(ext))
-}
-
 fn scrub_tokens(input: &str) -> String {
+    let spaced = scrub_spaced_paths_and_filenames(input);
     let mut out = Vec::new();
-    for part in input.split_whitespace() {
+    for part in spaced.split_whitespace() {
         let leading: String = part
             .chars()
             .take_while(|c| matches!(c, '"' | '\'' | '(' | '[' | '`'))
@@ -238,11 +337,14 @@ fn scrub_tokens(input: &str) -> String {
             part
         };
 
-        if core == "[REDACTED]" || core == "[REDACTED_IMAGE]" {
+        if matches!(
+            core,
+            "[REDACTED]" | "[REDACTED_IMAGE]" | "[REDACTED_PATH]"
+        ) {
             out.push(part.to_string());
-        } else if looks_like_file_path(core) {
+        } else if core.starts_with('/') && core.len() > 2 && core[1..].contains('/') {
             out.push(format!("{leading}[REDACTED_PATH]{trailing}"));
-        } else if looks_like_filename(core) {
+        } else if has_file_extension(core) {
             out.push(format!("{leading}[REDACTED_FILE]{trailing}"));
         } else if is_long_base64_token(core) {
             out.push(format!("{leading}[REDACTED_BLOB]{trailing}"));
@@ -251,6 +353,19 @@ fn scrub_tokens(input: &str) -> String {
         }
     }
     out.join(" ")
+}
+
+fn push_sensitive_phrases<'a>(raw: Option<&'a str>, out: &mut Vec<&'a str>) {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    out.push(text);
+    // Also redact meaningful quoted segments / individual distinctive tokens (>= 5 chars).
+    for token in text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+        if token.chars().count() >= 5 {
+            out.push(token);
+        }
+    }
 }
 
 fn scrub_free_text(input: &str, extra_secrets: &[&str]) -> String {
@@ -269,14 +384,9 @@ fn sanitize_backtrace_frame(frame: &str, extra_secrets: &[&str]) -> Option<Strin
     if trimmed.is_empty() {
         return None;
     }
-    // Drop explicit "at /path/to/file.rs:123" suffix while keeping module/symbol identifier.
     let without_location = trimmed.split(" at ").next().unwrap_or(trimmed).trim();
     let scrubbed = scrub_free_text(without_location, extra_secrets);
-    if scrubbed.is_empty() {
-        None
-    } else {
-        Some(scrubbed)
-    }
+    (!scrubbed.is_empty()).then_some(scrubbed)
 }
 
 fn bucket_timestamp_hour(raw: Option<&str>) -> Option<String> {
@@ -295,52 +405,21 @@ fn bucket_timestamp_hour(raw: Option<&str>) -> Option<String> {
 
 pub fn scrub_crash_report(raw: &RawCrashReport, known_secrets: &[&str]) -> ScrubbedCrashReport {
     let mut secrets: Vec<&str> = known_secrets.to_vec();
-    if let Some(cmd) = raw.command_text.as_deref() {
-        let trimmed = cmd.trim();
-        if !trimmed.is_empty() {
-            secrets.push(trimmed);
-        }
-    }
-    if let Some(screen) = raw.screen_content.as_deref() {
-        let trimmed = screen.trim();
-        if !trimmed.is_empty() {
-            secrets.push(trimmed);
-        }
-    }
-    if let Some(img) = raw.image_base64.as_deref() {
-        let trimmed = img.trim();
-        if !trimmed.is_empty() {
-            secrets.push(trimmed);
-        }
+    push_sensitive_phrases(raw.command_text.as_deref(), &mut secrets);
+    push_sensitive_phrases(raw.screen_content.as_deref(), &mut secrets);
+    if let Some(img) = raw.image_base64.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        secrets.push(img);
     }
     for path in &raw.file_paths {
         let trimmed = path.trim();
         if !trimmed.is_empty() {
             secrets.push(trimmed);
-            if let Some(name) = std::path::Path::new(trimmed)
-                .file_name()
-                .and_then(|n| n.to_str())
-            {
+            if let Some(name) = Path::new(trimmed).file_name().and_then(|n| n.to_str()) {
                 if name.len() >= 3 {
                     secrets.push(name);
                 }
             }
         }
-    }
-
-    let mut stripped_fields = vec![
-        "command_text".to_string(),
-        "screen_content".to_string(),
-        "image_base64".to_string(),
-        "file_paths".to_string(),
-    ];
-    if raw.message.contains("sk-")
-        || raw.message.contains("AIza")
-        || raw.message.contains("gsk_")
-        || raw.message.contains("Bearer ")
-        || raw.message.contains("api_key")
-    {
-        stripped_fields.push("api_keys".to_string());
     }
 
     let message = scrub_free_text(&raw.message, &secrets);
@@ -351,11 +430,21 @@ pub fn scrub_crash_report(raw: &RawCrashReport, known_secrets: &[&str]) -> Scrub
         .filter_map(|frame| sanitize_backtrace_frame(frame, &secrets))
         .collect();
 
+    let mut stripped_fields = vec![
+        "command_text".to_string(),
+        "screen_content".to_string(),
+        "image_base64".to_string(),
+        "file_paths".to_string(),
+    ];
+    if message.contains("[REDACTED]") {
+        stripped_fields.push("api_keys".to_string());
+    }
+
     ScrubbedCrashReport {
         app_version: sanitize_short_token(&raw.app_version, 32),
         os_version: sanitize_short_token(&raw.os_version, 32),
         arch: sanitize_short_token(&raw.arch, 24),
-        component: sanitize_component(&raw.component),
+        component: CrashComponent::from_label(&raw.component),
         error_kind: sanitize_short_token(&raw.error_kind, 64),
         message,
         backtrace_frames,
@@ -376,6 +465,31 @@ pub fn build_crash_report_if_opted_in(
         );
     }
     Ok(scrub_crash_report(raw, known_secrets))
+}
+
+/// Writes a scrubbed crash report locally ONLY when the Owner explicitly opted in.
+/// Never transmits anything over the network silently.
+pub fn record_scrubbed_crash_if_opted_in(
+    crash_reporting_enabled: bool,
+    report_path: &Path,
+    raw: &RawCrashReport,
+    known_secrets: &[&str],
+) -> Result<Option<ScrubbedCrashReport>, String> {
+    if !crash_reporting_enabled {
+        return Ok(None);
+    }
+    let scrubbed = build_crash_report_if_opted_in(true, raw, known_secrets)?;
+    let json = serde_json::to_string_pretty(&scrubbed)
+        .map_err(|e| format!("failed to serialize scrubbed crash report: {e}"))?;
+    if let Some(parent) = report_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create crash report dir: {e}"))?;
+        }
+    }
+    std::fs::write(report_path, json)
+        .map_err(|e| format!("failed to write scrubbed crash report: {e}"))?;
+    Ok(Some(scrubbed))
 }
 
 pub fn sample_scrubbed_crash_report(app_version: &str, known_secrets: &[&str]) -> ScrubbedCrashReport {
@@ -404,7 +518,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn privacy_defaults_disable_all_telemetry_and_gate_crash_reports() {
+    fn privacy_defaults_disable_all_telemetry_and_opt_in_gates_persistence() {
         let defaults = PrivacySettingsSnapshot::default();
         assert!(!defaults.crash_reporting_enabled);
         assert!(!defaults.default_telemetry_enabled);
@@ -418,18 +532,27 @@ mod tests {
             message: "test".to_string(),
             ..Default::default()
         };
-        let err = build_crash_report_if_opted_in(false, &raw, &[])
-            .expect_err("opted-out crash reporting must refuse to build a report");
-        assert!(err.contains("disabled"));
+        let path = std::env::temp_dir().join(format!(
+            "ultron-crash-opt-in-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
 
-        let ok = build_crash_report_if_opted_in(true, &raw, &[])
-            .expect("opted-in crash reporting may build a scrubbed report");
-        assert_eq!(ok.component, "computer_use");
-        assert_eq!(ok.arch, "aarch64");
+        assert!(record_scrubbed_crash_if_opted_in(false, &path, &raw, &[])
+            .unwrap()
+            .is_none());
+        assert!(!path.exists());
+
+        let saved = record_scrubbed_crash_if_opted_in(true, &path, &raw, &[])
+            .unwrap()
+            .expect("opted-in crash writes scrubbed report");
+        assert_eq!(saved.component, CrashComponent::ComputerUse);
+        assert!(path.exists());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
-    fn scrubber_strips_command_text_screen_content_filenames_paths_and_api_keys() {
+    fn scrubber_strips_spaced_paths_headers_urls_partial_commands_and_api_keys() {
         let secret_key = "custom-super-secret-value-9988";
         let raw = RawCrashReport {
             app_version: "0.1.0".to_string(),
@@ -438,22 +561,20 @@ mod tests {
             component: "os_tools".to_string(),
             error_kind: "io_error".to_string(),
             message: format!(
-                "Command 'send taxes to CFO' failed for /Users/alice/Documents/tax_return_2026.pdf \
-                 (backup budget_sheet.xlsx) with Bearer tok_live_9876543210, {secret_key}, \
+                "Partial quote 'quarterly payroll' failed for /Users/alice/My Documents/tax return 2026.pdf \
+                 (https://drive.example/private_contract.pdf, foo:bar.pdf, settings.yaml) \
+                 with API_KEY = env_secret_12345, Authorization: Bearer tok_live_9876543210, \
+                 X-Goog-Api-Key: goog_secret_99, {secret_key}, \
                  sk-ant-api03-1234567890abcdef, gsk_abcdef1234567890, \
                  AIzaSyD1234567890abcdef, and data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
             ),
             backtrace_frames: vec![
                 "ultron_lib::os_tools::files::move_item at /Users/alice/ULTRON/src-tauri/src/os_tools/files.rs:88".to_string(),
-                "ultron_lib::host::execute at /private/var/folders/xx/secret_file.rs:12".to_string(),
             ],
-            command_text: Some("send taxes to CFO".to_string()),
-            screen_content: Some("Account balance: $42,000.00".to_string()),
+            command_text: Some("send quarterly payroll to CFO".to_string()),
+            screen_content: Some("Confidential balance $42,000.00".to_string()),
             image_base64: Some("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVoxMjM0NTY3ODkw".to_string()),
-            file_paths: vec![
-                "/Users/alice/Documents/tax_return_2026.pdf".to_string(),
-                "/Users/alice/Desktop/payroll.csv".to_string(),
-            ],
+            file_paths: vec!["/Users/alice/My Documents/tax return 2026.pdf".to_string()],
             timestamp_utc_hour: Some("2026-12-23T14:37:59Z".to_string()),
         };
 
@@ -461,17 +582,20 @@ mod tests {
         let serialized = serde_json::to_string(&scrubbed).expect("serialize scrubbed report");
 
         for forbidden in [
-            "send taxes to CFO",
-            "tax_return_2026.pdf",
-            "budget_sheet.xlsx",
-            "payroll.csv",
+            "quarterly",
+            "payroll",
+            "tax return 2026.pdf",
+            "My Documents",
+            "private_contract.pdf",
+            "foo:bar.pdf",
+            "settings.yaml",
             "/Users/alice",
-            "/private/var",
-            "secret_file.rs",
-            "Account balance",
+            "Confidential",
             "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVoxMjM0NTY3ODkw",
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC",
+            "env_secret_12345",
             "tok_live_9876543210",
+            "goog_secret_99",
             secret_key,
             "sk-ant-api03-1234567890abcdef",
             "gsk_abcdef1234567890",
@@ -483,7 +607,7 @@ mod tests {
             );
         }
 
-        assert_eq!(scrubbed.component, "os_tools");
+        assert_eq!(scrubbed.component, CrashComponent::OsTools);
         assert_eq!(scrubbed.timestamp_utc_hour.as_deref(), Some("2026-12-23T14:00Z"));
         assert!(scrubbed
             .backtrace_frames

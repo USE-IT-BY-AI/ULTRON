@@ -225,11 +225,31 @@ else
   fail "codesign --verify --deep --strict failed for ${APP_PATH}"
 fi
 
-SIGNED_ENTS="$(/usr/bin/codesign -d --entitlements - --xml "${APP_PATH}" 2>/dev/null || true)"
-if echo "${SIGNED_ENTS}" | grep -q "get-task-allow"; then
-  fail "Signed app entitlements must not include get-task-allow"
-else
-  pass "Signed app entitlements exclude get-task-allow"
+check_signed_entitlements() {
+  local target="$1"
+  local label="$2"
+  local ents
+  ents="$(/usr/bin/codesign -d --entitlements - --xml "${target}" 2>/dev/null || true)"
+  if echo "${ents}" | grep -q "com.apple.security.cs.allow-unsigned-executable-memory"; then
+    pass "Signed ${label} entitlements include allow-unsigned-executable-memory"
+  else
+    fail "Signed ${label} entitlements missing allow-unsigned-executable-memory"
+  fi
+  if echo "${ents}" | grep -q "get-task-allow"; then
+    fail "Signed ${label} entitlements must not include get-task-allow"
+  else
+    pass "Signed ${label} entitlements exclude get-task-allow"
+  fi
+  if echo "${ents}" | grep -q "disable-library-validation"; then
+    fail "Signed ${label} entitlements must not include disable-library-validation"
+  else
+    pass "Signed ${label} entitlements exclude disable-library-validation"
+  fi
+}
+
+check_signed_entitlements "${APP_PATH}" "app"
+if [[ -n "${PY_BIN}" ]]; then
+  check_signed_entitlements "${PY_BIN}" "Python.framework"
 fi
 
 if [[ "${REQUIRE_NOTARIZED}" -eq 1 ]]; then

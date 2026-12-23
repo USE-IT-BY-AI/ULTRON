@@ -27,14 +27,19 @@ function assertTrue(condition: boolean, message: string): void {
 export async function runOnboardingTests(): Promise<void> {
   assertEqual(ONBOARDING_STEPS.length, 5, "wizard exposes 5 sequential steps");
   assertEqual(
-    canCompleteOnboarding(false),
+    canCompleteOnboarding(false, true),
     false,
     "blocks completion without privacy ack"
   );
   assertEqual(
-    canCompleteOnboarding(true),
+    canCompleteOnboarding(true, false),
+    false,
+    "blocks completion without validated BYOK credentials"
+  );
+  assertEqual(
+    canCompleteOnboarding(true, true),
     true,
-    "allows completion after privacy ack"
+    "allows completion after privacy ack and credential validation"
   );
   assertEqual(
     tccStatusLabel("restart_required"),
@@ -53,7 +58,7 @@ export async function runOnboardingTests(): Promise<void> {
   const installedSet = new Set<string>(["ULTRON Timer"]);
   const openedPanes: string[] = [];
 
-  const tccFixture: TccDiagnosticsSnapshot = {
+  let tccState: TccDiagnosticsSnapshot = {
     all_granted: false,
     input_monitoring_restart_required: true,
     screen_recording_reauth_required: true,
@@ -91,7 +96,7 @@ export async function runOnboardingTests(): Promise<void> {
       {
         id: "input_monitoring",
         title: "Input Monitoring",
-        summary: "IOHIDManager",
+        summary: "IOHIDManager / CGEventTap",
         status: "restart_required",
         pane: "privacy_listen_event",
         settings_url:
@@ -206,22 +211,42 @@ export async function runOnboardingTests(): Promise<void> {
   const onboardingClient = createOnboardingClient(
     async <T>(command: string, args?: Record<string, unknown>) => {
       if (command === "get_tcc_diagnostics") {
-        return tccFixture as T;
+        return tccState as T;
       }
       if (command === "open_tcc_settings_pane") {
         openedPanes.push(String(args?.pane));
         return undefined as T;
       }
       if (command === "request_tcc_permission") {
-        return {
-          ...tccFixture,
-          input_monitoring_restart_required: false,
-        } as T;
+        if (args?.pane === "privacy_screen_capture") {
+          tccState = {
+            ...tccState,
+            screen_recording_reauth_required: false,
+            permissions: tccState.permissions.map((p) =>
+              p.id === "screen_recording"
+                ? { ...p, status: "granted", error_code: null }
+                : p
+            ),
+          };
+        }
+        return tccState as T;
       }
       if (command === "get_shortcuts_pack_status") {
         return makeShortcutsPayload() as T;
       }
       if (command === "install_shortcuts_pack") {
+        const requestedNames = args?.names as string[] | null;
+        if (requestedNames && requestedNames.length > 0) {
+          for (const name of requestedNames) {
+            installedSet.add(name);
+          }
+          return {
+            opened_names: requestedNames,
+            skipped_already_installed: [],
+            missing_bundle_files: [],
+            status: makeShortcutsPayload(),
+          } as T;
+        }
         installedSet.add("ULTRON Focus");
         return {
           opened_names: ["ULTRON Focus", "ULTRON AirDrop"],
@@ -322,11 +347,6 @@ export async function runOnboardingTests(): Promise<void> {
       vpRecorded = 0;
       return vpGateway.getVoiceprintStatus();
     },
-    async clearVoiceprintEnrollment() {
-      vpStatus = "unenrolled";
-      vpRecorded = 0;
-      return vpGateway.getVoiceprintStatus();
-    },
   };
 
   // Rejects invalid pane before hitting IPC
@@ -374,22 +394,56 @@ export async function runOnboardingTests(): Promise<void> {
   await controller.openTccSettingsPane("privacy_contacts");
   assertEqual(openedPanes[0], "privacy_contacts", "opens exact TCC sub-pane");
 
+  // Live recovery of Screen Recording -3801 via requestTccPermission + refreshTcc
+  const srReq = await controller.requestTccPermission("privacy_screen_capture");
+  assertTrue(srReq.ok, "requests Screen Recording permission");
+  assertEqual(
+    controller.getState().tcc.screen_recording_reauth_required,
+    false,
+    "clears -3801 flag after live re-authorization"
+  );
+  const refreshedTcc = await controller.refreshTcc();
+  assertEqual(
+    refreshedTcc.tcc.permissions[3]?.status,
+    "granted",
+    "refreshTcc reflects live granted Screen Recording status"
+  );
+
   // Completing before Screen Privacy acknowledgment must fail cleanly
-  const blockedFinish = await controller.completeAndClose();
-  assertEqual(blockedFinish.ok, false, "blocks completion without privacy ack");
+  const blockedPrivacy = await controller.completeAndClose();
+  assertEqual(
+    blockedPrivacy.ok,
+    false,
+    "blocks completion without privacy ack"
+  );
   assertEqual(onboardingCompleted, false, "does not persist completion early");
 
-  // Advance to privacy step and acknowledge
+  // Step navigation: nextStep, prevStep, goToStep
   controller.nextStep();
   assertEqual(
     controller.getState().currentStep,
     "privacy",
     "moves to privacy step"
   );
+  controller.prevStep();
+  assertEqual(
+    controller.getState().currentStep,
+    "permissions",
+    "moves back with prevStep"
+  );
+  controller.goToStep("privacy");
   const ackRes = await controller.setScreenPrivacyAcknowledged(true);
   assertTrue(ackRes.ok, "persists privacy acknowledgment");
 
-  // Advance to Shortcuts Pack step and install missing shortcuts
+  // Completing after privacy ack but BEFORE BYOK validation must still be blocked
+  const blockedByok = await controller.completeAndClose();
+  assertEqual(
+    blockedByok.ok,
+    false,
+    "blocks completion until BYOK credentials are validated"
+  );
+
+  // Shortcuts Pack install, single reinstall, and live re-check
   controller.nextStep();
   assertEqual(
     controller.getState().currentStep,
@@ -406,15 +460,36 @@ export async function runOnboardingTests(): Promise<void> {
   assertEqual(
     controller.getState().shortcuts.installed_count,
     2,
-    "refreshes live installed count after install"
+    "updates live installed count after install"
+  );
+  const reinstallRes = await controller.reinstallShortcut("ULTRON AirDrop");
+  assertTrue(reinstallRes.ok, "reinstalls single shortcut");
+  const refreshedShortcuts = await controller.refreshShortcuts();
+  assertEqual(
+    refreshedShortcuts.shortcuts.installed_count,
+    3,
+    "refreshShortcuts verifies all 3 shortcuts installed"
   );
 
-  // Advance to Voiceprint step and test explicit Push-to-Talk-only skip
+  // Voiceprint: 3-phrase enrollment AND explicit Push-to-Talk-only skip
   controller.nextStep();
   assertEqual(
     controller.getState().currentStep,
     "voiceprint",
     "moves to voiceprint step"
+  );
+  await controller.recordVoiceprintPhrase();
+  assertEqual(
+    controller.getState().voiceprint.phrases_recorded,
+    1,
+    "records phrase 1"
+  );
+  await controller.recordVoiceprintPhrase();
+  await controller.recordVoiceprintPhrase();
+  assertEqual(
+    controller.getState().voiceprint.status,
+    "enrolled",
+    "enrolls Voiceprint after 3 phrases"
   );
   const skipRes = await controller.skipVoiceprintEnrollment();
   assertTrue(skipRes.ok, "allows explicit Push-to-Talk-only skip");
@@ -424,7 +499,7 @@ export async function runOnboardingTests(): Promise<void> {
     "sets Push-to-Talk-only state"
   );
 
-  // Advance to BYOK step, validate credentials, and complete onboarding
+  // BYOK credential validation and completion
   controller.nextStep();
   assertEqual(controller.getState().currentStep, "byok", "moves to BYOK step");
   const credRes = await controller.validateCredentials();
@@ -435,7 +510,10 @@ export async function runOnboardingTests(): Promise<void> {
   );
 
   const finishRes = await controller.completeAndClose();
-  assertTrue(finishRes.ok, "completes onboarding once privacy ack is set");
+  assertTrue(
+    finishRes.ok,
+    "completes onboarding once privacy ack and BYOK validation succeed"
+  );
   assertTrue(onboardingCompleted, "marks onboarding_completed");
   assertTrue(closed, "closes onboarding window after completion");
 

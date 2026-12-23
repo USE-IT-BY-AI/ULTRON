@@ -63,8 +63,9 @@ export function TccDiagnosticsPanel({
         <div className="rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs text-amber-100">
           <strong>Restart Required for Input Monitoring:</strong> macOS caches
           Input Monitoring at launch. Quit and reopen ULTRON to activate the
-          hardware-only Push-to-Talk Hotkey, Confirm Hotkey, and Physical Input
-          Override.
+          hardware-only Push-to-Talk Hotkey and Confirm Hotkey (
+          <code>IOHIDManager</code>), plus the listen-only Physical Input
+          Override (<code>CGEventTap</code>).
         </div>
       ) : null}
 

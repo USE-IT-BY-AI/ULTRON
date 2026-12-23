@@ -176,7 +176,6 @@ export function SettingsWindow() {
         setStandardThresholdDraft(loadedSafety.standard_threshold);
         setStrictThresholdDraft(loadedSafety.strict_threshold);
         setKillSwitchHotkeyDraft(loadedSafety.kill_switch_hotkey);
-        setStepLimitDraft(loadedSafety.computer_use_step_limit);
         setTcc(loadedTcc);
         setShortcuts(loadedShortcuts);
         if (pendingAuditScrollRef.current) {

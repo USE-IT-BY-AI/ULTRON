@@ -4,7 +4,6 @@ export {
   buildDefaultShortcutsPackStatus as createDefaultShortcutsPackStatus,
   buildDefaultTccDiagnostics as createDefaultTccDiagnostics,
   canCompleteOnboarding,
-  isTccAttentionStatus,
   tccStatusLabel,
 } from "./lib/model.ts";
 
@@ -17,6 +16,7 @@ export type {
   OnboardingStepDefinition,
   OnboardingStepId,
   ShortcutPackItemStatus,
+  ShortcutRisk,
   ShortcutsPackInstallResult,
   ShortcutsPackStatus,
   TccDiagnosticsSnapshot,

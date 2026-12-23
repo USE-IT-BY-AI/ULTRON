@@ -255,67 +255,62 @@ fn probe_slot(
 ) -> CredentialSlotReport {
     let clean_key = api_key.map(str::trim).filter(|k| !k.is_empty());
     let secrets: Vec<&str> = clean_key.into_iter().collect();
+    let make_report = |status: CredentialValidationStatus,
+                       message: String,
+                       http_status: Option<u16>| CredentialSlotReport {
+        slot,
+        provider: provider.as_str().to_string(),
+        model: model.to_string(),
+        status,
+        message,
+        http_status,
+    };
 
     if clean_key.is_none() && provider != ProviderId::Custom {
-        return CredentialSlotReport {
-            slot,
-            provider: provider.as_str().to_string(),
-            model: model.to_string(),
-            status: CredentialValidationStatus::MissingKey,
-            message: format!(
+        return make_report(
+            CredentialValidationStatus::MissingKey,
+            format!(
                 "No {} API key stored in macOS Keychain.",
                 provider.as_str()
             ),
-            http_status: None,
-        };
+            None,
+        );
     }
 
     let (url, headers) = match build_probe_target(provider, base_url, clean_key) {
         Ok(pair) => pair,
         Err(msg) => {
-            return CredentialSlotReport {
-                slot,
-                provider: provider.as_str().to_string(),
-                model: model.to_string(),
-                status: CredentialValidationStatus::ProviderError,
-                message: redact_secrets(&msg, &secrets),
-                http_status: None,
-            };
+            return make_report(
+                CredentialValidationStatus::ProviderError,
+                redact_secrets(&msg, &secrets),
+                None,
+            );
         }
     };
 
     match client.get(&url, &headers, 10) {
-        Ok(resp) if (200..300).contains(&resp.status) => CredentialSlotReport {
-            slot,
-            provider: provider.as_str().to_string(),
-            model: model.to_string(),
-            status: CredentialValidationStatus::Valid,
-            message: format!("Authenticated with {}.", provider.as_str()),
-            http_status: Some(resp.status),
-        },
-        Ok(resp) if resp.status == 401 || resp.status == 403 => CredentialSlotReport {
-            slot,
-            provider: provider.as_str().to_string(),
-            model: model.to_string(),
-            status: CredentialValidationStatus::InvalidKey,
-            message: format!(
+        Ok(resp) if (200..300).contains(&resp.status) => make_report(
+            CredentialValidationStatus::Valid,
+            format!("Authenticated with {}.", provider.as_str()),
+            Some(resp.status),
+        ),
+        Ok(resp) if resp.status == 401 || resp.status == 403 => make_report(
+            CredentialValidationStatus::InvalidKey,
+            format!(
                 "{} rejected the configured API key (HTTP {}). Update it in Keychain and re-check.",
                 provider.as_str(),
                 resp.status
             ),
-            http_status: Some(resp.status),
-        },
-        Ok(resp) if resp.status == 429 => CredentialSlotReport {
-            slot,
-            provider: provider.as_str().to_string(),
-            model: model.to_string(),
-            status: CredentialValidationStatus::RateLimited,
-            message: format!(
+            Some(resp.status),
+        ),
+        Ok(resp) if resp.status == 429 => make_report(
+            CredentialValidationStatus::RateLimited,
+            format!(
                 "{} rate-limited the validation request (HTTP 429). The key may still be valid; retry shortly.",
                 provider.as_str()
             ),
-            http_status: Some(resp.status),
-        },
+            Some(resp.status),
+        ),
         Ok(resp) => {
             let safe_snippet = redact_secrets(&resp.body_snippet, &secrets);
             let message = if safe_snippet.is_empty() {
@@ -331,27 +326,21 @@ fn probe_slot(
                     resp.status
                 )
             };
-            CredentialSlotReport {
-                slot,
-                provider: provider.as_str().to_string(),
-                model: model.to_string(),
-                status: CredentialValidationStatus::ProviderError,
+            make_report(
+                CredentialValidationStatus::ProviderError,
                 message,
-                http_status: Some(resp.status),
-            }
+                Some(resp.status),
+            )
         }
-        Err(err) => CredentialSlotReport {
-            slot,
-            provider: provider.as_str().to_string(),
-            model: model.to_string(),
-            status: CredentialValidationStatus::Unreachable,
-            message: format!(
+        Err(err) => make_report(
+            CredentialValidationStatus::Unreachable,
+            format!(
                 "Could not reach {}: {}",
                 provider.as_str(),
                 redact_secrets(&err, &secrets)
             ),
-            http_status: None,
-        },
+            None,
+        ),
     }
 }
 

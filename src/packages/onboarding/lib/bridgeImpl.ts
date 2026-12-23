@@ -40,7 +40,8 @@ export interface OnboardingClient {
     acknowledged: boolean
   ): Promise<OnboardingSettingsSnapshot>;
   completeOnboarding(
-    screenPrivacyAcknowledged: boolean
+    screenPrivacyAcknowledged: boolean,
+    credentialsValidated: boolean
   ): Promise<OnboardingSettingsSnapshot>;
   openOnboardingWindow(): Promise<void>;
   closeOnboardingWindow(): Promise<void>;

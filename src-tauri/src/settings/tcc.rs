@@ -4,13 +4,32 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 static SCREEN_RECORDING_REAUTH_REQUIRED: AtomicBool = AtomicBool::new(false);
+static SCREEN_RECORDING_REAUTH_SINK: std::sync::OnceLock<Arc<dyn Fn(bool) + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+pub fn init_screen_recording_reauth_persistence(
+    initial_required: bool,
+    on_change: Arc<dyn Fn(bool) + Send + Sync>,
+) {
+    SCREEN_RECORDING_REAUTH_REQUIRED.store(initial_required, Ordering::SeqCst);
+    let _ = SCREEN_RECORDING_REAUTH_SINK.set(on_change);
+}
+
+fn set_screen_recording_reauth_required(required: bool) {
+    let previous = SCREEN_RECORDING_REAUTH_REQUIRED.swap(required, Ordering::SeqCst);
+    if previous != required {
+        if let Some(sink) = SCREEN_RECORDING_REAUTH_SINK.get() {
+            sink(required);
+        }
+    }
+}
 
 pub fn record_screen_recording_reauth_required() {
-    SCREEN_RECORDING_REAUTH_REQUIRED.store(true, Ordering::SeqCst);
+    set_screen_recording_reauth_required(true);
 }
 
 pub fn clear_screen_recording_reauth_required() {
-    SCREEN_RECORDING_REAUTH_REQUIRED.store(false, Ordering::SeqCst);
+    set_screen_recording_reauth_required(false);
 }
 
 pub fn is_screen_recording_reauth_required() -> bool {
@@ -181,6 +200,13 @@ pub fn resolve_input_monitoring_status(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutomationTargetStatus {
+    pub id: String,
+    pub label: String,
+    pub status: TccStatus,
+}
+
 pub trait TccSystemProbe: Send + Sync {
     fn microphone_status(&self) -> TccStatus;
     fn accessibility_trusted(&self) -> bool;
@@ -188,7 +214,7 @@ pub trait TccSystemProbe: Send + Sync {
     fn input_monitoring_granted_at_launch(&self) -> bool;
     fn screen_recording_preflight(&self) -> bool;
     fn screen_recording_reauth_recorded(&self) -> bool;
-    fn automation_targets(&self) -> Vec<(String, String, TccStatus)>;
+    fn automation_targets(&self) -> Vec<AutomationTargetStatus>;
     fn calendars_status(&self) -> EventKitPermissionRaw;
     fn reminders_status(&self) -> EventKitPermissionRaw;
     fn contacts_status(&self) -> TccStatus;
@@ -259,19 +285,20 @@ impl MacOsTccDiagnosticsAdapter {
             .probe
             .automation_targets()
             .into_iter()
-            .map(|(id, label, status)| {
-                let detail = match status {
-                    TccStatus::Granted => format!("Automation allowed for {label}."),
-                    TccStatus::Denied => format!("Automation denied for {label}."),
+            .map(|target| {
+                let detail = match target.status {
+                    TccStatus::Granted => format!("Automation allowed for {}.", target.label),
+                    TccStatus::Denied => format!("Automation denied for {}.", target.label),
                     TccStatus::NotDetermined => format!(
-                        "Not yet prompted (or {label} is not currently running). macOS prompts the first time a Tier 2 Tool controls {label}."
+                        "Not yet prompted (or {} is not currently running). macOS prompts the first time a Tier 2 Tool controls {}.",
+                        target.label, target.label
                     ),
-                    _ => format!("Status for {label} requires review."),
+                    _ => format!("Status for {} requires review.", target.label),
                 };
                 TccSubCheck {
-                    id,
-                    label,
-                    status,
+                    id: target.id,
+                    label: target.label,
+                    status: target.status,
                     pane: TccSettingsPane::PrivacyAutomation,
                     settings_url: TccSettingsPane::PrivacyAutomation.settings_url(),
                     detail,
@@ -352,8 +379,8 @@ impl MacOsTccDiagnosticsAdapter {
             },
             TccPermissionReport {
                 id: TccPermissionId::InputMonitoring,
-                title: "Input Monitoring (IOHIDManager)".to_string(),
-                summary: "Hardware-only Confirm Hotkey, Push-to-Talk Hotkey, and Physical Input Override.".to_string(),
+                title: "Input Monitoring (IOHIDManager / CGEventTap)".to_string(),
+                summary: "Hardware-only Confirm Hotkey and Push-to-Talk Hotkey (IOHIDManager), plus listen-only Physical Input Override (CGEventTap).".to_string(),
                 status: im_status,
                 pane: TccSettingsPane::PrivacyListenEvent,
                 settings_url: TccSettingsPane::PrivacyListenEvent.settings_url(),
@@ -534,26 +561,34 @@ mod macos_probe {
         }
     }
 
+    fn run_bool_permission_request(
+        timeout_msg: &str,
+        trigger: impl FnOnce(AsyncResultSlot<bool>),
+    ) {
+        let slot: AsyncResultSlot<bool> = Arc::new((Mutex::new(None), Condvar::new()));
+        trigger(slot.clone());
+        let _ = wait_slot_timeout(&slot, Duration::from_secs(15), timeout_msg);
+    }
+
     pub fn request_microphone() -> Result<(), String> {
         let Some(cls) = AnyClass::get(c"AVCaptureDevice") else {
             return Err("AVCaptureDevice unavailable on this host".to_string());
         };
-        let slot: AsyncResultSlot<bool> = Arc::new((Mutex::new(None), Condvar::new()));
-        let cb_slot = slot.clone();
-        let block = RcBlock::new(move |granted: Bool| {
-            if let Ok(mut guard) = cb_slot.0.lock() {
-                *guard = Some(granted.as_bool());
-                cb_slot.1.notify_all();
+        run_bool_permission_request("Microphone request timed out", |cb_slot| {
+            let block = RcBlock::new(move |granted: Bool| {
+                if let Ok(mut guard) = cb_slot.0.lock() {
+                    *guard = Some(granted.as_bool());
+                    cb_slot.1.notify_all();
+                }
+            });
+            unsafe {
+                let _: () = objc2::msg_send![
+                    cls,
+                    requestAccessForMediaType: AVMediaTypeAudio,
+                    completionHandler: &*block
+                ];
             }
         });
-        unsafe {
-            let _: () = objc2::msg_send![
-                cls,
-                requestAccessForMediaType: AVMediaTypeAudio,
-                completionHandler: &*block
-            ];
-        }
-        let _ = wait_slot_timeout(&slot, Duration::from_secs(15), "Microphone request timed out");
         Ok(())
     }
 
@@ -611,19 +646,28 @@ mod macos_probe {
         }
     }
 
-    pub fn automation_targets() -> Vec<(String, String, TccStatus)> {
-        vec![
-            (
-                "finder".to_string(),
-                "Finder".to_string(),
-                automation_status_for_bundle("com.apple.finder"),
-            ),
-            (
-                "system_events".to_string(),
-                "System Events".to_string(),
-                automation_status_for_bundle("com.apple.systemevents"),
-            ),
-        ]
+    const AUTOMATION_TARGETS: &[(&str, &str, &str)] = &[
+        ("finder", "Finder", "com.apple.finder"),
+        ("system_events", "System Events", "com.apple.systemevents"),
+        ("mail", "Mail", "com.apple.mail"),
+        ("messages", "Messages", "com.apple.MobileSMS"),
+        ("notes", "Notes", "com.apple.Notes"),
+        ("safari", "Safari", "com.apple.Safari"),
+        ("music", "Music", "com.apple.Music"),
+        ("spotify", "Spotify", "com.spotify.client"),
+        ("photos", "Photos", "com.apple.Photos"),
+        ("terminal", "Terminal", "com.apple.Terminal"),
+    ];
+
+    pub fn automation_targets() -> Vec<AutomationTargetStatus> {
+        AUTOMATION_TARGETS
+            .iter()
+            .map(|(id, label, bundle_id)| AutomationTargetStatus {
+                id: (*id).to_string(),
+                label: (*label).to_string(),
+                status: automation_status_for_bundle(bundle_id),
+            })
+            .collect()
     }
 
     fn map_ek(status: EKAuthorizationStatus) -> EventKitPermissionRaw {
@@ -659,40 +703,38 @@ mod macos_probe {
 
     pub fn request_eventkit(entity: EKEntityType) -> Result<(), String> {
         let store = unsafe { EKEventStore::new() };
-        let slot: AsyncResultSlot<bool> = Arc::new((Mutex::new(None), Condvar::new()));
-        let cb_slot = slot.clone();
-        let block = RcBlock::new(move |granted: Bool, _err: *mut NSError| {
-            if let Ok(mut guard) = cb_slot.0.lock() {
-                *guard = Some(granted.as_bool());
-                cb_slot.1.notify_all();
+        run_bool_permission_request("EventKit request timed out", |cb_slot| {
+            let block = RcBlock::new(move |granted: Bool, _err: *mut NSError| {
+                if let Ok(mut guard) = cb_slot.0.lock() {
+                    *guard = Some(granted.as_bool());
+                    cb_slot.1.notify_all();
+                }
+            });
+            unsafe {
+                let raw_ptr = RcBlock::as_ptr(&block);
+                if entity == EKEntityType::Event {
+                    store.requestFullAccessToEventsWithCompletion(raw_ptr);
+                } else {
+                    store.requestFullAccessToRemindersWithCompletion(raw_ptr);
+                }
             }
         });
-        unsafe {
-            let raw_ptr = RcBlock::as_ptr(&block);
-            if entity == EKEntityType::Event {
-                store.requestFullAccessToEventsWithCompletion(raw_ptr);
-            } else {
-                store.requestFullAccessToRemindersWithCompletion(raw_ptr);
-            }
-        }
-        let _ = wait_slot_timeout(&slot, Duration::from_secs(15), "EventKit request timed out");
         Ok(())
     }
 
     pub fn request_contacts() -> Result<(), String> {
         let store = unsafe { CNContactStore::init(CNContactStore::alloc()) };
-        let slot: AsyncResultSlot<bool> = Arc::new((Mutex::new(None), Condvar::new()));
-        let cb_slot = slot.clone();
-        let block = RcBlock::new(move |granted: Bool, _err: *mut NSError| {
-            if let Ok(mut guard) = cb_slot.0.lock() {
-                *guard = Some(granted.as_bool());
-                cb_slot.1.notify_all();
+        run_bool_permission_request("Contacts request timed out", |cb_slot| {
+            let block = RcBlock::new(move |granted: Bool, _err: *mut NSError| {
+                if let Ok(mut guard) = cb_slot.0.lock() {
+                    *guard = Some(granted.as_bool());
+                    cb_slot.1.notify_all();
+                }
+            });
+            unsafe {
+                store.requestAccessForEntityType_completionHandler(CNEntityType::Contacts, &block);
             }
         });
-        unsafe {
-            store.requestAccessForEntityType_completionHandler(CNEntityType::Contacts, &block);
-        }
-        let _ = wait_slot_timeout(&slot, Duration::from_secs(15), "Contacts request timed out");
         Ok(())
     }
 
@@ -752,7 +794,7 @@ impl TccSystemProbe for RealMacOsTccProbe {
         is_screen_recording_reauth_required()
     }
 
-    fn automation_targets(&self) -> Vec<(String, String, TccStatus)> {
+    fn automation_targets(&self) -> Vec<AutomationTargetStatus> {
         #[cfg(target_os = "macos")]
         {
             macos_probe::automation_targets()
@@ -850,17 +892,21 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    struct FakeTccProbe {
+    struct FakeProbeState {
         mic: TccStatus,
         ax: bool,
         im_live: TccStatus,
         im_at_launch: bool,
         sr_preflight: bool,
         sr_reauth: bool,
-        automation: Vec<(String, String, TccStatus)>,
+        automation: Vec<AutomationTargetStatus>,
         calendars: EventKitPermissionRaw,
         reminders: EventKitPermissionRaw,
         contacts: TccStatus,
+    }
+
+    struct FakeTccProbe {
+        state: Mutex<FakeProbeState>,
         opened_urls: Mutex<Vec<String>>,
         requested_panes: Mutex<Vec<TccSettingsPane>>,
     }
@@ -868,23 +914,29 @@ mod tests {
     impl FakeTccProbe {
         fn all_granted() -> Self {
             Self {
-                mic: TccStatus::Granted,
-                ax: true,
-                im_live: TccStatus::Granted,
-                im_at_launch: true,
-                sr_preflight: true,
-                sr_reauth: false,
-                automation: vec![
-                    ("finder".into(), "Finder".into(), TccStatus::Granted),
-                    (
-                        "system_events".into(),
-                        "System Events".into(),
-                        TccStatus::Granted,
-                    ),
-                ],
-                calendars: EventKitPermissionRaw::FullAccess,
-                reminders: EventKitPermissionRaw::FullAccess,
-                contacts: TccStatus::Granted,
+                state: Mutex::new(FakeProbeState {
+                    mic: TccStatus::Granted,
+                    ax: true,
+                    im_live: TccStatus::Granted,
+                    im_at_launch: true,
+                    sr_preflight: true,
+                    sr_reauth: false,
+                    automation: vec![
+                        AutomationTargetStatus {
+                            id: "finder".into(),
+                            label: "Finder".into(),
+                            status: TccStatus::Granted,
+                        },
+                        AutomationTargetStatus {
+                            id: "system_events".into(),
+                            label: "System Events".into(),
+                            status: TccStatus::Granted,
+                        },
+                    ],
+                    calendars: EventKitPermissionRaw::FullAccess,
+                    reminders: EventKitPermissionRaw::FullAccess,
+                    contacts: TccStatus::Granted,
+                }),
                 opened_urls: Mutex::new(Vec::new()),
                 requested_panes: Mutex::new(Vec::new()),
             }
@@ -893,37 +945,50 @@ mod tests {
 
     impl TccSystemProbe for FakeTccProbe {
         fn microphone_status(&self) -> TccStatus {
-            self.mic
+            self.state.lock().unwrap().mic
         }
         fn accessibility_trusted(&self) -> bool {
-            self.ax
+            self.state.lock().unwrap().ax
         }
         fn input_monitoring_status(&self) -> TccStatus {
-            self.im_live
+            self.state.lock().unwrap().im_live
         }
         fn input_monitoring_granted_at_launch(&self) -> bool {
-            self.im_at_launch
+            self.state.lock().unwrap().im_at_launch
         }
         fn screen_recording_preflight(&self) -> bool {
-            self.sr_preflight
+            self.state.lock().unwrap().sr_preflight
         }
         fn screen_recording_reauth_recorded(&self) -> bool {
-            self.sr_reauth
+            self.state.lock().unwrap().sr_reauth
         }
-        fn automation_targets(&self) -> Vec<(String, String, TccStatus)> {
-            self.automation.clone()
+        fn automation_targets(&self) -> Vec<AutomationTargetStatus> {
+            self.state.lock().unwrap().automation.clone()
         }
         fn calendars_status(&self) -> EventKitPermissionRaw {
-            self.calendars
+            self.state.lock().unwrap().calendars
         }
         fn reminders_status(&self) -> EventKitPermissionRaw {
-            self.reminders
+            self.state.lock().unwrap().reminders
         }
         fn contacts_status(&self) -> TccStatus {
-            self.contacts
+            self.state.lock().unwrap().contacts
         }
         fn request_permission(&self, pane: TccSettingsPane) -> Result<(), String> {
             self.requested_panes.lock().unwrap().push(pane);
+            let mut s = self.state.lock().unwrap();
+            match pane {
+                TccSettingsPane::PrivacyMicrophone => s.mic = TccStatus::Granted,
+                TccSettingsPane::PrivacyCalendars => {
+                    s.calendars = EventKitPermissionRaw::FullAccess
+                }
+                TccSettingsPane::PrivacyContacts => s.contacts = TccStatus::Granted,
+                TccSettingsPane::PrivacyScreenCapture => {
+                    s.sr_preflight = true;
+                    s.sr_reauth = false;
+                }
+                _ => {}
+            }
             Ok(())
         }
         fn open_settings_url(&self, url: &str) -> Result<(), String> {
@@ -979,15 +1044,18 @@ mod tests {
     }
 
     #[test]
-    fn flags_input_monitoring_restart_screen_recording_3801_and_write_only_partial() {
-        let mut raw = FakeTccProbe::all_granted();
-        raw.im_at_launch = false; // Granted while running -> RestartRequired
-        raw.sr_preflight = true; // macOS 15 preflight can stay true even on -3801!
-        raw.sr_reauth = true;
-        raw.calendars = EventKitPermissionRaw::WriteOnly;
-        raw.reminders = EventKitPermissionRaw::FullAccess;
-        raw.contacts = TccStatus::Denied;
-        let adapter = MacOsTccDiagnosticsAdapter::with_probe(Arc::new(raw));
+    fn flags_input_monitoring_restart_screen_recording_3801_and_write_only_partial_then_recovers() {
+        let probe = Arc::new(FakeTccProbe::all_granted());
+        {
+            let mut s = probe.state.lock().unwrap();
+            s.im_at_launch = false; // Granted while running -> RestartRequired
+            s.sr_preflight = true; // macOS 15 preflight can stay true even on -3801!
+            s.sr_reauth = true;
+            s.calendars = EventKitPermissionRaw::WriteOnly;
+            s.reminders = EventKitPermissionRaw::FullAccess;
+            s.contacts = TccStatus::Denied;
+        }
+        let adapter = MacOsTccDiagnosticsAdapter::with_probe(probe.clone());
 
         let snap = adapter.snapshot();
         assert!(!snap.all_granted);
@@ -1022,5 +1090,24 @@ mod tests {
         assert!(crc.sub_checks[0].detail.contains("Write-Only"));
         assert_eq!(crc.sub_checks[1].status, TccStatus::Granted);
         assert_eq!(crc.sub_checks[2].status, TccStatus::Denied);
+
+        // Recover partial Calendar/Contacts permissions and -3801 Screen Recording live
+        let after_cal = adapter
+            .request_permission(TccSettingsPane::PrivacyCalendars)
+            .unwrap();
+        assert_eq!(
+            after_cal.permissions[5].sub_checks[0].status,
+            TccStatus::Granted
+        );
+        assert_eq!(after_cal.permissions[5].status, TccStatus::Partial);
+        let after_contacts = adapter
+            .request_permission(TccSettingsPane::PrivacyContacts)
+            .unwrap();
+        assert_eq!(after_contacts.permissions[5].status, TccStatus::Granted);
+        let after_sr = adapter
+            .request_permission(TccSettingsPane::PrivacyScreenCapture)
+            .unwrap();
+        assert!(!after_sr.screen_recording_reauth_required);
+        assert_eq!(after_sr.permissions[3].status, TccStatus::Granted);
     }
 }

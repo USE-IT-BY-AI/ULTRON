@@ -1,4 +1,5 @@
 import {
+  isTccSettingsPane,
   sanitizeCredentialValidation,
   sanitizeOnboardingSettings,
   sanitizeShortcutsPackInstallResult,
@@ -19,19 +20,8 @@ import type {
 
 export type { OnboardingClient, OnboardingInvokeFn };
 
-const ALLOWED_PANES = new Set<TccSettingsPane>([
-  "privacy_microphone",
-  "privacy_accessibility",
-  "privacy_listen_event",
-  "privacy_screen_capture",
-  "privacy_automation",
-  "privacy_calendars",
-  "privacy_reminders",
-  "privacy_contacts",
-]);
-
 function assertAllowedPane(pane: TccSettingsPane): TccSettingsPane {
-  if (!ALLOWED_PANES.has(pane)) {
+  if (!isTccSettingsPane(pane)) {
     throw new Error(`Unsupported macOS System Settings pane: ${String(pane)}`);
   }
   return pane;
@@ -108,16 +98,23 @@ export function createOnboardingClient(
     },
 
     async completeOnboarding(
-      screenPrivacyAcknowledged: boolean
+      screenPrivacyAcknowledged: boolean,
+      credentialsValidated: boolean
     ): Promise<OnboardingSettingsSnapshot> {
       if (!screenPrivacyAcknowledged) {
         throw new Error(
           "Please acknowledge the Screen Privacy disclosure before completing setup."
         );
       }
+      if (!credentialsValidated) {
+        throw new Error(
+          "Please validate your BYOK API keys before completing setup."
+        );
+      }
       return sanitizeOnboardingSettings(
         await invokeCommand("complete_onboarding", {
           screenPrivacyAcknowledged: true,
+          credentialsValidated: true,
         })
       );
     },

@@ -226,6 +226,8 @@ struct ByokPersistedSettings {
     onboarding_completed: bool,
     #[serde(default)]
     screen_privacy_acknowledged: bool,
+    #[serde(default)]
+    screen_recording_reauth_required: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,6 +305,7 @@ impl Default for ByokPersistedSettings {
             session_timeout_seconds: DEFAULT_SESSION_TIMEOUT_SECONDS,
             onboarding_completed: false,
             screen_privacy_acknowledged: false,
+            screen_recording_reauth_required: false,
         }
     }
 }
@@ -646,6 +649,7 @@ impl ByokSettingsManager {
                 )?,
                 onboarding_completed: parsed.onboarding_completed,
                 screen_privacy_acknowledged: parsed.screen_privacy_acknowledged,
+                screen_recording_reauth_required: parsed.screen_recording_reauth_required,
             }
         } else {
             ByokPersistedSettings::default()
@@ -828,14 +832,37 @@ impl ByokSettingsManager {
         })
     }
 
+    pub fn is_screen_recording_reauth_required(&self) -> Result<bool, SettingsError> {
+        let guard = self.state.lock().map_err(|_| SettingsError::LockPoisoned)?;
+        Ok(guard.screen_recording_reauth_required)
+    }
+
+    pub fn set_screen_recording_reauth_required(&self, required: bool) -> Result<(), SettingsError> {
+        let mut guard = self.state.lock().map_err(|_| SettingsError::LockPoisoned)?;
+        if guard.screen_recording_reauth_required == required {
+            return Ok(());
+        }
+        let next = ByokPersistedSettings {
+            screen_recording_reauth_required: required,
+            ..guard.clone()
+        };
+        self.persist_settings(&mut guard, next)
+    }
+
     pub fn complete_onboarding(
         &self,
         screen_privacy_acknowledged: bool,
+        credentials_validated: bool,
     ) -> Result<OnboardingSettingsSnapshot, SettingsError> {
         if !screen_privacy_acknowledged {
             return Err(SettingsError::Validation(
                 "You must acknowledge the Screen Privacy disclosure before completing Onboarding."
                     .to_string(),
+            ));
+        }
+        if !credentials_validated {
+            return Err(SettingsError::Validation(
+                "Please validate your BYOK API keys before completing Onboarding.".to_string(),
             ));
         }
         let mut guard = self.state.lock().map_err(|_| SettingsError::LockPoisoned)?;
@@ -848,19 +875,6 @@ impl ByokSettingsManager {
         Ok(OnboardingSettingsSnapshot {
             onboarding_completed: true,
             screen_privacy_acknowledged: true,
-        })
-    }
-
-    pub fn reset_onboarding(&self) -> Result<OnboardingSettingsSnapshot, SettingsError> {
-        let mut guard = self.state.lock().map_err(|_| SettingsError::LockPoisoned)?;
-        let next = ByokPersistedSettings {
-            onboarding_completed: false,
-            ..guard.clone()
-        };
-        self.persist_settings(&mut guard, next)?;
-        Ok(OnboardingSettingsSnapshot {
-            onboarding_completed: false,
-            screen_privacy_acknowledged: guard.screen_privacy_acknowledged,
         })
     }
 
@@ -1425,7 +1439,11 @@ mod tests {
         assert!(!initial.screen_privacy_acknowledged);
 
         assert!(matches!(
-            mgr.complete_onboarding(false),
+            mgr.complete_onboarding(false, true),
+            Err(SettingsError::Validation(_))
+        ));
+        assert!(matches!(
+            mgr.complete_onboarding(true, false),
             Err(SettingsError::Validation(_))
         ));
 
@@ -1436,20 +1454,18 @@ mod tests {
         let secret = "sk-never-write-onboarding-json";
         mgr.set_provider_api_key(ProviderId::Openai, secret).unwrap();
 
-        let done = mgr.complete_onboarding(true).unwrap();
+        let done = mgr.complete_onboarding(true, true).unwrap();
         assert!(done.onboarding_completed);
         assert!(done.screen_privacy_acknowledged);
 
+        mgr.set_screen_recording_reauth_required(true).unwrap();
         let raw = std::fs::read_to_string(&config_path).unwrap();
         assert!(!raw.contains(secret));
         assert!(!raw.contains("api_key"));
 
         let (reloaded, _) = new_test_manager(config_path);
         assert_eq!(reloaded.get_onboarding_settings().unwrap(), done);
-
-        let reset = reloaded.reset_onboarding().unwrap();
-        assert!(!reset.onboarding_completed);
-        assert!(reset.screen_privacy_acknowledged);
+        assert!(reloaded.is_screen_recording_reauth_required().unwrap());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

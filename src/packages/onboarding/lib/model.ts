@@ -100,11 +100,13 @@ export interface TccDiagnosticsSnapshot {
   readonly screen_recording_reauth_required: boolean;
 }
 
+export type ShortcutRisk = "safe" | "sensitive";
+
 export interface ShortcutPackItemStatus {
   readonly name: string;
   readonly file: string;
   readonly domain: string;
-  readonly risk: string;
+  readonly risk: ShortcutRisk;
   readonly description_en: string;
   readonly description_ar: string;
   readonly installed: boolean;
@@ -218,7 +220,7 @@ function isTccPermissionId(raw: unknown): raw is TccPermissionId {
   return typeof raw === "string" && TCC_PERMISSION_SET.has(raw);
 }
 
-function isTccSettingsPane(raw: unknown): raw is TccSettingsPane {
+export function isTccSettingsPane(raw: unknown): raw is TccSettingsPane {
   return typeof raw === "string" && TCC_PANE_SET.has(raw);
 }
 
@@ -348,7 +350,7 @@ function sanitizeShortcutItem(raw: unknown): ShortcutPackItemStatus | null {
     name,
     file: readString(obj.file),
     domain: readString(obj.domain),
-    risk: readString(obj.risk, "safe"),
+    risk: obj.risk === "sensitive" ? "sensitive" : "safe",
     description_en: readString(obj.description_en),
     description_ar: readString(obj.description_ar),
     installed: Boolean(obj.installed),
@@ -476,12 +478,9 @@ export function tccStatusLabel(status: TccStatus): string {
   }
 }
 
-export function isTccAttentionStatus(status: TccStatus): boolean {
-  return status !== "granted";
-}
-
 export function canCompleteOnboarding(
-  screenPrivacyAcknowledged: boolean
+  screenPrivacyAcknowledged: boolean,
+  credentialsValidated = false
 ): boolean {
-  return screenPrivacyAcknowledged;
+  return screenPrivacyAcknowledged && credentialsValidated;
 }

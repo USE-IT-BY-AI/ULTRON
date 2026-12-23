@@ -106,6 +106,18 @@ export function OnboardingWizard() {
     return unsubscribe;
   }, [controller, settingsClient]);
 
+  useEffect(() => {
+    const onFocus = () => {
+      if (view.currentStep === "shortcuts") {
+        void controller.refreshShortcuts();
+      } else if (view.currentStep === "permissions") {
+        void controller.refreshTcc();
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [controller, view.currentStep]);
+
   const busy = view.busy || byokBusy;
   const activeIndex = ONBOARDING_STEPS.findIndex(
     (s) => s.id === view.currentStep
@@ -166,6 +178,30 @@ export function OnboardingWizard() {
   };
 
   const handleValidateKeys = async () => {
+    setByokBusy(true);
+    setByokError(null);
+    let currentSnapshot = snapshot;
+    try {
+      for (const [provider, rawDraft] of Object.entries(keyDrafts) as Array<
+        [ApiKeyProviderId, string | undefined]
+      >) {
+        const trimmed = rawDraft?.trim() ?? "";
+        if (!trimmed) continue;
+        currentSnapshot = await settingsClient.setProviderApiKey(
+          provider,
+          trimmed
+        );
+        setKeyDrafts((prev) => ({ ...prev, [provider]: "" }));
+      }
+      setSnapshot(currentSnapshot);
+    } catch (err) {
+      setByokError(err instanceof Error ? err.message : String(err));
+      setByokBusy(false);
+      return;
+    } finally {
+      setByokBusy(false);
+    }
+
     const saved = await saveByokDrafts();
     if (!saved) {
       return;
@@ -374,7 +410,7 @@ export function OnboardingWizard() {
                 ) : null}
                 <button
                   type="button"
-                  disabled={busy || view.voiceprintUnavailable}
+                  disabled={busy}
                   onClick={() => void controller.skipVoiceprintEnrollment()}
                   className="rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
                 >
@@ -556,10 +592,13 @@ export function OnboardingWizard() {
 
           <div className="flex items-center gap-2">
             {!canCompleteOnboarding(
-              view.onboarding.screen_privacy_acknowledged
+              view.onboarding.screen_privacy_acknowledged,
+              Boolean(view.credentialCheck?.all_valid)
             ) && isLast ? (
               <span className="text-[11px] text-amber-300">
-                Acknowledge Screen Privacy in Step 2 to finish.
+                {!view.onboarding.screen_privacy_acknowledged
+                  ? "Acknowledge Screen Privacy in Step 2 to finish."
+                  : "Validate your BYOK API keys above to finish."}
               </span>
             ) : null}
 
@@ -578,7 +617,8 @@ export function OnboardingWizard() {
                 disabled={
                   busy ||
                   !canCompleteOnboarding(
-                    view.onboarding.screen_privacy_acknowledged
+                    view.onboarding.screen_privacy_acknowledged,
+                    Boolean(view.credentialCheck?.all_valid)
                   )
                 }
                 onClick={() => void controller.completeAndClose()}

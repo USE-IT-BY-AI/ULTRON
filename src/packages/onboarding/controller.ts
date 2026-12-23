@@ -1,4 +1,8 @@
 import {
+  createDefaultVoiceprintSnapshot,
+  type VoiceprintSnapshot,
+} from "../settings/index.ts";
+import {
   ONBOARDING_STEPS,
   buildDefaultOnboardingSettings,
   buildDefaultShortcutsPackStatus,
@@ -13,50 +17,14 @@ import {
 } from "./lib/model.ts";
 import type { OnboardingClient } from "./lib/bridgeImpl.ts";
 
-export interface OnboardingVoiceprintGateway {
-  getVoiceprintStatus(): Promise<{
-    readonly status: "unenrolled" | "enrolled" | "skipped_ptt_only";
-    readonly enrolled_at_epoch_ms: number | null;
-    readonly phrases_required: number;
-    readonly phrases_recorded: number;
-    readonly standard_threshold: number;
-    readonly strict_threshold: number;
-    readonly model_available: boolean;
-    readonly wake_word_models_available: boolean;
-  }>;
-  recordVoiceprintPhrase(): Promise<
-    ReturnType<
-      OnboardingVoiceprintGateway["getVoiceprintStatus"]
-    > extends Promise<infer T>
-      ? T
-      : never
-  >;
-  cancelVoiceprintEnrollment(): Promise<
-    ReturnType<
-      OnboardingVoiceprintGateway["getVoiceprintStatus"]
-    > extends Promise<infer T>
-      ? T
-      : never
-  >;
-  skipVoiceprintEnrollment(): Promise<
-    ReturnType<
-      OnboardingVoiceprintGateway["getVoiceprintStatus"]
-    > extends Promise<infer T>
-      ? T
-      : never
-  >;
-  clearVoiceprintEnrollment(): Promise<
-    ReturnType<
-      OnboardingVoiceprintGateway["getVoiceprintStatus"]
-    > extends Promise<infer T>
-      ? T
-      : never
-  >;
-}
+export type VoiceprintWizardSnapshot = VoiceprintSnapshot;
 
-export type VoiceprintWizardSnapshot = Awaited<
-  ReturnType<OnboardingVoiceprintGateway["getVoiceprintStatus"]>
->;
+export interface OnboardingVoiceprintGateway {
+  getVoiceprintStatus(): Promise<VoiceprintWizardSnapshot>;
+  recordVoiceprintPhrase(): Promise<VoiceprintWizardSnapshot>;
+  cancelVoiceprintEnrollment(): Promise<VoiceprintWizardSnapshot>;
+  skipVoiceprintEnrollment(): Promise<VoiceprintWizardSnapshot>;
+}
 
 export interface OnboardingWizardState {
   readonly currentStep: OnboardingStepId;
@@ -99,16 +67,8 @@ export interface OnboardingController {
   completeAndClose(): Promise<OnboardingStepResult>;
 }
 
-const DEFAULT_VOICEPRINT: VoiceprintWizardSnapshot = {
-  status: "unenrolled",
-  enrolled_at_epoch_ms: null,
-  phrases_required: 3,
-  phrases_recorded: 0,
-  standard_threshold: 0.6,
-  strict_threshold: 0.75,
-  model_available: false,
-  wake_word_models_available: false,
-};
+const DEFAULT_VOICEPRINT: VoiceprintWizardSnapshot =
+  createDefaultVoiceprintSnapshot();
 
 /**
  * Coordinates the 5-step macOS 15 Onboarding wizard without eagerly spawning
@@ -363,16 +323,24 @@ export function createOnboardingController(
     },
 
     async completeAndClose() {
+      const credentialsValidated = Boolean(state.credentialCheck?.all_valid);
       if (
-        !canCompleteOnboarding(state.onboarding.screen_privacy_acknowledged)
+        !canCompleteOnboarding(
+          state.onboarding.screen_privacy_acknowledged,
+          credentialsValidated
+        )
       ) {
-        const msg =
-          "Acknowledge the Screen Privacy disclosure in Step 2 before finishing Onboarding.";
+        const msg = !state.onboarding.screen_privacy_acknowledged
+          ? "Acknowledge the Screen Privacy disclosure in Step 2 before finishing Onboarding."
+          : "Validate your BYOK API keys in Step 5 before finishing Onboarding.";
         emit({ errorMessage: msg, statusMessage: null });
         return { ok: false, errorMessage: msg };
       }
       return runAction(async () => {
-        const onboarding = await onboardingClient.completeOnboarding(true);
+        const onboarding = await onboardingClient.completeOnboarding(
+          true,
+          true
+        );
         await onboardingClient.closeOnboardingWindow();
         return {
           onboarding,

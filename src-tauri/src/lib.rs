@@ -244,6 +244,7 @@ struct SafetyRuntimeGuards {
 
 struct SharedHostState {
     app_handle: tauri::AppHandle,
+    config_dir: std::path::PathBuf,
     host: Arc<UltronHost>,
     settings: Arc<ByokSettingsManager>,
     tcc: Arc<dyn TccDiagnosticsAdapter>,
@@ -328,7 +329,30 @@ fn clone_voice_pipeline(state: &SharedHostState) -> Result<Arc<VoicePipeline>, S
 fn get_voiceprint_status(
     state: tauri::State<'_, SharedHostState>,
 ) -> Result<VoiceprintUiSnapshot, String> {
-    Ok(clone_voice_pipeline(&state)?.voiceprint_status())
+    if let Ok(guard) = state.voice.lock() {
+        if let Some(pipeline) = guard.as_ref() {
+            return Ok(pipeline.voiceprint_status());
+        }
+    }
+    let store = crate::audio::voiceprint::VoiceprintProfileStore::load_or_default(
+        state.config_dir.join("voiceprint.json"),
+    )
+    .map_err(|err| err.to_string())?;
+    let snap = store.snapshot(false);
+    Ok(VoiceprintUiSnapshot {
+        status: snap.status,
+        enrolled_at_epoch_ms: snap.enrolled_at_epoch_ms,
+        phrases_required: snap.phrases_required,
+        phrases_recorded: if snap.status == crate::audio::voiceprint::VoiceprintStatus::Enrolled {
+            snap.phrases_required
+        } else {
+            0
+        },
+        standard_threshold: snap.standard_threshold,
+        strict_threshold: snap.strict_threshold,
+        model_available: false,
+        wake_word_models_available: false,
+    })
 }
 
 #[tauri::command]
@@ -358,9 +382,28 @@ fn cancel_voiceprint_enrollment(
 fn skip_voiceprint_enrollment(
     state: tauri::State<'_, SharedHostState>,
 ) -> Result<VoiceprintUiSnapshot, String> {
-    clone_voice_pipeline(&state)?
-        .skip_voiceprint_enrollment()
-        .map_err(|err| err.to_string())
+    if let Ok(guard) = state.voice.lock() {
+        if let Some(pipeline) = guard.as_ref() {
+            return pipeline
+                .skip_voiceprint_enrollment()
+                .map_err(|err| err.to_string());
+        }
+    }
+    let store = crate::audio::voiceprint::VoiceprintProfileStore::load_or_default(
+        state.config_dir.join("voiceprint.json"),
+    )
+    .map_err(|err| err.to_string())?;
+    let snap = store.skip_enrollment(false).map_err(|err| err.to_string())?;
+    Ok(VoiceprintUiSnapshot {
+        status: snap.status,
+        enrolled_at_epoch_ms: snap.enrolled_at_epoch_ms,
+        phrases_required: snap.phrases_required,
+        phrases_recorded: 0,
+        standard_threshold: snap.standard_threshold,
+        strict_threshold: snap.strict_threshold,
+        model_available: false,
+        wake_word_models_available: false,
+    })
 }
 
 #[tauri::command]
@@ -595,10 +638,11 @@ fn set_screen_privacy_acknowledged(
 fn complete_onboarding(
     state: tauri::State<'_, SharedHostState>,
     screen_privacy_acknowledged: bool,
+    credentials_validated: bool,
 ) -> Result<OnboardingSettingsSnapshot, String> {
     state
         .settings
-        .complete_onboarding(screen_privacy_acknowledged)
+        .complete_onboarding(screen_privacy_acknowledged, credentials_validated)
         .map_err(String::from)
 }
 
@@ -789,6 +833,16 @@ pub fn run() {
                 }
             };
 
+            let initial_reauth = settings
+                .is_screen_recording_reauth_required()
+                .unwrap_or(false);
+            let reauth_settings = settings.clone();
+            crate::settings::tcc::init_screen_recording_reauth_persistence(
+                initial_reauth,
+                Arc::new(move |required| {
+                    let _ = reauth_settings.set_screen_recording_reauth_required(required);
+                }),
+            );
             let tcc: Arc<dyn TccDiagnosticsAdapter> = Arc::new(MacOsTccDiagnosticsAdapter::system());
             let shortcuts: Arc<dyn ShortcutsAdapter> = Arc::new(MacOsShortcutsAdapter);
             let show_onboarding_on_launch = settings
@@ -798,6 +852,7 @@ pub fn run() {
 
             app.manage(SharedHostState {
                 app_handle: app.handle().clone(),
+                config_dir,
                 host: host.clone(),
                 settings,
                 tcc,

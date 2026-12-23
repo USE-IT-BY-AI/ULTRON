@@ -23,12 +23,19 @@ pub const ULTRON_SHORTCUT_NAMES: &[&str] = &[
     "ULTRON Home",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShortcutRisk {
+    Safe,
+    Sensitive,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ShortcutManifestEntry {
     pub name: String,
     pub file: String,
     pub domain: String,
-    pub risk: String,
+    pub risk: ShortcutRisk,
     pub app_intent: String,
     pub input_format: String,
     pub description_en: String,
@@ -127,7 +134,7 @@ pub struct ShortcutPackItemStatus {
     pub name: String,
     pub file: String,
     pub domain: String,
-    pub risk: String,
+    pub risk: ShortcutRisk,
     pub description_en: String,
     pub description_ar: String,
     pub installed: bool,

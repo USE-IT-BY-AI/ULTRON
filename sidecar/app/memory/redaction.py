@@ -10,6 +10,8 @@ _SENSITIVE_KEY_NAMES = frozenset(
         "api_key",
         "apikey",
         "api-key",
+        "x-api-key",
+        "x_api_key",
         "password",
         "wifi_password",
         "network_password",
@@ -27,7 +29,7 @@ _SENSITIVE_KEY_NAMES = frozenset(
 )
 
 _SENSITIVE_FIELD_RE = re.compile(
-    r"(?i)(?:[\"']?(?:api[_-]?key|wifi_password|network_password|password|passwd|passcode|secret|token|authorization|"
+    r"(?i)(?:[\"']?(?:x[_-]?api[_-]?key|api[_-]?key|wifi_password|network_password|password|passwd|passcode|secret|token|authorization|"
     r"audio_base64|screenshot_base64|image_base64|screenshot|raw_audio)[\"']?"
     r"\s*[:=]\s*)"
     r"(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+)"

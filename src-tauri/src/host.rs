@@ -179,6 +179,22 @@ impl ToolExecutor for NoopToolExecutor {
 
 pub trait ConfirmationAnnouncer: Send + Sync {
     fn announce(&self, pending: &PendingConfirmation);
+    /// Returns true while an asynchronous confirmation announcement is actively running.
+    fn is_announcing(&self) -> bool {
+        false
+    }
+    /// Returns true if `announce()` runs asynchronously and the host should delay
+    /// opening the confirmation microphone window until `wait_until_done()` returns.
+    fn blocks_mic_until_done(&self) -> bool {
+        false
+    }
+    /// Waits for the active announcement to finish. Returns `true` if it finished
+    /// naturally or `false` if interrupted/cancelled via `stop()`.
+    fn wait_until_done(&self) -> bool {
+        true
+    }
+    /// Immediately stops any in-flight confirmation announcement.
+    fn stop(&self) {}
 }
 
 #[derive(Default)]
@@ -261,7 +277,7 @@ pub struct UltronHost {
     pending_audit: PendingAuditWaiters,
     hud_gate: Mutex<()>,
     latest_state: Mutex<UiStateUpdate>,
-    abort_signal: (Mutex<bool>, Condvar),
+    abort_signal: Arc<(Mutex<bool>, Condvar)>,
     pending_abort_acks: AtomicUsize,
     paused: AtomicBool,
     standby_linger: Duration,
@@ -340,7 +356,7 @@ impl UltronHost {
             pending_audit: Arc::new(Mutex::new(HashMap::new())),
             hud_gate: Mutex::new(()),
             latest_state: Mutex::new(UiStateUpdate::new(UltronState::Standby, "", "")),
-            abort_signal: (Mutex::new(false), Condvar::new()),
+            abort_signal: Arc::new((Mutex::new(false), Condvar::new())),
             pending_abort_acks: AtomicUsize::new(0),
             paused: AtomicBool::new(false),
             standby_linger,
@@ -485,9 +501,7 @@ impl UltronHost {
     }
 
     pub fn abort_with_reason(&self, reason: AbortReason) -> Result<(), HostError> {
-        self.confirmation_engine().cancel_active(reason.as_str());
-        self.audio_capture_controller().abort_capture();
-        self.send_abort_signal_with_reason(reason.as_str())?;
+        self.send_abort_signal_with_reason(reason.as_str(), true)?;
         self.reset_to_resting_state()
     }
 
@@ -541,15 +555,25 @@ impl UltronHost {
         action_id: &str,
         approved: bool,
     ) -> Result<bool, HostError> {
-        self.confirmation_engine()
+        let handled = self
+            .confirmation_engine()
             .submit_hud_decision(action_id, approved)
-            .map_err(HostError::Protocol)
+            .map_err(HostError::Protocol)?;
+        if handled {
+            self.confirmation_announcer().stop();
+        }
+        Ok(handled)
     }
 
     pub fn submit_confirm_hotkey(&self, source: HidEventSource) -> Result<bool, HostError> {
-        self.confirmation_engine()
+        let handled = self
+            .confirmation_engine()
             .submit_confirm_hotkey(None, source)
-            .map_err(HostError::Protocol)
+            .map_err(HostError::Protocol)?;
+        if handled {
+            self.confirmation_announcer().stop();
+        }
+        Ok(handled)
     }
 
     fn tool_executor(&self) -> Arc<dyn ToolExecutor> {
@@ -827,6 +851,11 @@ impl UltronHost {
     }
 
     pub fn ensure_confirmation_window(&self, duration: Duration) -> Result<(), HostError> {
+        // Never reopen the confirmation mic while an abort is active or an announcement
+        // is still playing (prevents CaptureDiscarded/FollowUpExpired from causing self-echo).
+        if self.is_aborted() || self.confirmation_announcer().is_announcing() {
+            return Ok(());
+        }
         self.audio_capture_controller()
             .ensure_confirmation_window(duration)
             .map_err(HostError::from)
@@ -1083,6 +1112,15 @@ impl UltronHost {
         confirmed_by: Option<ConfirmationChannel>,
         touch_id_verified: Option<bool>,
     ) -> OsToolResponse {
+        if self.is_aborted() {
+            session.cancelled = true;
+            let summary = if req.is_arabic() {
+                format!("تم إيقاف '{}' قبل التنفيذ.", req.action_label)
+            } else {
+                format!("Aborted '{}' before execution.", req.action_label)
+            };
+            return session.response(req, OsToolStatus::Rejected, summary, None, None, None);
+        }
         match self.tool_executor().execute_outcome(req) {
             Ok(ToolExecutionOutcome::Executed(step_summary)) => {
                 session.completed_steps.push(step_summary.clone());
@@ -1218,10 +1256,45 @@ impl UltronHost {
                         format!("Confirm action: {}", pending.action_label),
                         pending.clone(),
                     ));
+                    if self.is_aborted() {
+                        return;
+                    }
                     announcer.announce(pending);
-                    let _ = self
-                        .audio_capture_controller()
-                        .begin_confirmation_window(Duration::from_millis(pending.timeout_ms));
+                    if announcer.blocks_mic_until_done() {
+                        let waiter_announcer = announcer.clone();
+                        let waiter_engine = self.confirmation_engine();
+                        let waiter_capture = self.audio_capture_controller();
+                        let waiter_abort = self.abort_signal.clone();
+                        let pending_id = pending.action_id.clone();
+                        if let Err(err) = std::thread::Builder::new()
+                            .name("ultron-confirm-listen".to_string())
+                            .spawn(move || {
+                                if !waiter_announcer.wait_until_done() {
+                                    return;
+                                }
+                                if waiter_abort.0.lock().is_ok_and(|flag| *flag) {
+                                    return;
+                                }
+                                let Some((active, remaining)) =
+                                    waiter_engine.active_pending_with_remaining()
+                                else {
+                                    return;
+                                };
+                                if active.action_id != pending_id || remaining.is_zero() {
+                                    return;
+                                }
+                                let _ = waiter_capture.begin_confirmation_window(remaining);
+                            })
+                        {
+                            eprintln!(
+                                "[ultron] failed to spawn confirmation listener thread: {err}"
+                            );
+                        }
+                    } else {
+                        let _ = self
+                            .audio_capture_controller()
+                            .begin_confirmation_window(Duration::from_millis(pending.timeout_ms));
+                    }
                 }
             },
         );
@@ -1238,14 +1311,36 @@ impl UltronHost {
                 touch_id_verified,
                 ..
             } => {
+                announcer.stop();
                 self.audio_capture_controller().abort_capture();
-                if !self.is_aborted() {
-                    let _ = self.apply_hud_state_update(UiStateUpdate::new(
-                        UltronState::Acting,
-                        transcript,
-                        effective_label.clone(),
+                if self.is_aborted() {
+                    session.cancelled = true;
+                    let completed = session.completed_label_localized(ar);
+                    let summary = if ar {
+                        format!(
+                            "تم إيقاف '{}' قبل التنفيذ. ما اكتمل قبل التوقف: {completed}",
+                            effective_label
+                        )
+                    } else {
+                        format!(
+                            "Aborted '{}' before execution. Completed before stopping: {completed}",
+                            effective_label
+                        )
+                    };
+                    return Ok(session.response(
+                        req,
+                        OsToolStatus::Rejected,
+                        summary,
+                        None,
+                        None,
+                        None,
                     ));
                 }
+                let _ = self.apply_hud_state_update(UiStateUpdate::new(
+                    UltronState::Acting,
+                    transcript,
+                    effective_label.clone(),
+                ));
                 Ok(self.execute_allowed_tool(
                     req,
                     session,
@@ -1254,6 +1349,7 @@ impl UltronHost {
                 ))
             }
             GateOutcome::TimedOut { .. } => {
+                announcer.stop();
                 self.audio_capture_controller().abort_capture();
                 session.cancelled = true;
                 if !self.is_aborted() {
@@ -1278,6 +1374,7 @@ impl UltronHost {
                 Ok(session.response(req, OsToolStatus::TimedOut, summary, None, None, None))
             }
             GateOutcome::Rejected { reason, .. } => {
+                announcer.stop();
                 self.audio_capture_controller().abort_capture();
                 session.cancelled = true;
                 if !self.is_aborted() {
@@ -1430,7 +1527,7 @@ impl UltronHost {
         capture.set_paused(entering_pause)?;
         self.paused.store(entering_pause, Ordering::SeqCst);
         if entering_pause {
-            self.send_abort_signal()?;
+            self.send_abort_signal_with_reason(AbortReason::HostAbort.as_str(), true)?;
         }
         self.reset_to_resting_state()?;
         Ok(if entering_pause {
@@ -1445,14 +1542,19 @@ impl UltronHost {
     }
 
     fn send_abort_signal(&self) -> Result<(), HostError> {
-        self.send_abort_signal_with_reason(AbortReason::HostAbort.as_str())
+        self.send_abort_signal_with_reason(AbortReason::HostAbort.as_str(), false)
     }
 
-    fn send_abort_signal_with_reason(&self, reason: &str) -> Result<(), HostError> {
+    fn send_abort_signal_with_reason(
+        &self,
+        reason: &str,
+        cancel_gate_and_capture: bool,
+    ) -> Result<(), HostError> {
         if let Some(executor) = self.os_executor() {
             executor.halt();
         }
-        let _ = self.audio_output.stop();
+        // Set abort_signal BEFORE stopping audio/announcer or cancelling the pending
+        // Confirmation Gate so a concurrently waking Touch ID prompt observes is_aborted() immediately.
         {
             let mut flag = self
                 .abort_signal
@@ -1461,6 +1563,12 @@ impl UltronHost {
                 .map_err(|_| HostError::LockPoisoned)?;
             *flag = true;
             self.abort_signal.1.notify_all();
+        }
+        let _ = self.audio_output.stop();
+        self.confirmation_announcer().stop();
+        if cancel_gate_and_capture {
+            self.confirmation_engine().cancel_active(reason);
+            self.audio_capture_controller().abort_capture();
         }
 
         let sender = self
@@ -1523,6 +1631,7 @@ impl UltronHost {
     pub fn shutdown(&self) -> Result<(), HostError> {
         let _ = self.audio_capture_controller().set_paused(true);
         let _ = self.audio_output.stop();
+        self.confirmation_announcer().stop();
         if let Ok(mut flag) = self.abort_signal.0.lock() {
             *flag = true;
             self.abort_signal.1.notify_all();
@@ -5958,5 +6067,277 @@ mod tests {
             .unwrap();
         let _ = handle.join().unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[test]
+    fn abort_during_touch_id_prevents_post_abort_execution() {
+        use crate::safety::{DeviceAuthError, DeviceAuthenticator};
+        use crate::settings::{ByokSettingsManager, SafetySettingsSnapshot};
+        use crate::keychain::test_support::InMemoryKeychainAdapter;
+        use crate::keychain::KeychainStore;
+
+        struct AbortOnAuth(Mutex<Option<Arc<UltronHost>>>);
+        impl DeviceAuthenticator for AbortOnAuth {
+            fn authenticate_owner(&self, _reason: &str) -> Result<(), DeviceAuthError> {
+                if let Some(host) = self.0.lock().unwrap().as_ref() {
+                    host.abort_with_reason(AbortReason::KillSwitch).unwrap();
+                    assert!(
+                        host.is_aborted(),
+                        "abort_signal must be set before gate cancellation returns"
+                    );
+                }
+                Ok(())
+            }
+        }
+
+        struct CountingToolExecutor(Mutex<usize>);
+        impl ToolExecutor for CountingToolExecutor {
+            fn execute(&self, _: &OsToolRequest) -> Result<String, String> {
+                *self.0.lock().unwrap() += 1;
+                Ok("executed".into())
+            }
+        }
+
+        struct UnusedIpcTransport;
+        impl IpcTransport for UnusedIpcTransport {
+            fn connect(&self, _: u16, _: &str) -> Result<(Arc<dyn IpcSender>, Box<dyn IpcReceiver>), IpcError> {
+                Err(IpcError::Transport("unused".into()))
+            }
+        }
+
+        let cfg_dir = std::env::temp_dir().join(format!(
+            "ultron-abort-touchid-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let settings = Arc::new(
+            ByokSettingsManager::load_or_default(
+                cfg_dir.clone().join("settings.json"),
+                KeychainStore::new(Arc::new(InMemoryKeychainAdapter::new())),
+            )
+            .unwrap(),
+        );
+        settings
+            .update_safety_settings(SafetySettingsSnapshot {
+                touch_id_enabled: true,
+                ..SafetySettingsSnapshot::default()
+            })
+            .unwrap();
+
+        let auth = Arc::new(AbortOnAuth(Mutex::new(None)));
+        let engine = Arc::new(ConfirmationGateEngine::with_timeout(
+            Duration::from_secs(2),
+            auth.clone(),
+        ));
+        let executor = Arc::new(CountingToolExecutor(Mutex::new(0)));
+        let sidecar = SidecarManager::new(Arc::new(FakeLauncher::new()), Arc::new(FakeClock::new()));
+        let host = Arc::new(
+            UltronHost::new(sidecar, Arc::new(UnusedIpcTransport), Arc::new(FakeHudHost::new()))
+                .with_settings(settings)
+                .with_confirmation_engine(engine.clone())
+                .with_tool_executor(executor.clone()),
+        );
+        *auth.0.lock().unwrap() = Some(host.clone());
+
+        let req = OsToolRequest {
+            request_id: "ti-abort-1".into(),
+            tool_name: "trash_file".into(),
+            operation: Some("trash".into()),
+            action_label: "Trash important.txt".into(),
+            arguments: Some(serde_json::json!({"paths": ["~/important.txt"]})),
+            ..Default::default()
+        };
+        let mut session = ToolSessionState {
+            completed_steps: Vec::new(),
+            cancelled: false,
+        };
+        let host_clone = host.clone();
+        let waiter = std::thread::spawn(move || {
+            let res = host_clone.handle_tool_request(&req, &mut session);
+            (res, session.cancelled)
+        });
+
+        let dl = std::time::Instant::now() + Duration::from_secs(2);
+        while engine.active_pending().is_none() && std::time::Instant::now() < dl {
+            std::thread::yield_now();
+        }
+        let pending = engine.active_pending().expect("pending confirmation");
+        assert!(host.submit_hud_confirmation(&pending.action_id, true).unwrap());
+
+        let (resp, cancelled) = waiter.join().unwrap();
+        let resp = resp.unwrap();
+        assert_eq!(resp.status, OsToolStatus::Rejected);
+        assert!(cancelled);
+        assert!(resp.summary.contains("Aborted"));
+        assert_eq!(
+            *executor.0.lock().unwrap(),
+            0,
+            "Sensitive tool must NEVER execute after abort during Touch ID"
+        );
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[test]
+    fn cancellable_announcer_delays_mic_until_done_and_cancels_on_abort() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct UnusedIpcTransport;
+        impl IpcTransport for UnusedIpcTransport {
+            fn connect(&self, _: u16, _: &str) -> Result<(Arc<dyn IpcSender>, Box<dyn IpcReceiver>), IpcError> {
+                Err(IpcError::Transport("unused".into()))
+            }
+        }
+        struct OkTestAuth;
+        impl crate::safety::DeviceAuthenticator for OkTestAuth {
+            fn authenticate_owner(&self, _: &str) -> Result<(), crate::safety::DeviceAuthError> {
+                Ok(())
+            }
+        }
+
+        struct GateAnnouncer {
+            started: mpsc::Sender<()>,
+            release_rx: Mutex<Option<mpsc::Receiver<bool>>>,
+            announcing: AtomicBool,
+            stops: AtomicUsize,
+        }
+        impl ConfirmationAnnouncer for GateAnnouncer {
+            fn announce(&self, _: &PendingConfirmation) {
+                self.announcing.store(true, Ordering::SeqCst);
+                let _ = self.started.send(());
+            }
+            fn is_announcing(&self) -> bool {
+                self.announcing.load(Ordering::SeqCst)
+            }
+            fn blocks_mic_until_done(&self) -> bool {
+                true
+            }
+            fn wait_until_done(&self) -> bool {
+                let rx = self.release_rx.lock().unwrap().take();
+                let res = rx.and_then(|r| r.recv().ok()).unwrap_or(false);
+                self.announcing.store(false, Ordering::SeqCst);
+                res
+            }
+            fn stop(&self) {
+                self.announcing.store(false, Ordering::SeqCst);
+                self.stops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct RecordingCapture(AtomicUsize);
+        impl AudioCaptureController for RecordingCapture {
+            fn set_paused(&self, _: bool) -> Result<(), AudioError> { Ok(()) }
+            fn abort_capture(&self) {}
+            fn begin_confirmation_window(&self, _: Duration) -> Result<(), AudioError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        // Case 1: announcement finishes naturally -> mic confirmation window opens afterwards.
+        let (s1, r1) = mpsc::channel();
+        let (rel1_tx, rel1_rx) = mpsc::channel();
+        let ann1 = Arc::new(GateAnnouncer {
+            started: s1,
+            release_rx: Mutex::new(Some(rel1_rx)),
+            announcing: AtomicBool::new(false),
+            stops: AtomicUsize::new(0),
+        });
+        let cap1 = Arc::new(RecordingCapture(AtomicUsize::new(0)));
+        let engine1 = Arc::new(ConfirmationGateEngine::with_timeout(
+            Duration::from_secs(2),
+            Arc::new(OkTestAuth),
+        ));
+        let host1 = Arc::new(
+            UltronHost::new(
+                SidecarManager::new(Arc::new(FakeLauncher::new()), Arc::new(FakeClock::new())),
+                Arc::new(UnusedIpcTransport),
+                Arc::new(FakeHudHost::new()),
+            )
+            .with_confirmation_engine(engine1.clone())
+            .with_confirmation_announcer(ann1.clone()),
+        );
+        host1.set_audio_capture_controller(cap1.clone()).unwrap();
+
+        let h1 = host1.clone();
+        let t1 = std::thread::spawn(move || {
+            let req = OsToolRequest {
+                request_id: "ann-ok".into(),
+                tool_name: "trash_file".into(),
+                operation: Some("trash".into()),
+                action_label: "Trash notes.txt".into(),
+                ..Default::default()
+            };
+            let mut session = ToolSessionState {
+                completed_steps: Vec::new(),
+                cancelled: false,
+            };
+            h1.handle_tool_request(&req, &mut session)
+        });
+        r1.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Even ensure_confirmation_window() must NOT open the mic while announcing.
+        host1.ensure_confirmation_window(Duration::from_secs(10)).unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(cap1.0.load(Ordering::SeqCst), 0, "mic must stay closed while announcing");
+        rel1_tx.send(true).unwrap();
+        let dl = std::time::Instant::now() + Duration::from_secs(2);
+        while cap1.0.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(cap1.0.load(Ordering::SeqCst), 1);
+        let p1 = engine1.active_pending().unwrap();
+        host1.submit_hud_confirmation(&p1.action_id, false).unwrap();
+        assert!(ann1.stops.load(Ordering::SeqCst) >= 1);
+        let _ = t1.join().unwrap().unwrap();
+
+        // Case 2: abort during announcement calls stop() and even if wait_until_done()
+        // spuriously returns true after abort, the mic window must NOT open.
+        let (s2, r2) = mpsc::channel();
+        let (rel2_tx, rel2_rx) = mpsc::channel();
+        let ann2 = Arc::new(GateAnnouncer {
+            started: s2,
+            release_rx: Mutex::new(Some(rel2_rx)),
+            announcing: AtomicBool::new(false),
+            stops: AtomicUsize::new(0),
+        });
+        let cap2 = Arc::new(RecordingCapture(AtomicUsize::new(0)));
+        let engine2 = Arc::new(ConfirmationGateEngine::with_timeout(
+            Duration::from_secs(2),
+            Arc::new(OkTestAuth),
+        ));
+        let host2 = Arc::new(
+            UltronHost::new(
+                SidecarManager::new(Arc::new(FakeLauncher::new()), Arc::new(FakeClock::new())),
+                Arc::new(UnusedIpcTransport),
+                Arc::new(FakeHudHost::new()),
+            )
+            .with_confirmation_engine(engine2)
+            .with_confirmation_announcer(ann2.clone()),
+        );
+        host2.set_audio_capture_controller(cap2.clone()).unwrap();
+
+        let h2 = host2.clone();
+        let t2 = std::thread::spawn(move || {
+            let req = OsToolRequest {
+                request_id: "ann-abort".into(),
+                tool_name: "trash_file".into(),
+                operation: Some("trash".into()),
+                action_label: "Trash notes.txt".into(),
+                ..Default::default()
+            };
+            let mut session = ToolSessionState {
+                completed_steps: Vec::new(),
+                cancelled: false,
+            };
+            h2.handle_tool_request(&req, &mut session)
+        });
+        r2.recv_timeout(Duration::from_secs(2)).unwrap();
+        host2.abort_with_reason(AbortReason::KillSwitch).unwrap();
+        assert!(ann2.stops.load(Ordering::SeqCst) >= 1);
+        let _ = rel2_tx.send(true);
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(cap2.0.load(Ordering::SeqCst), 0, "aborted announcement must never open mic");
+        let _ = t2.join().unwrap().unwrap();
     }
 }

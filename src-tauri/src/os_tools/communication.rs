@@ -18,6 +18,17 @@ pub struct CreateContactInput {
     pub organization: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UpdateContactInput {
+    pub contact_id: Option<String>,
+    pub query: Option<String>,
+    pub given_name: Option<String>,
+    pub family_name: Option<String>,
+    pub phone: Option<String>,
+    pub email: Option<String>,
+    pub organization: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageService {
     Auto,
@@ -56,6 +67,12 @@ pub trait CommunicationAdapter: Send + Sync {
         Ok(None)
     }
     fn create_contact(&self, input: &CreateContactInput) -> Result<ContactInfo, OsToolError>;
+    fn update_contact(&self, input: &UpdateContactInput) -> Result<ContactInfo, OsToolError> {
+        let _ = input;
+        Err(OsToolError::Execution(
+            "update_contact is not implemented for this adapter".to_string(),
+        ))
+    }
     fn delete_contact(&self, query: &str) -> Result<String, OsToolError>;
     fn delete_contact_by_id(&self, contact_id: &str) -> Result<String, OsToolError> {
         let _ = contact_id;
@@ -447,6 +464,146 @@ mod contacts_imp {
         Ok(fetch_contact_by_id(&store, contact_id)?.map(|c| contact_to_info(&c)))
     }
 
+    pub fn update_contact(input: &UpdateContactInput) -> Result<ContactInfo, OsToolError> {
+        let has_field = [
+            &input.given_name,
+            &input.family_name,
+            &input.phone,
+            &input.email,
+            &input.organization,
+        ]
+        .iter()
+        .any(|f| f.as_deref().is_some_and(|v| !v.trim().is_empty()));
+        if !has_field {
+            return Err(OsToolError::InvalidInput(
+                "at least one field (given_name, family_name, phone, email, organization) is required to update a contact".to_string(),
+            ));
+        }
+
+        let store = unsafe { CNContactStore::new() };
+        let target = if let Some(cid) = input
+            .contact_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            fetch_contact_by_id(&store, cid)?.ok_or_else(|| {
+                OsToolError::Execution(format!("no contact matched contact_id '{cid}'"))
+            })?
+        } else if let Some(q) = input
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            ensure_authorized(&store)?;
+            let keys = fetch_keys();
+            let ns_q = NSString::from_str(q);
+            let pred = unsafe { CNContact::predicateForContactsMatchingName(&ns_q) };
+            let matches =
+                unsafe { store.unifiedContactsMatchingPredicate_keysToFetch_error(&pred, &keys) }
+                    .map_err(|e| OsToolError::Execution(e.localizedDescription().to_string()))?;
+            let count = matches.len();
+            if count == 0 {
+                return Err(OsToolError::Execution(format!("no contact matched '{q}'")));
+            }
+            if count > 1 {
+                return Err(OsToolError::Execution(format!(
+                    "multiple contacts matched '{q}'; contact_id is required"
+                )));
+            }
+            matches.firstObject().ok_or_else(|| {
+                OsToolError::Execution(format!("no contact matched '{q}'"))
+            })?
+        } else {
+            return Err(OsToolError::InvalidInput(
+                "contact_id or query is required to update a contact".to_string(),
+            ));
+        };
+
+        let mutable: Retained<CNMutableContact> = unsafe { msg_send![&target, mutableCopy] };
+        if let Some(given) = input
+            .given_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            unsafe { mutable.setGivenName(&NSString::from_str(given)) };
+        }
+        if let Some(fam) = input
+            .family_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            unsafe { mutable.setFamilyName(&NSString::from_str(fam)) };
+        }
+        if let Some(org) = input
+            .organization
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            unsafe { mutable.setOrganizationName(&NSString::from_str(org)) };
+        }
+        // Preserve existing phone numbers/emails and labels (append if not already present)
+        // so a `Safe` update_contact never silently wipes multi-value contact entries.
+        if let Some(phone) = input
+            .phone
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let existing = unsafe { mutable.phoneNumbers() };
+            let already_has = existing
+                .iter()
+                .any(|entry| unsafe { entry.value().stringValue().to_string().trim() } == phone);
+            if !already_has {
+                let mut items: Vec<Retained<CNLabeledValue<CNPhoneNumber>>> =
+                    existing.iter().collect();
+                let num = unsafe {
+                    CNPhoneNumber::initWithStringValue(
+                        CNPhoneNumber::alloc(),
+                        &NSString::from_str(phone),
+                    )
+                };
+                let labeled = unsafe { CNLabeledValue::labeledValueWithLabel_value(None, &*num) };
+                items.push(labeled);
+                let arr = NSArray::from_retained_slice(&items);
+                unsafe { mutable.setPhoneNumbers(&arr) };
+            }
+        }
+        if let Some(email) = input
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let existing = unsafe { mutable.emailAddresses() };
+            let already_has = existing.iter().any(|entry| {
+                unsafe { entry.value().to_string() }
+                    .trim()
+                    .eq_ignore_ascii_case(email)
+            });
+            if !already_has {
+                let mut items: Vec<Retained<CNLabeledValue<NSString>>> =
+                    existing.iter().collect();
+                let ns_email = NSString::from_str(email);
+                let labeled =
+                    unsafe { CNLabeledValue::labeledValueWithLabel_value(None, &*ns_email) };
+                items.push(labeled);
+                let arr = NSArray::from_retained_slice(&items);
+                unsafe { mutable.setEmailAddresses(&arr) };
+            }
+        }
+        let save_req = unsafe { CNSaveRequest::new() };
+        unsafe { save_req.updateContact(&mutable) };
+        unsafe { store.executeSaveRequest_error(&save_req) }
+            .map_err(|e| OsToolError::Execution(e.localizedDescription().to_string()))?;
+        let refreshed: Retained<CNContact> = unsafe { msg_send![&mutable, copy] };
+        Ok(contact_to_info(&refreshed))
+    }
+
     pub fn delete_contact_by_id(contact_id: &str) -> Result<String, OsToolError> {
         let store = unsafe { CNContactStore::new() };
         let target = fetch_contact_by_id(&store, contact_id)?.ok_or_else(|| {
@@ -651,6 +808,18 @@ impl CommunicationAdapter for MacOsCommunicationAdapter {
         #[cfg(target_os = "macos")]
         {
             contacts_imp::create_contact(input)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = input;
+            Err(OsToolError::Execution("macOS only".to_string()))
+        }
+    }
+
+    fn update_contact(&self, input: &UpdateContactInput) -> Result<ContactInfo, OsToolError> {
+        #[cfg(target_os = "macos")]
+        {
+            contacts_imp::update_contact(input)
         }
         #[cfg(not(target_os = "macos"))]
         {

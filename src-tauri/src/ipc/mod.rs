@@ -292,7 +292,15 @@ fn sanitize_json_for_summary(val: &serde_json::Value) -> serde_json::Value {
                         | "token"
                         | "api_key"
                         | "apikey"
+                        | "api-key"
+                        | "x-api-key"
+                        | "x_api_key"
                         | "authorization"
+                        | "audio_base64"
+                        | "screenshot_base64"
+                        | "image_base64"
+                        | "screenshot"
+                        | "raw_audio"
                 ) {
                     out.insert(k.clone(), serde_json::Value::String("[REDACTED]".to_string()));
                 } else {
@@ -1018,5 +1026,26 @@ mod tests {
                 if !target_summary.contains("secret-password-value")
                     && target_summary.contains("[REDACTED]")
         ));
+    }
+
+    #[test]
+    fn sanitize_json_for_summary_redacts_aligned_sensitive_keys() {
+        let raw = serde_json::json!({
+            "api-key": "sk-test-1",
+            "X-API-Key": "sk-test-2",
+            "x_api_key": "sk-test-3",
+            "audio_base64": "AAAA",
+            "screenshot_base64": "BBBB",
+            "image_base64": "CCCC",
+            "screenshot": "DDDD",
+            "raw_audio": "EEEE",
+            "nested": [{ "token": "tok-123", "safe": "ok" }],
+        });
+        let redacted = sanitize_json_for_summary(&raw);
+        let serialized = redacted.to_string();
+        for secret in ["sk-test-1", "sk-test-2", "sk-test-3", "AAAA", "BBBB", "CCCC", "DDDD", "EEEE", "tok-123"] {
+            assert!(!serialized.contains(secret), "leaked secret {secret}");
+        }
+        assert_eq!(redacted["nested"][0]["safe"], "ok");
     }
 }

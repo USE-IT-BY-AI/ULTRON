@@ -166,7 +166,7 @@ const COMPUTER_USE_SENSITIVE_KEYWORDS: &[&str] = &[
     "تاكيد",
 ];
 
-fn active_system_language_code() -> Option<String> {
+fn detect_system_language_code() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         if let Ok(output) = std::process::Command::new("/usr/bin/defaults")
@@ -176,7 +176,9 @@ fn active_system_language_code() -> Option<String> {
             if output.status.success() {
                 let raw = String::from_utf8_lossy(&output.stdout);
                 for line in raw.lines() {
-                    let trimmed = line.trim().trim_matches(|c| c == '"' || c == ',' || c == '(' || c == ')');
+                    let trimmed = line
+                        .trim()
+                        .trim_matches(|c| c == '"' || c == ',' || c == '(' || c == ')');
                     if !trimmed.is_empty() {
                         if let Some(code) = trimmed.split(['-', '_']).next() {
                             return Some(code.to_lowercase());
@@ -189,6 +191,21 @@ fn active_system_language_code() -> Option<String> {
     std::env::var("LANG")
         .ok()
         .and_then(|v| v.split(['.', '_', '-']).next().map(str::to_lowercase))
+}
+
+#[cfg(test)]
+fn cached_locale_with_probe(
+    slot: &std::sync::OnceLock<Option<String>>,
+    probe: impl FnOnce() -> Option<String>,
+) -> Option<&str> {
+    slot.get_or_init(probe).as_deref()
+}
+
+fn active_system_language_code() -> Option<&'static str> {
+    static CACHED_LOCALE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CACHED_LOCALE
+        .get_or_init(detect_system_language_code)
+        .as_deref()
 }
 
 pub(crate) fn keywords_for_locale(
@@ -369,8 +386,7 @@ pub(crate) fn classify_keywords_for_locale(
 }
 
 fn classify_keywords(lowered_label: &str) -> Option<(CategoryLock, &'static str)> {
-    let locale = active_system_language_code();
-    classify_keywords_for_locale(lowered_label, locale.as_deref())
+    classify_keywords_for_locale(lowered_label, active_system_language_code())
 }
 
 fn classify_sensitive_menu_text(lowered: &str) -> Option<(CategoryLock, &'static str)> {
@@ -737,12 +753,14 @@ pub fn normalize_tier1_operation(
                 effective_op = Some("move_email_sensitive".to_string());
             }
         }
-        "manage_contacts"
-            if effective_op
-                .as_deref()
-                .is_some_and(|op| op.eq_ignore_ascii_case("create")) =>
-        {
-            effective_op = Some("create_contact".to_string());
+        "manage_contacts" => {
+            if let Some(op) = effective_op.as_deref() {
+                if op.eq_ignore_ascii_case("create") {
+                    effective_op = Some("create_contact".to_string());
+                } else if op.eq_ignore_ascii_case("update") {
+                    effective_op = Some("update_contact".to_string());
+                }
+            }
         }
         _ => {}
     }
@@ -1061,6 +1079,8 @@ pub fn classify_action_risk(target: &SensitiveActionTarget) -> ActionRisk {
                             | "list"
                             | "create"
                             | "create_contact"
+                            | "update"
+                            | "update_contact"
                     ) {
                         ActionRisk::Safe
                     } else {
@@ -2540,7 +2560,7 @@ mod tests {
             }
         ));
 
-        // manage_contacts 'create' alias normalizes and classifies as Safe
+        // manage_contacts 'create' and 'update' aliases normalize and classify as Safe
         let norm_create = normalize_tier1_operation(
             "manage_contacts",
             Some("create"),
@@ -2556,6 +2576,39 @@ mod tests {
             }),
             ActionRisk::Safe
         );
+        let norm_update = normalize_tier1_operation(
+            "manage_contacts",
+            Some("update"),
+            Some(&serde_json::json!({"contact_id": "c-1", "phone": "+15550199"})),
+            false,
+        );
+        assert_eq!(norm_update.as_deref(), Some("update_contact"));
+        assert_eq!(
+            classify_action_risk(&SensitiveActionTarget::Tool {
+                name: "manage_contacts".to_string(),
+                operation: norm_update,
+                target_summary: "Alice".to_string(),
+            }),
+            ActionRisk::Safe
+        );
+
+        // Prove OnceLock invokes the locale probe at most once and reuses the cached reference.
+        let slot = std::sync::OnceLock::new();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let first = cached_locale_with_probe(&slot, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some("fr".to_string())
+        });
+        let second = cached_locale_with_probe(&slot, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some("de".to_string())
+        });
+        assert_eq!(first, Some("fr"));
+        assert_eq!(second, Some("fr"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        if let (Some(a), Some(b)) = (active_system_language_code(), active_system_language_code()) {
+            assert!(std::ptr::eq(a, b));
+        }
     }
 
     #[test]

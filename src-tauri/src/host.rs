@@ -288,10 +288,11 @@ pub struct UltronHost {
     pending_transcriptions: PendingTranscribeWaiters,
     pending_audit: PendingAuditWaiters,
     hud_gate: Mutex<()>,
+    capture_state_gate: Arc<Mutex<()>>,
     latest_state: Mutex<UiStateUpdate>,
     abort_signal: Arc<(Mutex<bool>, Condvar)>,
     pending_abort_acks: AtomicUsize,
-    paused: AtomicBool,
+    paused: Arc<AtomicBool>,
     standby_linger: Duration,
     next_command_seq: AtomicU64,
     auth_notice_epoch: AtomicU64,
@@ -354,7 +355,7 @@ impl UltronHost {
             audio_capture: Mutex::new(Arc::new(NoopAudioCaptureController)),
             voiceprint_gate: Mutex::new(None),
             confirmation_engine: Mutex::new(Arc::new(ConfirmationGateEngine::new(Arc::new(
-                LocalAuthenticationAuthenticator,
+                LocalAuthenticationAuthenticator::default(),
             )))),
             tool_executor: Mutex::new(Arc::new(NoopToolExecutor)),
             confirmation_announcer: Mutex::new(Arc::new(NoopConfirmationAnnouncer)),
@@ -367,10 +368,11 @@ impl UltronHost {
             pending_transcriptions: Arc::new(Mutex::new(HashMap::new())),
             pending_audit: Arc::new(Mutex::new(HashMap::new())),
             hud_gate: Mutex::new(()),
+            capture_state_gate: Arc::new(Mutex::new(())),
             latest_state: Mutex::new(UiStateUpdate::new(UltronState::Standby, "", "")),
             abort_signal: Arc::new((Mutex::new(false), Condvar::new())),
             pending_abort_acks: AtomicUsize::new(0),
-            paused: AtomicBool::new(false),
+            paused: Arc::new(AtomicBool::new(false)),
             standby_linger,
             next_command_seq: AtomicU64::new(1),
             auth_notice_epoch: AtomicU64::new(0),
@@ -543,7 +545,7 @@ impl UltronHost {
             .map(|g| g.clone())
             .unwrap_or_else(|_| {
                 Arc::new(ConfirmationGateEngine::new(Arc::new(
-                    LocalAuthenticationAuthenticator,
+                    LocalAuthenticationAuthenticator::default(),
                 )))
             })
     }
@@ -1153,6 +1155,8 @@ impl UltronHost {
             let waiter_engine = self.confirmation_engine();
             let waiter_capture = self.audio_capture_controller();
             let waiter_abort = self.abort_signal.clone();
+            let waiter_paused = self.paused.clone();
+            let waiter_capture_gate = self.capture_state_gate.clone();
             let pending_id = pending.action_id.clone();
             if let Err(err) = std::thread::Builder::new()
                 .name("ultron-confirm-listen".to_string())
@@ -1160,7 +1164,13 @@ impl UltronHost {
                     if !waiter_announcer.wait_until_done() {
                         return;
                     }
+                    let Ok(_capture_guard) = waiter_capture_gate.lock() else {
+                        return;
+                    };
                     if waiter_abort.0.lock().is_ok_and(|flag| *flag) {
+                        return;
+                    }
+                    if waiter_paused.load(Ordering::SeqCst) {
                         return;
                     }
                     let Some((active, remaining)) = waiter_engine.active_pending_with_remaining()
@@ -1176,9 +1186,13 @@ impl UltronHost {
                 eprintln!("[ultron] failed to spawn confirmation listener thread: {err}");
             }
         } else {
-            let _ = self
-                .audio_capture_controller()
-                .begin_confirmation_window(Duration::from_millis(pending.timeout_ms));
+            if let Ok(_capture_guard) = self.capture_state_gate.lock() {
+                if !self.is_aborted() && !self.is_paused() {
+                    let _ = self
+                        .audio_capture_controller()
+                        .begin_confirmation_window(Duration::from_millis(pending.timeout_ms));
+                }
+            }
         }
     }
 
@@ -1718,9 +1732,15 @@ impl UltronHost {
             .lock()
             .map_err(|_| HostError::LockPoisoned)?;
         let entering_pause = !self.paused.load(Ordering::SeqCst);
-        let capture = self.audio_capture_controller();
-        capture.set_paused(entering_pause)?;
-        self.paused.store(entering_pause, Ordering::SeqCst);
+        {
+            let _capture_guard = self
+                .capture_state_gate
+                .lock()
+                .map_err(|_| HostError::LockPoisoned)?;
+            let capture = self.audio_capture_controller();
+            capture.set_paused(entering_pause)?;
+            self.paused.store(entering_pause, Ordering::SeqCst);
+        }
         if entering_pause {
             self.send_abort_signal_with_reason(AbortReason::HostAbort.as_str(), true)?;
         }
@@ -1762,6 +1782,10 @@ impl UltronHost {
         let _ = self.audio_output.stop();
         self.confirmation_announcer().stop();
         if cancel_gate_and_capture {
+            let _capture_guard = self
+                .capture_state_gate
+                .lock()
+                .map_err(|_| HostError::LockPoisoned)?;
             self.confirmation_engine().cancel_active(reason);
             self.audio_capture_controller().abort_capture();
         }
@@ -3445,7 +3469,7 @@ mod tests {
         let gate = Arc::new(VoiceprintGate::new(store, verifier, 3));
         let engine = Arc::new(ConfirmationGateEngine::with_timeout(
             Duration::from_secs(2),
-            Arc::new(LocalAuthenticationAuthenticator),
+            Arc::new(LocalAuthenticationAuthenticator::default()),
         ));
 
         let launcher = Arc::new(FakeLauncher::new());
@@ -7117,5 +7141,132 @@ mod tests {
         assert!(engine.submit_strict_voice(Some(&p_lim.action_id), true, false).unwrap());
         let lim_resp = j_lim.join().unwrap().unwrap();
         assert_eq!(lim_resp.status, OsToolStatus::Executed);
+    }
+
+    #[test]
+    fn post_announcement_listener_never_reopens_mic_after_abort_or_pause() {
+        struct UnusedIpcTransport;
+        impl IpcTransport for UnusedIpcTransport {
+            fn connect(&self, _: u16, _: &str) -> Result<(Arc<dyn IpcSender>, Box<dyn IpcReceiver>), IpcError> {
+                Err(IpcError::Transport("unused".into()))
+            }
+        }
+        struct BlockingAnnouncer {
+            release: Arc<(Mutex<bool>, Condvar)>,
+            waiting_started: Arc<(Mutex<bool>, Condvar)>,
+        }
+
+        impl ConfirmationAnnouncer for BlockingAnnouncer {
+            fn announce(&self, _pending: &PendingConfirmation) {}
+            fn blocks_mic_until_done(&self) -> bool {
+                true
+            }
+            fn wait_until_done(&self) -> bool {
+                if let Ok(mut g) = self.waiting_started.0.lock() {
+                    *g = true;
+                    self.waiting_started.1.notify_all();
+                }
+                let Ok(mut rel) = self.release.0.lock() else {
+                    return false;
+                };
+                while !*rel {
+                    let Ok((next, _)) = self.release.1.wait_timeout(rel, Duration::from_secs(2))
+                    else {
+                        return false;
+                    };
+                    rel = next;
+                }
+                true
+            }
+            fn stop(&self) {}
+        }
+
+        struct CountingCapture {
+            confirm_opens: AtomicUsize,
+        }
+
+        impl AudioCaptureController for CountingCapture {
+            fn set_paused(&self, _paused: bool) -> Result<(), AudioError> {
+                Ok(())
+            }
+            fn abort_capture(&self) {}
+            fn begin_confirmation_window(&self, _duration: Duration) -> Result<(), AudioError> {
+                self.confirm_opens.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        for test_pause in [false, true] {
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            let waiting_started = Arc::new((Mutex::new(false), Condvar::new()));
+            let announcer = Arc::new(BlockingAnnouncer {
+                release: release.clone(),
+                waiting_started: waiting_started.clone(),
+            });
+            let capture = Arc::new(CountingCapture {
+                confirm_opens: AtomicUsize::new(0),
+            });
+            let engine = Arc::new(ConfirmationGateEngine::new(Arc::new(
+                LocalAuthenticationAuthenticator::default(),
+            )));
+            let host = Arc::new(
+                UltronHost::new(
+                    SidecarManager::new(
+                        Arc::new(FakeLauncher::new()),
+                        Arc::new(FakeClock::new()),
+                    ),
+                    Arc::new(UnusedIpcTransport),
+                    Arc::new(FakeHudHost::new()),
+                )
+                .with_confirmation_engine(engine.clone())
+                .with_confirmation_announcer(announcer.clone()),
+            );
+            host.set_audio_capture_controller(capture.clone()).unwrap();
+
+            let ann_ref: Arc<dyn ConfirmationAnnouncer> = announcer.clone();
+            let engine_t = engine.clone();
+            let host_t = host.clone();
+            let target = SensitiveActionTarget::Tool {
+                name: "trash_file".into(),
+                operation: None,
+                target_summary: "secret.pdf".into(),
+            };
+            let gate_thread = std::thread::spawn(move || {
+                engine_t.evaluate_and_wait(
+                    &target,
+                    "trash secret.pdf",
+                    &crate::safety::CategoryLocks::default(),
+                    false,
+                    |pending| host_t.present_confirmation_prompt("trash secret.pdf", &ann_ref, pending),
+                )
+            });
+
+            {
+                let mut g = waiting_started.0.lock().unwrap();
+                let dl = std::time::Instant::now() + Duration::from_secs(2);
+                while !*g {
+                    let rem = dl.checked_duration_since(std::time::Instant::now()).unwrap();
+                    g = waiting_started.1.wait_timeout(g, rem).unwrap().0;
+                }
+            }
+
+            if test_pause {
+                let _ = host.toggle_pause();
+            } else {
+                let _ = host.abort();
+            }
+            {
+                let mut rel = release.0.lock().unwrap();
+                *rel = true;
+                release.1.notify_all();
+            }
+            let _ = gate_thread.join().unwrap();
+            std::thread::sleep(Duration::from_millis(60));
+            assert_eq!(
+                capture.confirm_opens.load(Ordering::SeqCst),
+                0,
+                "ultron-confirm-listen must never reopen mic after abort/pause (test_pause={test_pause})"
+            );
+        }
     }
 }

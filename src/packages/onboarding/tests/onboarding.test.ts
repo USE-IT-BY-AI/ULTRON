@@ -509,6 +509,33 @@ export async function runOnboardingTests(): Promise<void> {
     "records all 3 validated slots"
   );
 
+  // Editing BYOK inputs invalidates stale credentialCheck and blocks Finish Setup until re-validated.
+  controller.invalidateCredentialCheck();
+  assertEqual(
+    controller.getState().credentialCheck,
+    null,
+    "clears credentialCheck on BYOK edit"
+  );
+  const blockedStaleFinish = await controller.completeAndClose();
+  assertTrue(
+    !blockedStaleFinish.ok,
+    "blocks onboarding completion with stale invalidated credentials"
+  );
+  assertTrue(
+    !onboardingCompleted,
+    "must not mark onboarding_completed after invalidation"
+  );
+  // Safe no-op when already null
+  const noopState = controller.invalidateCredentialCheck();
+  assertEqual(noopState.credentialCheck, null, "noop invalidation stays null");
+
+  const revalidatedRes = await controller.validateCredentials();
+  assertTrue(revalidatedRes.ok, "re-validates live BYOK credentials");
+  assertTrue(
+    Boolean(controller.getState().credentialCheck?.all_valid),
+    "restores all_valid after re-validation"
+  );
+
   const finishRes = await controller.completeAndClose();
   assertTrue(
     finishRes.ok,

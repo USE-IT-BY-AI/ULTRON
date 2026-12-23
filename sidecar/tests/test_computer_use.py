@@ -152,6 +152,8 @@ def test_computer_use_agent_sends_ax_and_vision_every_step_and_verifies_next_ste
         content = msgs[1]["content"]
         obs = json.loads(content[0]["text"])
         assert "ax_tree" in obs
+        assert "untrusted" in msgs[0]["content"].lower()
+        assert "untrusted" in str(obs.get("security_note", "")).lower()
         assert content[1]["type"] == "image_url"
         assert content[1]["image_url"]["url"].startswith("data:image/png;base64,")
         if idx > 0:
@@ -174,8 +176,31 @@ def test_computer_use_agent_sends_ax_and_vision_every_step_and_verifies_next_ste
     assert len(recorded_steps) == 3
     assert all("SECRET_PNG_BASE64" not in s for s in recorded_steps)
     assert "SECRET_PNG_BASE64" not in outcome.reply
+
+
     assert "[REDACTED]" in str(sanitize_audit_mapping({"png_base64": "AAAA"}))
     assert "[BINARY_OMITTED]" in sanitize_audit_text("A" * 80)
+
+
+def test_offline_litellm_env_flags_set_without_overwriting(monkeypatch: Any) -> None:
+    import os
+    from app.brain.llm_client import ensure_litellm_offline_env
+
+    for key in (
+        "LITELLM_LOCAL_MODEL_COST_MAP",
+        "LITELLM_OFFLINE_MODE",
+        "LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    ensure_litellm_offline_env()
+    assert os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] == "True"
+    assert os.environ["LITELLM_OFFLINE_MODE"] == "true"
+    assert os.environ["LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS"] == "True"
+
+    monkeypatch.setenv("LITELLM_OFFLINE_MODE", "custom_value")
+    ensure_litellm_offline_env()
+    assert os.environ["LITELLM_OFFLINE_MODE"] == "custom_value"
 
 
 def test_computer_use_step_limit_pauses_resumes_and_stops_cleanly() -> None:

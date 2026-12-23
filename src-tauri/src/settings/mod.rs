@@ -596,14 +596,76 @@ pub fn normalize_and_validate_safety(
     })
 }
 
+pub(crate) fn write_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let existed = dir.exists();
+        if !existed {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+        }
+        let is_app_owned_dir = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| {
+                let lower = n.to_ascii_lowercase();
+                lower == "ultron" || lower == "com.ultron.assistant"
+            });
+        // Never chmod shared pre-existing system directories such as /tmp or macOS temp roots.
+        if !existed || is_app_owned_dir {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to write through symlink",
+                ));
+            }
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let mut file = std::fs::File::create(path)?;
+        file.write_all(bytes)?;
+        file.flush()
+    }
+}
+
 fn write_json_atomic(path: &Path, json: &str) -> Result<(), SettingsError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| SettingsError::Io(e.to_string()))?;
+            write_private_dir(parent).map_err(|e| SettingsError::Io(e.to_string()))?;
         }
     }
     let tmp_path = path.with_extension("json.tmp");
-    std::fs::write(&tmp_path, json).map_err(|e| SettingsError::Io(e.to_string()))?;
+    write_private_file(&tmp_path, json.as_bytes()).map_err(|e| SettingsError::Io(e.to_string()))?;
     std::fs::rename(&tmp_path, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp_path);
         SettingsError::Io(e.to_string())
@@ -614,6 +676,7 @@ pub struct ByokSettingsManager {
     config_path: PathBuf,
     keychain: KeychainStore,
     state: Mutex<ByokPersistedSettings>,
+    cached_known_secrets: Mutex<Vec<String>>,
     revision: AtomicU64,
 }
 
@@ -661,12 +724,43 @@ impl ByokSettingsManager {
             ByokPersistedSettings::default()
         };
 
+        let initial_secrets = Self::collect_keychain_secrets(&keychain);
         Ok(Self {
             config_path,
             keychain,
             state: Mutex::new(loaded),
+            cached_known_secrets: Mutex::new(initial_secrets),
             revision: AtomicU64::new(1),
         })
+    }
+
+    fn collect_keychain_secrets(keychain: &KeychainStore) -> Vec<String> {
+        let mut secrets = Vec::new();
+        for provider in ApiKeyProvider::ALL {
+            if let Ok(Some(val)) = keychain.get_api_key(provider.as_str()) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    secrets.push(trimmed.to_string());
+                }
+            }
+        }
+        secrets
+    }
+
+    fn refresh_cached_secrets(&self) {
+        let fresh = Self::collect_keychain_secrets(&self.keychain);
+        if let Ok(mut guard) = self.cached_known_secrets.lock() {
+            *guard = fresh;
+        }
+    }
+
+    /// Returns a best-effort in-memory snapshot of configured Keychain secrets for
+    /// crash-report scrubbing without locking blocking Keychain calls inside a panic hook.
+    pub fn known_api_keys_snapshot_nonblocking(&self) -> Vec<String> {
+        self.cached_known_secrets
+            .try_lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     fn build_snapshot(&self, settings: &ByokPersistedSettings) -> Result<ByokSettingsSnapshot, SettingsError> {
@@ -918,6 +1012,7 @@ impl ByokSettingsManager {
         let key_provider = provider.into();
         let guard = self.state.lock().map_err(|_| SettingsError::LockPoisoned)?;
         self.keychain.set_api_key(key_provider.as_str(), api_key)?;
+        self.refresh_cached_secrets();
         self.revision.fetch_add(1, Ordering::SeqCst);
         self.build_snapshot(&guard)
     }
@@ -929,6 +1024,7 @@ impl ByokSettingsManager {
         let key_provider = provider.into();
         let guard = self.state.lock().map_err(|_| SettingsError::LockPoisoned)?;
         self.keychain.remove_api_key(key_provider.as_str())?;
+        self.refresh_cached_secrets();
         self.revision.fetch_add(1, Ordering::SeqCst);
         self.build_snapshot(&guard)
     }
@@ -1485,10 +1581,14 @@ mod tests {
 
         let secret = "sk-never-write-onboarding-json";
         mgr.set_provider_api_key(ProviderId::Openai, secret).unwrap();
+        assert!(mgr.known_api_keys_snapshot_nonblocking().iter().any(|s| s == secret));
 
         let done = mgr.complete_onboarding(true, true).unwrap();
         assert!(done.onboarding_completed);
         assert!(done.screen_privacy_acknowledged);
+
+        mgr.remove_provider_api_key(ProviderId::Openai).unwrap();
+        assert!(!mgr.known_api_keys_snapshot_nonblocking().iter().any(|s| s == secret));
 
         mgr.set_screen_recording_reauth_required(true).unwrap();
         let raw = std::fs::read_to_string(&config_path).unwrap();
@@ -1516,10 +1616,28 @@ mod tests {
         assert!(updated.crash_reporting_enabled);
         assert!(!updated.default_telemetry_enabled);
 
-        let (reloaded, _) = new_test_manager(config_path);
+        let (reloaded, _) = new_test_manager(config_path.clone());
         let loaded = reloaded.get_privacy_settings().unwrap();
         assert!(loaded.crash_reporting_enabled);
         assert!(!loaded.default_telemetry_enabled);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&config_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600, "byok_settings.json must be 0600");
+        }
+        let nested_dir = unique_temp_dir("privacy-perms-nested").join("cfg");
+        let nested_cfg = nested_dir.join("byok_settings.json");
+        let (nested_mgr, _) = new_test_manager(nested_cfg.clone());
+        nested_mgr.update_privacy_settings(false).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(std::fs::metadata(&nested_cfg).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(nested_dir.parent().unwrap());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

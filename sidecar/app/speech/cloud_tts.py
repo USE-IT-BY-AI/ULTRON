@@ -1,3 +1,5 @@
+from urllib.parse import quote
+
 from app.speech.config import (
     RuntimeTtsConfig,
     SpeechError,
@@ -117,14 +119,17 @@ class CloudTtsClient:
         config: RuntimeTtsConfig,
     ) -> SynthesizedAudio:
         assert config.api_key is not None
-        voice_id = _resolve_cloud_voice(config.voice, _DEFAULT_ELEVENLABS_VOICE)
+        voice_id = _resolve_cloud_voice(config.voice, _DEFAULT_ELEVENLABS_VOICE).strip()
+        if not voice_id:
+            raise SpeechError("tts_error", "ElevenLabs voice ID cannot be empty.")
+        encoded_voice_id = quote(voice_id, safe="")
         root = resolve_endpoint_url(
             config.base_url,
             _DEFAULT_ELEVENLABS_BASE_URL,
             error_code="tts_error",
             label="ElevenLabs",
         )
-        url = f"{root}/text-to-speech/{voice_id}?output_format=pcm_{_ELEVENLABS_PCM_SAMPLE_RATE}"
+        url = f"{root}/text-to-speech/{encoded_voice_id}?output_format=pcm_{_ELEVENLABS_PCM_SAMPLE_RATE}"
         model_id = config.model or "eleven_multilingual_v2"
         raw_audio = await self._post_audio(
             url,

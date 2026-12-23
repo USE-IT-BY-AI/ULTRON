@@ -244,10 +244,12 @@ pub fn configure_sidecar_python_cmd(
     voices_dir: Option<&std::path::Path>,
 ) {
     // Never emit .pyc files inside a signed .app bundle, load user site-packages,
-    // or fetch remote LiteLLM model cost maps (ADR-0005 offline / zero-telemetry discipline).
+    // or fetch remote LiteLLM metadata (ADR-0005 offline / zero-telemetry discipline).
     cmd.env("PYTHONDONTWRITEBYTECODE", "1")
         .env("PYTHONNOUSERSITE", "1")
-        .env("LITELLM_LOCAL_MODEL_COST_MAP", "True");
+        .env("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+        .env("LITELLM_OFFLINE_MODE", "true")
+        .env("LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS", "True");
     if let Some(home) = python_home {
         if std::env::var_os("PYTHONHOME").is_none() {
             cmd.env("PYTHONHOME", home);

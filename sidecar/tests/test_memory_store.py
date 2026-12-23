@@ -27,6 +27,42 @@ def test_session_memory_retains_turns_within_timeout_and_clears_after_expiry(
     assert DEFAULT_SESSION_TIMEOUT_SECONDS == 300
     assert sanitize_audit_text("x-api-key: sk-secret-12345678") == "x-api-key=[REDACTED]"
     assert sanitize_audit_text("x_api_key=sk-secret-87654321") == "x_api_key=[REDACTED]"
+    assert sanitize_audit_text("xi-api-key: xi-secret-12345678") == "xi-api-key=[REDACTED]"
+    assert "refreshVal1" not in sanitize_audit_text("refresh_token=refreshVal1 access_token=accessVal2 client_secret=clientVal3 cookie: sid=cookieVal4")
+    assert "querySecret99" not in sanitize_audit_text("https://example.com/v1?key=querySecret99&foo=bar")
+    assert "querySecret88" not in sanitize_audit_text("https://example.com/v1?a=1&key=querySecret88")
+    assert "phrase" not in sanitize_audit_text("my password is correct horse battery staple.")
+    assert "سريجدا" not in sanitize_audit_text("كَلِمَةُ السِّرِّ هِيَ سريجدا 12345.")
+    assert "مَرْحَبًا" in sanitize_audit_text("مَرْحَبًا، كَلِمَةُ السِّرِّ هِيَ سريجدا.")
+    assert "باسوردسري" not in sanitize_audit_text("باسوورد باسوردسري")
+    assert "998877" not in sanitize_audit_text("الرقم السري 998877")
+    assert "كلمهالسر" not in sanitize_audit_text("كلمه السر كلمهالسر")
+    # URL-safe base64 blob and wrapped lines
+    url_safe_blob = "A" * 24 + "-" + "B" * 24 + "_" + "C" * 20
+    assert url_safe_blob not in sanitize_audit_text(url_safe_blob)
+    wrapped_blob = ("QmFzZTY0" * 5) + "\n" + ("U2VjcmV0" * 5)
+    assert "QmFzZTY0" not in sanitize_audit_text(wrapped_blob)
+
+    # POSIX 0700 directory & 0600 SQLite files (including -wal / -shm when present)
+    import os
+    import stat
+
+    priv_dir = tmp_path / "secure_store"
+    priv_db = priv_dir / "ultron_priv.db"
+    priv_store = MemoryStore(db_path=priv_db, clock_ms=fake_clock_ms)
+    priv_store.append_session_turn(
+        cmd_id="cmd-perm",
+        command_text="hello",
+        reply_text="hi",
+        idle_timeout_seconds=300,
+    )
+    if os.name == "posix":
+        assert stat.S_IMODE(priv_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(priv_db.stat().st_mode) == 0o600
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{priv_db}{suffix}")
+            if sidecar.exists():
+                assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
 
     store.append_session_turn(
         cmd_id="cmd-1",
@@ -99,6 +135,42 @@ def test_session_memory_retains_turns_within_timeout_and_clears_after_expiry(
     )
     assert "escapedSecret99" not in escaped_sanitized
     assert "ok" in escaped_sanitized
+
+
+def test_elevenlabs_voice_id_is_url_encoded(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    from app.speech.cloud_tts import CloudTtsClient
+    from app.speech.config import RuntimeTtsConfig
+    from app.speech.wav_utils import pcm16_to_wav_bytes
+
+    captured_urls: list[str] = []
+
+    async def fake_post_audio(
+        self: CloudTtsClient,
+        url: str,
+        *,
+        headers: dict[str, str],
+        body: dict[str, object],
+        api_key: str,
+    ) -> bytes:
+        captured_urls.append(url)
+        return pcm16_to_wav_bytes(b"\x00\x00" * 10, sample_rate=22_050, channels=1)
+
+    monkeypatch.setattr(CloudTtsClient, "_post_audio", fake_post_audio)
+    client = CloudTtsClient()
+    cfg = RuntimeTtsConfig(
+        provider="elevenlabs",
+        voice="../evil?x=1#frag",
+        api_key="xi-test-key",
+    )
+    asyncio.run(client.synthesize("hello", language="en", config=cfg))
+    assert len(captured_urls) == 1
+    assert "/text-to-speech/..%2Fevil%3Fx%3D1%23frag?output_format=pcm_22050" in captured_urls[0]
+
+    # Whitespace voice ID falls back to default ElevenLabs voice safely.
+    ws_cfg = RuntimeTtsConfig(provider="elevenlabs", voice="   ", api_key="xi-test-key")
+    asyncio.run(client.synthesize("hello", language="en", config=ws_cfg))
+    assert "/text-to-speech/21m00Tcm4TlvDq8ikWAM?output_format=pcm_22050" in captured_urls[1]
 
 
 def test_pending_clarification_expires_after_followup_window_while_retaining_session_turns(

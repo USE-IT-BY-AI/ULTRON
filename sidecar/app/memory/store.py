@@ -79,6 +79,26 @@ def _validate_positive_timeout_ms(idle_timeout_seconds: float) -> int:
     return max(1, int(idle_timeout_seconds * 1000))
 
 
+def _enforce_private_permissions(db_path: Path, *, chmod_parent: bool = False) -> None:
+    if os.name != "posix":
+        return
+    if chmod_parent and db_path.parent.exists() and not db_path.parent.is_symlink():
+        try:
+            os.chmod(db_path.parent, 0o700)
+        except OSError:
+            pass
+    for candidate in (
+        db_path,
+        Path(f"{db_path}-wal"),
+        Path(f"{db_path}-shm"),
+    ):
+        if candidate.exists() and not candidate.is_symlink():
+            try:
+                os.chmod(candidate, 0o600)
+            except OSError:
+                pass
+
+
 class MemoryStore:
     """SQLite store for short-lived Session Memory and append-only Audit Log."""
 
@@ -100,8 +120,13 @@ class MemoryStore:
         return self._db_path
 
     def _connect(self) -> sqlite3.Connection:
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        parent = self._db_path.parent
+        existed = parent.exists()
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        is_app_dir = parent.name.lower() in {"ultron", "com.ultron.assistant"}
         conn = sqlite3.connect(self._db_path, timeout=15.0)
+        # Never chmod shared pre-existing system directories such as /tmp.
+        _enforce_private_permissions(self._db_path, chmod_parent=(not existed or is_app_dir))
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=15000")
         conn.execute("PRAGMA synchronous=NORMAL")
@@ -112,6 +137,7 @@ class MemoryStore:
             mode_row = conn.execute("PRAGMA journal_mode").fetchone()
             if mode_row is None or str(mode_row[0]).lower() != "wal":
                 conn.execute("PRAGMA journal_mode=WAL")
+            _enforce_private_permissions(self._db_path)
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS session_state (

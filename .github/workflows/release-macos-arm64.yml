@@ -18,20 +18,20 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: "npm"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: aarch64-apple-darwin
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
-          version: "latest"
+          version: "0.13.0"
 
       - name: Install frontend dependencies
         run: npm ci
@@ -40,25 +40,42 @@ jobs:
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
         run: |
+          set -euo pipefail
           if [[ -z "${APPLE_CERTIFICATE}" || -z "${APPLE_CERTIFICATE_PASSWORD}" ]]; then
             echo "Developer ID certificate secrets not configured; using ad-hoc signing."
             exit 0
           fi
           KEYCHAIN_PATH="${RUNNER_TEMP}/ultron-signing.keychain-db"
-          security create-keychain -p "${KEYCHAIN_PASSWORD:-temp-build-keychain}" "${KEYCHAIN_PATH}"
+          P12_PATH="${RUNNER_TEMP}/dev-id.p12"
+          ORIG_KC_FILE="${RUNNER_TEMP}/orig-keychains.txt"
+          trap 'rm -f "${P12_PATH}"' EXIT
+
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          security list-keychains -d user > "${ORIG_KC_FILE}"
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r line; do
+            cleaned="${line#"${line%%[![:space:]]*}"}"
+            cleaned="${cleaned%\"}"
+            cleaned="${cleaned#\"}"
+            if [[ -n "${cleaned}" ]]; then
+              EXISTING_KEYCHAINS+=("${cleaned}")
+            fi
+          done < "${ORIG_KC_FILE}"
+
+          umask 077
+          echo "${APPLE_CERTIFICATE}" | base64 --decode > "${P12_PATH}"
+          security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
           security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
-          security unlock-keychain -p "${KEYCHAIN_PASSWORD:-temp-build-keychain}" "${KEYCHAIN_PATH}"
-          echo "${APPLE_CERTIFICATE}" | base64 --decode > "${RUNNER_TEMP}/dev-id.p12"
-          security import "${RUNNER_TEMP}/dev-id.p12" -P "${APPLE_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASSWORD:-temp-build-keychain}" "${KEYCHAIN_PATH}"
-          security list-keychains -d user -s "${KEYCHAIN_PATH}" login.keychain
-          rm -f "${RUNNER_TEMP}/dev-id.p12"
+          security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          security import "${P12_PATH}" -P "${APPLE_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          security list-keychains -d user -s "${KEYCHAIN_PATH}" "${EXISTING_KEYCHAINS[@]}"
 
       - name: Build, sign, notarize, and verify Apple Silicon DMG
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
           APPLE_API_KEY_PATH: ${{ secrets.APPLE_API_KEY_PATH }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
@@ -70,6 +87,24 @@ jobs:
           GITHUB_REF_NAME: ${{ github.ref_name }}
           GITHUB_REF_TYPE: ${{ github.ref_type }}
         run: |
+          set -euo pipefail
+          P8_PATH="${RUNNER_TEMP}/AuthKey.p8"
+          trap 'rm -f "${P8_PATH}"' EXIT
+          if [[ -n "${APPLE_API_KEY_P8}" ]]; then
+            umask 077
+            if [[ "${APPLE_API_KEY_P8}" == *"-----BEGIN "* ]]; then
+              printf '%s\n' "${APPLE_API_KEY_P8}" > "${P8_PATH}"
+            else
+              printf '%s' "${APPLE_API_KEY_P8}" | base64 --decode > "${P8_PATH}"
+            fi
+            chmod 600 "${P8_PATH}"
+            if ! grep -q '^-----BEGIN ' "${P8_PATH}"; then
+              echo "ERROR: APPLE_API_KEY_P8 did not decode to a valid PEM private key." >&2
+              exit 1
+            fi
+            export APPLE_API_KEY_PATH="${P8_PATH}"
+          fi
+
           ARGS=(--download-voices --require-voices)
           if [[ "${GITHUB_REF_TYPE}" == "tag" || "${REQUIRE_NOTARIZED_INPUT}" == "true" ]]; then
             ARGS+=(--require-notarized)
@@ -77,7 +112,7 @@ jobs:
           ./scripts/package-macos-arm64.sh "${ARGS[@]}"
 
       - name: Upload DMG and updater artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ultron-macos-arm64-release
           path: |
@@ -86,10 +121,57 @@ jobs:
             src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.app.tar.gz.sig
             src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/latest.json
 
-      - name: Cleanup temporary signing keychain
+      - name: Publish release assets on tag builds
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          BUNDLE_DIR="src-tauri/target/aarch64-apple-darwin/release/bundle/dmg"
+          ASSETS=(
+            "${BUNDLE_DIR}"/*.dmg
+            "${BUNDLE_DIR}"/*.app.tar.gz
+            "${BUNDLE_DIR}"/*.app.tar.gz.sig
+          )
+          if [[ -f "${BUNDLE_DIR}/latest.json" ]]; then
+            ASSETS+=("${BUNDLE_DIR}/latest.json")
+          fi
+          if [[ "${#ASSETS[@]}" -eq 0 ]]; then
+            echo "ERROR: No release assets found in ${BUNDLE_DIR}." >&2
+            exit 1
+          fi
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" "${ASSETS[@]}" --clobber
+          else
+            gh release create "${TAG_NAME}" "${ASSETS[@]}" --title "${TAG_NAME}" --generate-notes
+          fi
+
+      - name: Cleanup temporary signing keychain and credentials
         if: always()
         run: |
+          set -euo pipefail
           KEYCHAIN_PATH="${RUNNER_TEMP}/ultron-signing.keychain-db"
+          P12_PATH="${RUNNER_TEMP}/dev-id.p12"
+          P8_PATH="${RUNNER_TEMP}/AuthKey.p8"
+          ORIG_KC_FILE="${RUNNER_TEMP}/orig-keychains.txt"
+          rm -f "${P12_PATH}" "${P8_PATH}"
+          if [[ -f "${ORIG_KC_FILE}" ]]; then
+            RESTORED_KEYCHAINS=()
+            while IFS= read -r line; do
+              cleaned="${line#"${line%%[![:space:]]*}"}"
+              cleaned="${cleaned%\"}"
+              cleaned="${cleaned#\"}"
+              if [[ -n "${cleaned}" ]]; then
+                RESTORED_KEYCHAINS+=("${cleaned}")
+              fi
+            done < "${ORIG_KC_FILE}"
+            if [[ "${#RESTORED_KEYCHAINS[@]}" -gt 0 ]]; then
+              security list-keychains -d user -s "${RESTORED_KEYCHAINS[@]}" || true
+            fi
+            rm -f "${ORIG_KC_FILE}"
+          fi
           if [[ -f "${KEYCHAIN_PATH}" ]]; then
             security delete-keychain "${KEYCHAIN_PATH}" || true
           fi

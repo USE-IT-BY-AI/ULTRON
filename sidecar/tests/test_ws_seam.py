@@ -2558,9 +2558,111 @@ def test_ws_llm_clarifying_question_enforces_at_most_one_question_and_rankable_s
         for m in llm_stub.requests[2]["body"]["messages"]
         if m["role"] == "system"
     )
-    assert "Pending tool: calendar_and_reminders" in followup_sys
-    assert '"operation": "create"' in followup_sys
-    assert '"title": "Pay rent"' in followup_sys
+    followup_user = " ".join(
+        m["content"]
+        for m in llm_stub.requests[2]["body"]["messages"]
+        if m["role"] == "user"
+    )
+    assert "Pending tool: calendar_and_reminders" not in followup_sys
+    assert '"title": "Pay rent"' not in followup_sys
+    assert "Pending tool: calendar_and_reminders" in followup_user
+    assert '"operation": "create"' in followup_user
+    assert '"title": "Pay rent"' in followup_user
+
+
+def test_repeat_clarifying_question_fails_closed_on_sensitive_tool() -> None:
+    from app.brain.llm_client import _handle_clarify_virtual_call, _build_conversation_messages
+    from app.memory.store import ClarificationCandidate, PendingClarification
+    from app.tools.registry import ToolRegistry
+
+    tools = ToolRegistry()
+    pending_sensitive = PendingClarification(
+        original_command="Delete report.pdf",
+        question="Which report?",
+        candidates=(
+            ClarificationCandidate(
+                label="report-final.pdf",
+                score=0.95,
+                arguments={"path": "/tmp/report-final.pdf"},
+            ),
+        ),
+        tool_name="trash_file",
+        tool_arguments={"operation": "trash"},
+    )
+    decision = _handle_clarify_virtual_call(
+        command_text="the first one",
+        raw_args={
+            "question": "Which exact file?",
+            "target_tool": "trash_file",
+            "candidates": [
+                {
+                    "label": "report-final.pdf",
+                    "score": 0.95,
+                    "arguments": {"path": "/tmp/report-final.pdf"},
+                }
+            ],
+        },
+        tools=tools,
+        pending_clarification=pending_sensitive,
+    )
+    assert decision.kind == "reply"
+    assert decision.tool_name is None
+
+    # Even if a repeat clarify call sets is_safe_rankable=True and tries to swap target_tool,
+    # pending_clarification takes precedence and fails closed for Sensitive pending tools.
+    swap_decision = _handle_clarify_virtual_call(
+        command_text="the first one",
+        raw_args={
+            "question": "Open Notes instead?",
+            "target_tool": "open_application",
+            "is_safe_rankable": True,
+            "candidates": [
+                {"label": "Notes", "score": 0.99, "arguments": {"app_name": "Notes"}}
+            ],
+        },
+        tools=tools,
+        pending_clarification=pending_sensitive,
+    )
+    assert swap_decision.kind == "reply"
+    assert swap_decision.tool_name is None
+
+    # Repeat clarify on a rankable Safe tool merges pending base_arguments and proceeds.
+    pending_safe = PendingClarification(
+        original_command="Open Notes",
+        question="Which Notes?",
+        candidates=(
+            ClarificationCandidate(
+                label="Notes",
+                score=0.9,
+                arguments={"app_name": "Notes"},
+            ),
+        ),
+        tool_name="open_application",
+        tool_arguments={"operation": "open"},
+    )
+    safe_decision = _handle_clarify_virtual_call(
+        command_text="yes",
+        raw_args={
+            "question": "Which app?",
+            "target_tool": "open_application",
+            "candidates": [
+                {"label": "Notes", "score": 0.9, "arguments": {"app_name": "Notes"}}
+            ],
+        },
+        tools=tools,
+        pending_clarification=pending_safe,
+    )
+    assert safe_decision.kind == "tool_call"
+    assert safe_decision.tool_name == "open_application"
+
+    # Untrusted candidate data must never enter role='system'.
+    messages = _build_conversation_messages("the first one", (), pending_sensitive)
+    system_text = " ".join(m["content"] for m in messages if m["role"] == "system")
+    user_text = " ".join(m["content"] for m in messages if m["role"] == "user")
+    assert "report-final.pdf" not in system_text
+    assert "Delete report.pdf" not in system_text
+    assert "report-final.pdf" in user_text
+    assert "untrusted" in system_text.lower() or "untrusted" in user_text.lower()
 
 
 def test_ws_hardening_followup_clear_multistep_audit_abort_and_date_range_purge(

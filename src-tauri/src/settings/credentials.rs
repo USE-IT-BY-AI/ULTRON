@@ -151,9 +151,56 @@ pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
             out = out.replace(trimmed, "[REDACTED]");
         }
     }
-    for prefix in ["sk-or-v1-", "sk-ant-", "sk-", "gsk_", "AIza", "sk_"] {
+    for prefix in [
+        "sk-or-v1-",
+        "sk-ant-",
+        "sk-",
+        "gsk_",
+        "AIza",
+        "sk_",
+        "hf_",
+        "ghp_",
+        "github_pat_",
+        "AKIA",
+        "xi_",
+        "xi-",
+    ] {
         out = redact_prefixed_tokens(&out, prefix);
     }
+    out = redact_jwt_tokens(&out);
+    out
+}
+
+fn redact_jwt_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = input[cursor..].find("eyJ") {
+        let start = cursor + rel;
+        let is_boundary = start == 0
+            || !input.as_bytes()[start - 1].is_ascii_alphanumeric()
+                && !matches!(input.as_bytes()[start - 1], b'_' | b'-');
+        let bytes = input.as_bytes();
+        let mut end = start;
+        let mut dots = 0usize;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_' | b'.'))
+        {
+            if bytes[end] == b'.' {
+                dots += 1;
+            }
+            end += 1;
+        }
+        let seg_count = input[start..end].split('.').filter(|s| s.len() >= 8).count();
+        if is_boundary && dots == 2 && seg_count == 3 {
+            out.push_str(&input[cursor..start]);
+            out.push_str("[REDACTED]");
+            cursor = end;
+        } else {
+            out.push_str(&input[cursor..start + 3]);
+            cursor = start + 3;
+        }
+    }
+    out.push_str(&input[cursor..]);
     out
 }
 
@@ -532,5 +579,20 @@ mod tests {
         );
         assert_eq!(report.status, CredentialValidationStatus::Valid);
         assert!(escape_curl_config_value("ok\nheader = evil").is_err());
+
+        let redacted = redact_secrets(
+            "hf_abcdefghijkl ghp_1234567890ab github_pat_1234567890ab AKIAIOSFODNN7EXAMPLE xi_abcdefghijkl eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            &[],
+        );
+        for leaked in [
+            "hf_abcdefghijkl",
+            "ghp_1234567890ab",
+            "github_pat_1234567890ab",
+            "AKIAIOSFODNN7EXAMPLE",
+            "xi_abcdefghijkl",
+            "eyJhbGciOiJIUzI1NiJ9",
+        ] {
+            assert!(!redacted.contains(leaked), "leaked token prefix in: {redacted}");
+        }
     }
 }

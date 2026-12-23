@@ -1,7 +1,7 @@
 use crate::safety::ptt::HidEventSource;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1537,10 +1537,35 @@ impl std::error::Error for DeviceAuthError {}
 
 pub trait DeviceAuthenticator: Send + Sync {
     fn authenticate_owner(&self, reason: &str) -> Result<(), DeviceAuthError>;
+    fn arm_cancellable_auth(&self) {}
+    fn cancel_active(&self) {}
+}
+
+#[cfg(target_os = "macos")]
+struct ActiveLaContext(objc2::rc::Retained<objc2_local_authentication::LAContext>);
+
+#[cfg(target_os = "macos")]
+// Apple documents -[LAContext invalidate] as safe to invoke from another thread to cancel evaluation.
+unsafe impl Send for ActiveLaContext {}
+
+type AuthWaitState = Arc<(Mutex<Option<Result<(), DeviceAuthError>>>, Condvar)>;
+
+struct ActiveLaWait {
+    wait_state: AuthWaitState,
+    #[cfg(target_os = "macos")]
+    context: ActiveLaContext,
 }
 
 #[derive(Default)]
-pub struct LocalAuthenticationAuthenticator;
+struct LocalAuthState {
+    cancelled: bool,
+    active: Option<ActiveLaWait>,
+}
+
+#[derive(Default)]
+pub struct LocalAuthenticationAuthenticator {
+    state: Mutex<LocalAuthState>,
+}
 
 impl LocalAuthenticationAuthenticator {
     #[cfg(target_os = "macos")]
@@ -1550,12 +1575,46 @@ impl LocalAuthenticationAuthenticator {
 }
 
 impl DeviceAuthenticator for LocalAuthenticationAuthenticator {
+    fn arm_cancellable_auth(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.cancelled = false;
+        }
+    }
+
+    fn cancel_active(&self) {
+        let active = if let Ok(mut guard) = self.state.lock() {
+            guard.cancelled = true;
+            guard.active.take()
+        } else {
+            None
+        };
+        if let Some(active) = active {
+            #[cfg(target_os = "macos")]
+            unsafe {
+                active.context.0.invalidate();
+            }
+            if let Ok(mut outcome_guard) = active.wait_state.0.lock() {
+                if outcome_guard.is_none() {
+                    *outcome_guard = Some(Err(DeviceAuthError::Cancelled));
+                    active.wait_state.1.notify_all();
+                }
+            }
+        }
+    }
+
     #[cfg(target_os = "macos")]
     fn authenticate_owner(&self, reason: &str) -> Result<(), DeviceAuthError> {
         use block2::RcBlock;
         use objc2::runtime::Bool;
         use objc2_foundation::{NSError, NSString};
         use objc2_local_authentication::{LAContext, LAError};
+
+        if self.state.lock().is_ok_and(|g| g.cancelled) {
+            if let Ok(mut g) = self.state.lock() {
+                g.cancelled = false;
+            }
+            return Err(DeviceAuthError::Cancelled);
+        }
 
         let context = unsafe { LAContext::new() };
         let policy = Self::policy();
@@ -1566,6 +1625,21 @@ impl DeviceAuthenticator for LocalAuthenticationAuthenticator {
         }
 
         let state = Arc::new((Mutex::new(None::<Result<(), DeviceAuthError>>), Condvar::new()));
+        {
+            let mut active_guard = self
+                .state
+                .lock()
+                .map_err(|_| DeviceAuthError::Failed("auth state mutex poisoned".to_string()))?;
+            if active_guard.cancelled {
+                active_guard.cancelled = false;
+                return Err(DeviceAuthError::Cancelled);
+            }
+            active_guard.active = Some(ActiveLaWait {
+                wait_state: state.clone(),
+                context: ActiveLaContext(context.clone()),
+            });
+        }
+
         let cb_state = state.clone();
         let reply = RcBlock::new(move |success: Bool, error_ptr: *mut NSError| {
             let outcome = if success.as_bool() {
@@ -1587,8 +1661,10 @@ impl DeviceAuthenticator for LocalAuthenticationAuthenticator {
                 ))
             };
             if let Ok(mut guard) = cb_state.0.lock() {
-                *guard = Some(outcome);
-                cb_state.1.notify_all();
+                if guard.is_none() {
+                    *guard = Some(outcome);
+                    cb_state.1.notify_all();
+                }
             }
         });
 
@@ -1597,28 +1673,36 @@ impl DeviceAuthenticator for LocalAuthenticationAuthenticator {
             context.evaluatePolicy_localizedReason_reply(policy, &ns_reason, &reply);
         }
 
-        let (lock, cv) = &*state;
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let mut guard = lock
-            .lock()
-            .map_err(|_| DeviceAuthError::Failed("auth mutex poisoned".to_string()))?;
-        while guard.is_none() {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                unsafe { context.invalidate() };
-                return Err(DeviceAuthError::Cancelled);
-            };
-            let (next_guard, wait_res) = cv
-                .wait_timeout(guard, remaining)
-                .map_err(|_| DeviceAuthError::Failed("auth condvar poisoned".to_string()))?;
-            guard = next_guard;
-            if guard.is_none() && wait_res.timed_out() {
-                unsafe { context.invalidate() };
-                return Err(DeviceAuthError::Cancelled);
+        let result = (|| {
+            let (lock, cv) = &*state;
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut guard = lock
+                .lock()
+                .map_err(|_| DeviceAuthError::Failed("auth mutex poisoned".to_string()))?;
+            while guard.is_none() {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    unsafe { context.invalidate() };
+                    return Err(DeviceAuthError::Cancelled);
+                };
+                let (next_guard, wait_res) = cv
+                    .wait_timeout(guard, remaining)
+                    .map_err(|_| DeviceAuthError::Failed("auth condvar poisoned".to_string()))?;
+                guard = next_guard;
+                if guard.is_none() && wait_res.timed_out() {
+                    unsafe { context.invalidate() };
+                    return Err(DeviceAuthError::Cancelled);
+                }
             }
+            guard
+                .take()
+                .unwrap_or(Err(DeviceAuthError::Failed("missing auth outcome".to_string())))
+        })();
+
+        if let Ok(mut active_guard) = self.state.lock() {
+            active_guard.active = None;
+            active_guard.cancelled = false;
         }
-        guard
-            .take()
-            .unwrap_or(Err(DeviceAuthError::Failed("missing auth outcome".to_string())))
+        result
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -1699,6 +1783,8 @@ pub struct ConfirmationGateEngine {
     pending: Mutex<Option<PendingWaitSlot>>,
     cv: Condvar,
     next_id: AtomicU64,
+    touch_id_active: AtomicBool,
+    touch_id_cancelled: AtomicBool,
 }
 
 impl ConfirmationGateEngine {
@@ -1713,6 +1799,8 @@ impl ConfirmationGateEngine {
             pending: Mutex::new(None),
             cv: Condvar::new(),
             next_id: AtomicU64::new(1),
+            touch_id_active: AtomicBool::new(false),
+            touch_id_cancelled: AtomicBool::new(false),
         }
     }
 
@@ -1884,6 +1972,11 @@ impl ConfirmationGateEngine {
                 match guard.as_ref() {
                     Some(slot) if slot.info.action_id == action_id => {
                         if let Some(res) = slot.resolution.clone() {
+                            if touch_id_enabled && matches!(res, PendingResolution::Approved(_)) {
+                                self.touch_id_cancelled.store(false, Ordering::SeqCst);
+                                self.touch_id_active.store(true, Ordering::SeqCst);
+                                self.authenticator.arm_cancellable_auth();
+                            }
                             *guard = None;
                             break Some(res);
                         }
@@ -1920,7 +2013,14 @@ impl ConfirmationGateEngine {
             Some(PendingResolution::Approved(channel)) => {
                 if touch_id_enabled {
                     let prompt = format!("confirm {}", info.action_label);
-                    match self.authenticator.authenticate_owner(&prompt) {
+                    let auth_res = if self.touch_id_cancelled.load(Ordering::SeqCst) {
+                        Err(DeviceAuthError::Cancelled)
+                    } else {
+                        self.authenticator.authenticate_owner(&prompt)
+                    };
+                    self.touch_id_active.store(false, Ordering::SeqCst);
+                    self.touch_id_cancelled.store(false, Ordering::SeqCst);
+                    match auth_res {
                         Ok(()) => GateOutcome::Confirmed {
                             action_id,
                             channel,
@@ -2012,6 +2112,8 @@ impl ConfirmationGateEngine {
     }
 
     pub fn cancel_active(&self, reason: &str) {
+        self.touch_id_cancelled.store(true, Ordering::SeqCst);
+        self.authenticator.cancel_active();
         let _ = self.resolve_pending(None, PendingResolution::Rejected(reason.to_string()));
     }
 }
@@ -3127,5 +3229,82 @@ mod tests {
                 "expected CategoryLocked for {tool}:{op:?}"
             );
         }
+    }
+
+    #[test]
+    fn cancel_active_immediately_cancels_in_flight_touch_id_authentication() {
+        struct BlockingFakeAuthenticator {
+            entered: Arc<(Mutex<bool>, Condvar)>,
+            cancelled: Arc<(Mutex<bool>, Condvar)>,
+            cancel_calls: Arc<AtomicU64>,
+        }
+
+        impl DeviceAuthenticator for BlockingFakeAuthenticator {
+            fn authenticate_owner(&self, _reason: &str) -> Result<(), DeviceAuthError> {
+                if let Ok(mut g) = self.entered.0.lock() {
+                    *g = true;
+                    self.entered.1.notify_all();
+                }
+                let Ok(mut c) = self.cancelled.0.lock() else {
+                    return Err(DeviceAuthError::Failed("poisoned".to_string()));
+                };
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !*c {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        return Err(DeviceAuthError::Failed("did not cancel promptly".to_string()));
+                    };
+                    let Ok((next, _)) = self.cancelled.1.wait_timeout(c, rem) else {
+                        return Err(DeviceAuthError::Failed("poisoned".to_string()));
+                    };
+                    c = next;
+                }
+                Err(DeviceAuthError::Cancelled)
+            }
+
+            fn cancel_active(&self) {
+                self.cancel_calls.fetch_add(1, Ordering::SeqCst);
+                if let Ok(mut c) = self.cancelled.0.lock() {
+                    *c = true;
+                    self.cancelled.1.notify_all();
+                }
+            }
+        }
+
+        let auth = Arc::new(BlockingFakeAuthenticator {
+            entered: Arc::new((Mutex::new(false), Condvar::new())),
+            cancelled: Arc::new((Mutex::new(false), Condvar::new())),
+            cancel_calls: Arc::new(AtomicU64::new(0)),
+        });
+        let entered = auth.entered.clone();
+        let cancel_calls = auth.cancel_calls.clone();
+        let engine = Arc::new(ConfirmationGateEngine::new(auth));
+
+        let engine_t = engine.clone();
+        let target = SensitiveActionTarget::Tool {
+            name: "trash_file".into(),
+            operation: None,
+            target_summary: "doc.pdf".into(),
+        };
+        let handle = std::thread::spawn(move || {
+            engine_t.evaluate_and_wait(&target, "trash doc.pdf", &CategoryLocks::default(), true, |p| {
+                assert!(engine_t.submit_hud_decision(&p.action_id, true).unwrap());
+            })
+        });
+
+        {
+            let mut g = entered.0.lock().unwrap();
+            let dl = Instant::now() + Duration::from_secs(2);
+            while !*g {
+                let rem = dl.checked_duration_since(Instant::now()).expect("Touch ID entered");
+                g = entered.1.wait_timeout(g, rem).unwrap().0;
+            }
+        }
+
+        let cancel_start = Instant::now();
+        engine.cancel_active("kill_switch");
+        let outcome = handle.join().unwrap();
+        assert!(cancel_start.elapsed() < Duration::from_millis(500));
+        assert!(cancel_calls.load(Ordering::SeqCst) >= 1);
+        assert!(matches!(outcome, GateOutcome::Rejected { .. }));
     }
 }

@@ -64,6 +64,7 @@ export interface OnboardingController {
   cancelVoiceprintEnrollment(): Promise<OnboardingStepResult>;
   skipVoiceprintEnrollment(): Promise<OnboardingStepResult>;
   validateCredentials(): Promise<OnboardingStepResult>;
+  invalidateCredentialCheck(): OnboardingWizardState;
   completeAndClose(): Promise<OnboardingStepResult>;
 }
 
@@ -320,6 +321,13 @@ export function createOnboardingController(
             : "Credential check completed with items needing attention.",
         };
       });
+    },
+
+    invalidateCredentialCheck() {
+      if (state.credentialCheck === null) {
+        return state;
+      }
+      return emit({ credentialCheck: null });
     },
 
     async completeAndClose() {

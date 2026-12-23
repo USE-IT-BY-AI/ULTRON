@@ -960,7 +960,14 @@ pub fn run() {
                         message: info.to_string(),
                         ..Default::default()
                     };
-                    let _ = record_scrubbed_crash_if_opted_in(true, &panic_report_path, &raw, &[]);
+                    let known_owned = panic_settings.known_api_keys_snapshot_nonblocking();
+                    let known_refs: Vec<&str> = known_owned.iter().map(String::as_str).collect();
+                    let _ = record_scrubbed_crash_if_opted_in(
+                        true,
+                        &panic_report_path,
+                        &raw,
+                        &known_refs,
+                    );
                 }
                 prev_hook(info);
             }));
@@ -1128,6 +1135,22 @@ mod tests {
             tauri_conf.pointer("/plugins/updater/requireSignedVersion").and_then(|v| v.as_bool()),
             Some(true)
         );
+        let csp = tauri_conf
+            .pointer("/app/security/csp")
+            .and_then(|v| v.as_str())
+            .expect("app.security.csp must be a strict non-null policy string");
+        assert!(csp.contains("default-src 'self'"));
+        assert!(csp.contains("script-src 'self'"));
+        let script_src = csp
+            .split(';')
+            .map(str::trim)
+            .find(|d| d.starts_with("script-src "))
+            .expect("CSP must declare script-src");
+        assert!(!script_src.contains("'unsafe-inline'"));
+        assert!(!script_src.contains("'unsafe-eval'"));
+        assert!(csp.contains("object-src 'none'"));
+        assert!(csp.contains("frame-ancestors 'none'"));
+        assert!(csp.contains("connect-src") && csp.contains("ipc:") && csp.contains("http://ipc.localhost"));
 
         let capabilities: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(root.join("capabilities/default.json"))

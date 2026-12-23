@@ -124,7 +124,14 @@ fn strip_data_uri_images(input: &str) -> String {
 const KV_SECRET_KEYS: &[&str] = &[
     "x-goog-api-key",
     "x-api-key",
+    "x_api_key",
+    "xi-api-key",
+    "xi_api_key",
     "access_token",
+    "refresh_token",
+    "id_token",
+    "auth_token",
+    "client_secret",
     "authorization",
     "api_key",
     "api-key",
@@ -143,10 +150,10 @@ fn strip_kv_secrets(input: &str) -> String {
         while let Some(rel) = lower[cursor..].find(key) {
             let start = cursor + rel;
             let after_key = start + key.len();
-            // Require word boundary before key so e.g. "tokenizer" does not trigger "token".
-            let valid_left = start == 0
-                || !lower.as_bytes()[start - 1].is_ascii_alphanumeric()
-                    && lower.as_bytes()[start - 1] != b'_';
+            // Allow underscore-prefixed compound keys (wifi_password, refresh_token, client_secret, etc.)
+            // while still rejecting mid-word matches like "notatoken=". Non-separator tails like "tokenizer="
+            // are already rejected by `has_sep` / `is_bearer` below.
+            let valid_left = start == 0 || !lower.as_bytes()[start - 1].is_ascii_alphanumeric();
             if !valid_left {
                 rebuilt.push_str(&result[cursor..after_key]);
                 cursor = after_key;
@@ -483,11 +490,11 @@ pub fn record_scrubbed_crash_if_opted_in(
         .map_err(|e| format!("failed to serialize scrubbed crash report: {e}"))?;
     if let Some(parent) = report_path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
+            crate::settings::write_private_dir(parent)
                 .map_err(|e| format!("failed to create crash report dir: {e}"))?;
         }
     }
-    std::fs::write(report_path, json)
+    crate::settings::write_private_file(report_path, json.as_bytes())
         .map_err(|e| format!("failed to write scrubbed crash report: {e}"))?;
     Ok(Some(scrubbed))
 }
@@ -543,12 +550,36 @@ mod tests {
             .is_none());
         assert!(!path.exists());
 
-        let saved = record_scrubbed_crash_if_opted_in(true, &path, &raw, &[])
+        assert!(record_scrubbed_crash_if_opted_in(true, &path, &raw, &[])
             .unwrap()
-            .expect("opted-in crash writes scrubbed report");
-        assert_eq!(saved.component, CrashComponent::ComputerUse);
+            .expect("opted-in crash writes scrubbed report")
+            .component
+            == CrashComponent::ComputerUse);
         assert!(path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600, "crash report file must be 0600");
+        }
         let _ = std::fs::remove_file(&path);
+        let nested_dir = std::env::temp_dir().join(format!(
+            "ultron-crash-priv-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let nested_path = nested_dir.join("last_crash_report.json");
+        let _ = record_scrubbed_crash_if_opted_in(true, &nested_path, &raw, &[]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(std::fs::metadata(&nested_path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&nested_dir);
     }
 
     #[test]
@@ -565,6 +596,9 @@ mod tests {
                  (https://drive.example/private_contract.pdf, foo:bar.pdf, settings.yaml) \
                  with API_KEY = env_secret_12345, Authorization: Bearer tok_live_9876543210, \
                  X-Goog-Api-Key: goog_secret_99, {secret_key}, \
+                 wifi_password=HomeWifiPass42, refresh_token=refTok99, \
+                 client_secret=cliSec88, id_token=idTok77, x_api_key=xKey66, \
+                 tokenizer=gpt4o, \
                  sk-ant-api03-1234567890abcdef, gsk_abcdef1234567890, \
                  AIzaSyD1234567890abcdef, and data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
             ),
@@ -596,6 +630,11 @@ mod tests {
             "env_secret_12345",
             "tok_live_9876543210",
             "goog_secret_99",
+            "HomeWifiPass42",
+            "refTok99",
+            "cliSec88",
+            "idTok77",
+            "xKey66",
             secret_key,
             "sk-ant-api03-1234567890abcdef",
             "gsk_abcdef1234567890",
@@ -608,6 +647,7 @@ mod tests {
         }
 
         assert_eq!(scrubbed.component, CrashComponent::OsTools);
+        assert!(scrubbed.message.contains("tokenizer=gpt4o"));
         assert_eq!(scrubbed.timestamp_utc_hour.as_deref(), Some("2026-12-23T14:00Z"));
         assert!(scrubbed
             .backtrace_frames

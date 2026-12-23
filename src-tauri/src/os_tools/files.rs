@@ -111,7 +111,15 @@ fn copy_dir_recursive(src: &Path, dst: &Path, overwrite: bool) -> Result<(), OsT
         let entry = entry.map_err(|e| OsToolError::Execution(e.to_string()))?;
         let src_child = entry.path();
         let dst_child = dst.join(entry.file_name());
-        if src_child.is_dir() {
+        let meta = fs::symlink_metadata(&src_child)
+            .map_err(|e| OsToolError::Execution(format!("failed to inspect entry: {e}")))?;
+        if meta.file_type().is_symlink() {
+            return Err(OsToolError::InvalidInput(format!(
+                "refusing to follow symlink during recursive copy: {}",
+                src_child.display()
+            )));
+        }
+        if meta.is_dir() {
             copy_dir_recursive(&src_child, &dst_child, overwrite)?;
         } else {
             if dst_child.exists() && !overwrite {
@@ -811,5 +819,46 @@ mod tests {
             validate_disk_identifier_for_eject("disk4s1").unwrap(),
             "disk4s1"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_recursive_rejects_symlink_cycle_and_out_of_tree_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("ultron-symlink-test-{}-{nanos}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("ultron-symlink-out-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("secret.txt");
+        fs::write(&secret, "top-secret").unwrap();
+
+        // 1) Out-of-tree symlink inside src
+        let src_escape = root.join("src_escape");
+        fs::create_dir_all(&src_escape).unwrap();
+        symlink(&secret, src_escape.join("leak.txt")).unwrap();
+        let dst_escape = root.join("dst_escape");
+        assert!(matches!(
+            copy_dir_recursive(&src_escape, &dst_escape, false),
+            Err(OsToolError::InvalidInput(_))
+        ));
+        assert!(!dst_escape.join("leak.txt").exists());
+
+        // 2) Directory symlink cycle inside src
+        let src_cycle = root.join("src_cycle");
+        fs::create_dir_all(&src_cycle).unwrap();
+        symlink(&src_cycle, src_cycle.join("loop")).unwrap();
+        let dst_cycle = root.join("dst_cycle");
+        assert!(matches!(
+            copy_dir_recursive(&src_cycle, &dst_cycle, false),
+            Err(OsToolError::InvalidInput(_))
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

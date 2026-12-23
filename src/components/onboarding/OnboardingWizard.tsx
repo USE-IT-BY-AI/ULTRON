@@ -163,6 +163,7 @@ export function OnboardingWizard() {
 
   const handleSaveKey = async (provider: ApiKeyProviderId) => {
     const draft = keyDrafts[provider] ?? "";
+    controller.invalidateCredentialCheck();
     setByokBusy(true);
     setByokError(null);
     try {
@@ -178,6 +179,7 @@ export function OnboardingWizard() {
   };
 
   const handleValidateKeys = async () => {
+    controller.invalidateCredentialCheck();
     setByokBusy(true);
     setByokError(null);
     let currentSnapshot = snapshot;
@@ -427,13 +429,19 @@ export function OnboardingWizard() {
                   title="Fast / Router Slot"
                   subtitle="Routes Commands to deterministic Tools."
                   slot={fastSlot}
-                  onChange={setFastSlot}
+                  onChange={(next) => {
+                    setFastSlot(next);
+                    controller.invalidateCredentialCheck();
+                  }}
                 />
                 <SlotEditor
                   title="Vision / Computer Use Slot"
                   subtitle="Multimodal model for Tier 4 GUI inspection."
                   slot={visionSlot}
-                  onChange={setVisionSlot}
+                  onChange={(next) => {
+                    setVisionSlot(next);
+                    controller.invalidateCredentialCheck();
+                  }}
                 />
               </div>
 
@@ -457,6 +465,7 @@ export function OnboardingWizard() {
                       provider: nextProvider,
                       model: meta?.defaultModel ?? sttDraft.model,
                     });
+                    controller.invalidateCredentialCheck();
                   }}
                   className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100"
                 >
@@ -500,12 +509,13 @@ export function OnboardingWizard() {
                           <input
                             type="password"
                             value={draft}
-                            onChange={(event) =>
+                            onChange={(event) => {
                               setKeyDrafts((prev) => ({
                                 ...prev,
                                 [provider.id]: event.target.value,
-                              }))
-                            }
+                              }));
+                              controller.invalidateCredentialCheck();
+                            }}
                             placeholder={
                               configured
                                 ? "Update Keychain key…"

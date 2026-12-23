@@ -86,8 +86,12 @@ fn tray_icon_for_state(state: UltronState) -> Image<'static> {
     Image::new_owned(tray_icon_rgba_for_state(state), 16, 16)
 }
 
-fn open_settings_window(app: &AppHandle, focus_section: Option<&str>) -> tauri::Result<()> {
-    if let Some(window) = app.get_webview_window("settings") {
+fn open_window_from_config(
+    app: &AppHandle,
+    label: &str,
+    focus_section: Option<&str>,
+) -> tauri::Result<()> {
+    if let Some(window) = app.get_webview_window(label) {
         window.show()?;
         window.set_focus()?;
         if let Some(section) = focus_section {
@@ -96,15 +100,15 @@ fn open_settings_window(app: &AppHandle, focus_section: Option<&str>) -> tauri::
         return Ok(());
     }
 
-    let settings_config = app
+    let window_config = app
         .config()
         .app
         .windows
         .iter()
-        .find(|w| w.label == "settings")
+        .find(|w| w.label == label)
         .ok_or_else(|| tauri::Error::WindowNotFound)?;
 
-    let mut builder = WebviewWindowBuilder::from_config(app, settings_config)?.visible(true);
+    let mut builder = WebviewWindowBuilder::from_config(app, window_config)?.visible(true);
     if let Some(section) = focus_section {
         let escaped = serde_json::to_string(section).unwrap_or_else(|_| "\"\"".to_string());
         builder = builder.initialization_script(format!(
@@ -112,10 +116,19 @@ fn open_settings_window(app: &AppHandle, focus_section: Option<&str>) -> tauri::
         ));
     }
     let window = builder.build()?;
+    let _ = window.set_focus();
     if let Some(section) = focus_section {
         let _ = window.emit("settings:navigate", section);
     }
     Ok(())
+}
+
+fn open_settings_window(app: &AppHandle, focus_section: Option<&str>) -> tauri::Result<()> {
+    open_window_from_config(app, "settings", focus_section)
+}
+
+pub(crate) fn open_onboarding_window(app: &AppHandle) -> tauri::Result<()> {
+    open_window_from_config(app, "onboarding", None)
 }
 
 pub fn setup_tray(app: &tauri::App, host: Arc<UltronHost>) -> tauri::Result<()> {

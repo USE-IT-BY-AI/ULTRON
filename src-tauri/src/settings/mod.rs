@@ -1,4 +1,6 @@
 pub mod audit;
+pub mod credentials;
+pub mod tcc;
 
 use crate::audio::voiceprint::{
     validate_voiceprint_thresholds, DEFAULT_STANDARD_THRESHOLD, DEFAULT_STRICT_THRESHOLD,
@@ -220,6 +222,16 @@ struct ByokPersistedSettings {
     computer_use_step_limit: u32,
     #[serde(default = "default_session_timeout_seconds")]
     session_timeout_seconds: u64,
+    #[serde(default)]
+    onboarding_completed: bool,
+    #[serde(default)]
+    screen_privacy_acknowledged: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardingSettingsSnapshot {
+    pub onboarding_completed: bool,
+    pub screen_privacy_acknowledged: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -289,6 +301,8 @@ impl Default for ByokPersistedSettings {
             kill_switch_hotkey: DEFAULT_KILL_SWITCH_HOTKEY.to_string(),
             computer_use_step_limit: DEFAULT_COMPUTER_USE_STEP_LIMIT,
             session_timeout_seconds: DEFAULT_SESSION_TIMEOUT_SECONDS,
+            onboarding_completed: false,
+            screen_privacy_acknowledged: false,
         }
     }
 }
@@ -630,6 +644,8 @@ impl ByokSettingsManager {
                 session_timeout_seconds: normalize_and_validate_session_timeout(
                     parsed.session_timeout_seconds,
                 )?,
+                onboarding_completed: parsed.onboarding_completed,
+                screen_privacy_acknowledged: parsed.screen_privacy_acknowledged,
             }
         } else {
             ByokPersistedSettings::default()
@@ -780,6 +796,71 @@ impl ByokSettingsManager {
         self.persist_settings(&mut guard, next)?;
         Ok(MemorySettingsSnapshot {
             session_timeout_seconds: timeout,
+        })
+    }
+
+    pub fn get_onboarding_settings(&self) -> Result<OnboardingSettingsSnapshot, SettingsError> {
+        let guard = self.state.lock().map_err(|_| SettingsError::LockPoisoned)?;
+        Ok(OnboardingSettingsSnapshot {
+            onboarding_completed: guard.onboarding_completed,
+            screen_privacy_acknowledged: guard.screen_privacy_acknowledged,
+        })
+    }
+
+    pub fn set_screen_privacy_acknowledged(
+        &self,
+        acknowledged: bool,
+    ) -> Result<OnboardingSettingsSnapshot, SettingsError> {
+        let mut guard = self.state.lock().map_err(|_| SettingsError::LockPoisoned)?;
+        let next = ByokPersistedSettings {
+            screen_privacy_acknowledged: acknowledged,
+            onboarding_completed: if acknowledged {
+                guard.onboarding_completed
+            } else {
+                false
+            },
+            ..guard.clone()
+        };
+        self.persist_settings(&mut guard, next)?;
+        Ok(OnboardingSettingsSnapshot {
+            onboarding_completed: guard.onboarding_completed,
+            screen_privacy_acknowledged: guard.screen_privacy_acknowledged,
+        })
+    }
+
+    pub fn complete_onboarding(
+        &self,
+        screen_privacy_acknowledged: bool,
+    ) -> Result<OnboardingSettingsSnapshot, SettingsError> {
+        if !screen_privacy_acknowledged {
+            return Err(SettingsError::Validation(
+                "You must acknowledge the Screen Privacy disclosure before completing Onboarding."
+                    .to_string(),
+            ));
+        }
+        let mut guard = self.state.lock().map_err(|_| SettingsError::LockPoisoned)?;
+        let next = ByokPersistedSettings {
+            onboarding_completed: true,
+            screen_privacy_acknowledged: true,
+            ..guard.clone()
+        };
+        self.persist_settings(&mut guard, next)?;
+        Ok(OnboardingSettingsSnapshot {
+            onboarding_completed: true,
+            screen_privacy_acknowledged: true,
+        })
+    }
+
+    pub fn reset_onboarding(&self) -> Result<OnboardingSettingsSnapshot, SettingsError> {
+        let mut guard = self.state.lock().map_err(|_| SettingsError::LockPoisoned)?;
+        let next = ByokPersistedSettings {
+            onboarding_completed: false,
+            ..guard.clone()
+        };
+        self.persist_settings(&mut guard, next)?;
+        Ok(OnboardingSettingsSnapshot {
+            onboarding_completed: false,
+            screen_privacy_acknowledged: guard.screen_privacy_acknowledged,
         })
     }
 
@@ -1330,6 +1411,46 @@ mod tests {
             reloaded.get_memory_settings().unwrap().session_timeout_seconds,
             120
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn onboarding_completion_requires_screen_privacy_disclosure_and_persists_without_keys() {
+        let dir = unique_temp_dir("onboarding-state");
+        let config_path = dir.join("byok_settings.json");
+
+        let (mgr, _) = new_test_manager(config_path.clone());
+        let initial = mgr.get_onboarding_settings().unwrap();
+        assert!(!initial.onboarding_completed);
+        assert!(!initial.screen_privacy_acknowledged);
+
+        assert!(matches!(
+            mgr.complete_onboarding(false),
+            Err(SettingsError::Validation(_))
+        ));
+
+        let acked = mgr.set_screen_privacy_acknowledged(true).unwrap();
+        assert!(acked.screen_privacy_acknowledged);
+        assert!(!acked.onboarding_completed);
+
+        let secret = "sk-never-write-onboarding-json";
+        mgr.set_provider_api_key(ProviderId::Openai, secret).unwrap();
+
+        let done = mgr.complete_onboarding(true).unwrap();
+        assert!(done.onboarding_completed);
+        assert!(done.screen_privacy_acknowledged);
+
+        let raw = std::fs::read_to_string(&config_path).unwrap();
+        assert!(!raw.contains(secret));
+        assert!(!raw.contains("api_key"));
+
+        let (reloaded, _) = new_test_manager(config_path);
+        assert_eq!(reloaded.get_onboarding_settings().unwrap(), done);
+
+        let reset = reloaded.reset_onboarding().unwrap();
+        assert!(!reset.onboarding_completed);
+        assert!(reset.screen_privacy_acknowledged);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

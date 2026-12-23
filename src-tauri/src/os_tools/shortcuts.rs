@@ -1,6 +1,6 @@
 use super::files::expand_tilde_path;
 use super::{run_checked_command, OsToolError};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -122,6 +122,39 @@ fn is_safe_relative_filename(rel: &str) -> bool {
     saw_normal
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutPackItemStatus {
+    pub name: String,
+    pub file: String,
+    pub domain: String,
+    pub risk: String,
+    pub description_en: String,
+    pub description_ar: String,
+    pub installed: bool,
+    pub bundled_available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutsPackStatus {
+    pub pack_name: String,
+    pub version: String,
+    pub bundled_dir: String,
+    pub total_count: usize,
+    pub installed_count: usize,
+    pub missing_count: usize,
+    pub items: Vec<ShortcutPackItemStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutsPackInstallResult {
+    pub opened_names: Vec<String>,
+    pub skipped_already_installed: Vec<String>,
+    pub missing_bundle_files: Vec<String>,
+    pub status: ShortcutsPackStatus,
+}
+
 pub fn resolve_bundled_shortcut_from(dir: &Path, shortcut_name: &str) -> Option<PathBuf> {
     let target = shortcut_name.trim();
     if target.is_empty() {
@@ -135,8 +168,15 @@ pub fn resolve_bundled_shortcut_from(dir: &Path, shortcut_name: &str) -> Option<
     if !is_safe_relative_filename(&entry.file) {
         return None;
     }
+    let canonical_dir = std::fs::canonicalize(dir).ok()?;
     let candidate = dir.join(&entry.file);
-    candidate.is_file().then_some(candidate)
+    if !candidate.is_file() {
+        return None;
+    }
+    let canonical_candidate = std::fs::canonicalize(&candidate).ok()?;
+    canonical_candidate
+        .starts_with(&canonical_dir)
+        .then_some(canonical_candidate)
 }
 
 pub fn missing_shortcut_message(
@@ -241,6 +281,124 @@ pub trait ShortcutsAdapter: Send + Sync {
             return Err(self.missing_shortcut_error(ar, &clean));
         };
         self.run_shortcut(&matched_name, opts)
+    }
+
+    fn open_shortcut_file(&self, path: &Path) -> Result<(), OsToolError> {
+        let path_str = path.to_str().ok_or_else(|| {
+            OsToolError::InvalidInput("shortcut file path is not valid UTF-8".to_string())
+        })?;
+        run_checked_command("/usr/bin/open", &[path_str], "open bundled .shortcut file")
+            .map(|_| ())
+    }
+
+    fn pack_status(&self) -> ShortcutsPackStatus {
+        let dir = self.bundled_dir();
+        let (installed, list_error) = match self.list_shortcuts(None) {
+            Ok(names) => (names, None),
+            Err(err) => (Vec::new(), Some(err.to_string())),
+        };
+        let manifest = match load_manifest_from(&dir) {
+            Ok(m) => m,
+            Err(err) => {
+                return ShortcutsPackStatus {
+                    pack_name: "ULTRON Shortcuts Pack".to_string(),
+                    version: "unknown".to_string(),
+                    bundled_dir: dir.display().to_string(),
+                    total_count: 0,
+                    installed_count: 0,
+                    missing_count: 0,
+                    items: Vec::new(),
+                    list_error: Some(
+                        list_error.unwrap_or_else(|| err.to_string()),
+                    ),
+                };
+            }
+        };
+
+        let mut items = Vec::with_capacity(manifest.shortcuts.len());
+        let mut installed_count = 0usize;
+        for entry in manifest.shortcuts {
+            let is_installed = find_installed_name(&installed, &entry.name).is_some();
+            if is_installed {
+                installed_count += 1;
+            }
+            let bundled_available = resolve_bundled_shortcut_from(&dir, &entry.name).is_some();
+            items.push(ShortcutPackItemStatus {
+                name: entry.name,
+                file: entry.file,
+                domain: entry.domain,
+                risk: entry.risk,
+                description_en: entry.description_en,
+                description_ar: entry.description_ar,
+                installed: is_installed,
+                bundled_available,
+            });
+        }
+        let total_count = items.len();
+        let missing_count = total_count.saturating_sub(installed_count);
+        ShortcutsPackStatus {
+            pack_name: manifest.pack_name,
+            version: manifest.version,
+            bundled_dir: dir.display().to_string(),
+            total_count,
+            installed_count,
+            missing_count,
+            items,
+            list_error,
+        }
+    }
+
+    fn install_pack(
+        &self,
+        selected_names: Option<&[String]>,
+        include_installed: bool,
+    ) -> Result<ShortcutsPackInstallResult, OsToolError> {
+        let dir = self.bundled_dir();
+        let canonical_dir = std::fs::canonicalize(&dir).map_err(|e| {
+            OsToolError::Execution(format!(
+                "bundled Shortcuts Pack directory unavailable at {}: {e}",
+                dir.display()
+            ))
+        })?;
+        let status_before = self.pack_status();
+        let mut opened_names = Vec::new();
+        let mut skipped_already_installed = Vec::new();
+        let mut missing_bundle_files = Vec::new();
+
+        for item in &status_before.items {
+            if let Some(filter) = selected_names {
+                if !filter
+                    .iter()
+                    .any(|wanted| wanted.trim().eq_ignore_ascii_case(&item.name))
+                {
+                    continue;
+                }
+            }
+            if item.installed && !include_installed {
+                skipped_already_installed.push(item.name.clone());
+                continue;
+            }
+            let Some(resolved) = resolve_bundled_shortcut_from(&dir, &item.name) else {
+                missing_bundle_files.push(item.name.clone());
+                continue;
+            };
+            if !resolved.starts_with(&canonical_dir) {
+                return Err(OsToolError::InvalidInput(format!(
+                    "refused shortcut path outside bundled directory for '{}'",
+                    item.name
+                )));
+            }
+            self.open_shortcut_file(&resolved)?;
+            opened_names.push(item.name.clone());
+        }
+
+        let status = self.pack_status();
+        Ok(ShortcutsPackInstallResult {
+            opened_names,
+            skipped_already_installed,
+            missing_bundle_files,
+            status,
+        })
     }
 }
 
@@ -351,6 +509,7 @@ mod tests {
     struct FakeShortcuts {
         installed: Vec<String>,
         calls: Mutex<Vec<(String, Option<String>)>>,
+        opened: Mutex<Vec<PathBuf>>,
     }
 
     impl FakeShortcuts {
@@ -358,6 +517,7 @@ mod tests {
             Self {
                 installed: installed.iter().map(|s| (*s).to_string()).collect(),
                 calls: Mutex::new(Vec::new()),
+                opened: Mutex::new(Vec::new()),
             }
         }
     }
@@ -377,6 +537,11 @@ mod tests {
                 opts.input_text.map(str::to_string),
             ));
             Ok(format!("ran:{shortcut_name}"))
+        }
+
+        fn open_shortcut_file(&self, path: &Path) -> Result<(), OsToolError> {
+            self.opened.lock().unwrap().push(path.to_path_buf());
+            Ok(())
         }
     }
 
@@ -446,5 +611,74 @@ mod tests {
         assert!(validate_shortcut_name("--evil").is_err());
         assert!(validate_shortcut_name("Bad\nName").is_err());
         assert_eq!(validate_shortcut_name("  Work space  ").unwrap(), "Work space");
+    }
+
+    #[test]
+    fn pack_status_and_install_pack_open_only_missing_bundled_shortcuts() {
+        let fake = FakeShortcuts::new(&["ULTRON Timer", "ULTRON Focus"]);
+        let status = fake.pack_status();
+        assert_eq!(status.total_count, 15);
+        assert_eq!(status.installed_count, 2);
+        assert_eq!(status.missing_count, 13);
+        assert!(status.list_error.is_none());
+        assert!(status.items.iter().all(|item| item.bundled_available));
+
+        let res = fake
+            .install_pack(None, false)
+            .expect("install missing shortcuts");
+        assert_eq!(res.opened_names.len(), 13);
+        assert_eq!(res.skipped_already_installed.len(), 2);
+        assert!(res.missing_bundle_files.is_empty());
+        let opened = fake.opened.lock().unwrap();
+        assert_eq!(opened.len(), 13);
+        let canonical_dir = std::fs::canonicalize(bundled_shortcuts_dir()).unwrap();
+        assert!(opened.iter().all(|p| p.starts_with(&canonical_dir)));
+    }
+
+    #[test]
+    fn pack_install_filters_selection_and_rejects_symlink_escape() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ultron-shortcut-sec-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = std::env::temp_dir().join(format!("ultron-outside-{nanos}.shortcut"));
+        std::fs::write(&outside, b"AEA1").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, dir.join("ULTRON_Focus.shortcut")).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            r#"{
+                "pack_name": "ULTRON Shortcuts Pack",
+                "version": "1.0.0",
+                "shortcuts": [{
+                    "name": "ULTRON Focus",
+                    "file": "ULTRON_Focus.shortcut",
+                    "domain": "system_settings",
+                    "risk": "safe",
+                    "app_intent": "test",
+                    "input_format": "on|off",
+                    "description_en": "test",
+                    "description_ar": "اختبار"
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        assert!(
+            resolve_bundled_shortcut_from(&dir, "ULTRON Focus").is_none(),
+            "symlink escaping bundled directory must be refused"
+        );
+
+        let fake = FakeShortcuts::new(&[]);
+        let single = fake
+            .install_pack(Some(&["ULTRON Weather".to_string()]), true)
+            .expect("selected install");
+        assert_eq!(single.opened_names, vec!["ULTRON Weather".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&outside);
     }
 }

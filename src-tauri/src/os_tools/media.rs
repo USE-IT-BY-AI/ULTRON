@@ -680,11 +680,13 @@ mod media_priv {
     pub fn capture_via_screen_capture_kit(output_path: &str) -> Result<String, OsToolError> {
         let (png_bytes, _) = capture_sck_png_bytes().map_err(|err| {
             if ax_tree::is_screen_recording_reauth_error(err.code, &err.message) {
+                crate::settings::tcc::record_screen_recording_reauth_required();
                 OsToolError::PermissionDenied(ax_tree::screen_recording_reauth_message(false))
             } else {
                 OsToolError::Execution(err.message)
             }
         })?;
+        crate::settings::tcc::clear_screen_recording_reauth_required();
         std::fs::write(output_path, png_bytes)
             .map_err(|e| OsToolError::Execution(format!("failed to write screenshot: {e}")))?;
         Ok(output_path.to_string())

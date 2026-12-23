@@ -1066,11 +1066,13 @@ impl AxTreeAdapter for MacOsAxTreeAdapter {
         let mut frame =
             super::media::capture_screen_frame_via_sck().map_err(|err| {
                 if is_screen_recording_reauth_error(err.code, &err.message) {
+                    crate::settings::tcc::record_screen_recording_reauth_required();
                     OsToolError::PermissionDenied(screen_recording_reauth_message(ar))
                 } else {
                     OsToolError::Execution(err.message)
                 }
             })?;
+        crate::settings::tcc::clear_screen_recording_reauth_required();
         frame.metadata.frontmost_bundle_id = frontmost_bundle;
         Ok(frame)
     }

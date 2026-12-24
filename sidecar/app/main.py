@@ -272,19 +272,20 @@ class _WsSession:
             }
         )
 
+    @staticmethod
+    async def _cancel_task(task: asyncio.Task[None] | None) -> None:
+        if task is not None and not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
     async def cancel_active_task(self, *, stop_expiry: bool = False) -> int:
         cleared = len(self._pending_queue)
         self._pending_queue.clear()
         if stop_expiry:
-            if self._expiry_task is not None and not self._expiry_task.done():
-                self._expiry_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await self._expiry_task
+            await self._cancel_task(self._expiry_task)
             self._expiry_task = None
-            if self._db_rpc_task is not None and not self._db_rpc_task.done():
-                self._db_rpc_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await self._db_rpc_task
+            await self._cancel_task(self._db_rpc_task)
             self._db_rpc_task = None
         for fut in list(self._pending_tool_requests.values()):
             if not fut.done():
@@ -1350,28 +1351,26 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
     try:
         while True:
+            payload_error: str | None = None
             try:
                 payload = await websocket.receive_json()
             except WebSocketDisconnect:
                 return
             except (ValueError, TypeError):
+                payload = None
+                payload_error = "WebSocket payload must be valid JSON."
+            if payload_error is None and not isinstance(payload, dict):
+                payload_error = "WebSocket payload must be a JSON object."
+            if payload_error is not None:
                 await session.send_json(
                     {
                         "type": "error",
                         "error_code": "invalid_payload",
-                        "error": "WebSocket payload must be valid JSON.",
+                        "error": payload_error,
                     }
                 )
                 continue
-            if not isinstance(payload, dict):
-                await session.send_json(
-                    {
-                        "type": "error",
-                        "error_code": "invalid_payload",
-                        "error": "WebSocket payload must be a JSON object.",
-                    }
-                )
-                continue
+            assert isinstance(payload, dict)
             msg_type = payload.get("type")
 
             if msg_type == "ping":

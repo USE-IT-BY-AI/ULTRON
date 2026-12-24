@@ -105,6 +105,33 @@ pub(crate) trait MediaPrivateHooks: Send + Sync {
     fn public_media_fallback(&self, cmd: MediaPlaybackCommand) -> Result<String, OsToolError>;
     fn native_screen_capture(&self, output_path: &str) -> Result<String, OsToolError>;
     fn public_screencapture_fallback(&self, opts: &ScreenshotOptions) -> Result<String, OsToolError>;
+    fn start_quicktime_recording(&self, kind_arg: &str) -> Result<String, OsToolError> {
+        let script = r#"on run argv
+set recKind to item 1 of argv
+tell application "QuickTime Player"
+    activate
+    if recKind is "screen" then
+        set recDoc to new screen recording
+    else if recKind is "audio" then
+        set recDoc to new audio recording
+    else
+        set recDoc to new movie recording
+    end if
+    start recDoc
+end tell
+end run"#;
+        run_osascript(script, &[kind_arg], "start QuickTime recording")?;
+        Ok(kind_arg.to_string())
+    }
+}
+
+pub(crate) fn record_if_screen_recording_reauth(code: Option<i64>, message: &str) -> bool {
+    if crate::os_tools::ax_tree::is_screen_recording_reauth_error(code, message) {
+        crate::settings::tcc::record_screen_recording_reauth_required();
+        true
+    } else {
+        false
+    }
 }
 
 #[derive(Default)]
@@ -679,8 +706,7 @@ mod media_priv {
 
     pub fn capture_via_screen_capture_kit(output_path: &str) -> Result<String, OsToolError> {
         let (png_bytes, _) = capture_sck_png_bytes().map_err(|err| {
-            if ax_tree::is_screen_recording_reauth_error(err.code, &err.message) {
-                crate::settings::tcc::record_screen_recording_reauth_required();
+            if record_if_screen_recording_reauth(err.code, &err.message) {
                 let ar = crate::safety::confirmation::active_system_language_code() == Some("ar");
                 OsToolError::PermissionDenied(ax_tree::screen_recording_reauth_message(ar))
             } else {
@@ -1174,12 +1200,7 @@ end run"#;
             return match self.hooks.native_screen_capture(&target_str) {
                 Ok(val) => Ok(FallbackOutcome::private_api(val)),
                 Err(err @ OsToolError::PermissionDenied(_)) => {
-                    if crate::os_tools::ax_tree::is_screen_recording_reauth_error(
-                        None,
-                        &err.to_string(),
-                    ) {
-                        crate::settings::tcc::record_screen_recording_reauth_required();
-                    }
+                    record_if_screen_recording_reauth(None, &err.to_string());
                     Err(err)
                 }
                 Err(_) => {
@@ -1244,22 +1265,7 @@ end run"#;
             RecordingKind::Audio | RecordingKind::VoiceMemo => "audio",
             RecordingKind::Movie => "movie",
         };
-        let script = r#"on run argv
-set recKind to item 1 of argv
-tell application "QuickTime Player"
-    activate
-    if recKind is "screen" then
-        set recDoc to new screen recording
-    else if recKind is "audio" then
-        set recDoc to new audio recording
-    else
-        set recDoc to new movie recording
-    end if
-    start recDoc
-end tell
-end run"#;
-        run_osascript(script, &[kind_arg], "start QuickTime recording")?;
-        Ok(kind_arg.to_string())
+        self.hooks.start_quicktime_recording(kind_arg)
     }
 
     fn stop_recording(&self) -> Result<String, OsToolError> {
@@ -1436,7 +1442,54 @@ mod tests {
             .expect_err("non-missing shortcut error must propagate");
         assert!(matches!(err, OsToolError::PermissionDenied(_)));
 
-        // VoiceMemo strictly errors when the shortcut is missing.
+        // Missing shortcut: VoiceMemo strictly fails while Audio falls back to QuickTime "audio".
+        let qt_calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        struct SharedRecordingFallbackHooks(Arc<std::sync::Mutex<Vec<String>>>);
+        impl MediaPrivateHooks for SharedRecordingFallbackHooks {
+            fn private_media_remote(
+                &self,
+                _cmd: MediaPlaybackCommand,
+            ) -> Result<String, OsToolError> {
+                Err(OsToolError::Execution("unused".to_string()))
+            }
+
+            fn public_media_fallback(
+                &self,
+                _cmd: MediaPlaybackCommand,
+            ) -> Result<String, OsToolError> {
+                Err(OsToolError::Execution("unused".to_string()))
+            }
+
+            fn native_screen_capture(&self, _output_path: &str) -> Result<String, OsToolError> {
+                Err(OsToolError::Execution("unused".to_string()))
+            }
+
+            fn public_screencapture_fallback(
+                &self,
+                _opts: &ScreenshotOptions,
+            ) -> Result<String, OsToolError> {
+                Err(OsToolError::Execution("unused".to_string()))
+            }
+
+            fn start_quicktime_recording(&self, kind_arg: &str) -> Result<String, OsToolError> {
+                self.0.lock().unwrap().push(kind_arg.to_string());
+                Ok(kind_arg.to_string())
+            }
+        }
+        let missing_audio =
+            MacOsMediaAdapter::with_hooks(Box::new(SharedRecordingFallbackHooks(qt_calls.clone())))
+                .with_shortcuts(Arc::new(StubShortcuts {
+                    installed: Vec::new(),
+                    run_error: None,
+                }));
+        assert_eq!(
+            missing_audio
+                .start_recording_localized(RecordingKind::Audio, None, false)
+                .unwrap(),
+            "audio"
+        );
+        assert_eq!(qt_calls.lock().unwrap().as_slice(), &["audio".to_string()]);
+
         let missing = MacOsMediaAdapter::default().with_shortcuts(Arc::new(StubShortcuts {
             installed: Vec::new(),
             run_error: None,

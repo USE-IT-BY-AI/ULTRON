@@ -337,13 +337,36 @@ fn clone_voice_pipeline(state: &SharedHostState) -> Result<Arc<VoicePipeline>, S
         .ok_or_else(|| "voice pipeline is not running".to_string())
 }
 
+fn synced_voiceprint_thresholds(
+    state: &SharedHostState,
+    fallback: (f32, f32),
+) -> (f32, f32) {
+    // SafetySettingsSnapshot is authoritative for thresholds while voiceprint.json
+    // intentionally resets to build defaults on load so edits cannot weaken ADR-0001 invariants.
+    match state.settings.get_safety_settings() {
+        Ok(safety) => (safety.standard_threshold, safety.strict_threshold),
+        Err(_) => fallback,
+    }
+}
+
+fn with_synced_thresholds(
+    state: &SharedHostState,
+    mut ui: VoiceprintUiSnapshot,
+) -> VoiceprintUiSnapshot {
+    let (std_t, strict_t) =
+        synced_voiceprint_thresholds(state, (ui.standard_threshold, ui.strict_threshold));
+    ui.standard_threshold = std_t;
+    ui.strict_threshold = strict_t;
+    ui
+}
+
 #[tauri::command]
 fn get_voiceprint_status(
     state: tauri::State<'_, SharedHostState>,
 ) -> Result<VoiceprintUiSnapshot, String> {
     if let Ok(guard) = state.voice.lock() {
         if let Some(pipeline) = guard.as_ref() {
-            return Ok(pipeline.voiceprint_status());
+            return Ok(with_synced_thresholds(&state, pipeline.voiceprint_status()));
         }
     }
     let store = crate::audio::voiceprint::VoiceprintProfileStore::load_or_default(
@@ -351,26 +374,24 @@ fn get_voiceprint_status(
     )
     .map_err(|err| err.to_string())?;
     let snap = store.snapshot(false);
-    // SafetySettingsSnapshot is authoritative for thresholds; keep fallback display in sync
-    // if voiceprint.json drifted or was reset to build defaults on load.
-    let (standard_threshold, strict_threshold) = match state.settings.get_safety_settings() {
-        Ok(safety) => (safety.standard_threshold, safety.strict_threshold),
-        Err(_) => (snap.standard_threshold, snap.strict_threshold),
-    };
-    Ok(VoiceprintUiSnapshot {
-        status: snap.status,
-        enrolled_at_epoch_ms: snap.enrolled_at_epoch_ms,
-        phrases_required: snap.phrases_required,
-        phrases_recorded: if snap.status == crate::audio::voiceprint::VoiceprintStatus::Enrolled {
-            snap.phrases_required
-        } else {
-            0
+    Ok(with_synced_thresholds(
+        &state,
+        VoiceprintUiSnapshot {
+            status: snap.status,
+            enrolled_at_epoch_ms: snap.enrolled_at_epoch_ms,
+            phrases_required: snap.phrases_required,
+            phrases_recorded: if snap.status == crate::audio::voiceprint::VoiceprintStatus::Enrolled
+            {
+                snap.phrases_required
+            } else {
+                0
+            },
+            standard_threshold: snap.standard_threshold,
+            strict_threshold: snap.strict_threshold,
+            model_available: false,
+            wake_word_models_available: false,
         },
-        standard_threshold,
-        strict_threshold,
-        model_available: false,
-        wake_word_models_available: false,
-    })
+    ))
 }
 
 #[tauri::command]
@@ -412,16 +433,19 @@ fn skip_voiceprint_enrollment(
     )
     .map_err(|err| err.to_string())?;
     let snap = store.skip_enrollment(false).map_err(|err| err.to_string())?;
-    Ok(VoiceprintUiSnapshot {
-        status: snap.status,
-        enrolled_at_epoch_ms: snap.enrolled_at_epoch_ms,
-        phrases_required: snap.phrases_required,
-        phrases_recorded: 0,
-        standard_threshold: snap.standard_threshold,
-        strict_threshold: snap.strict_threshold,
-        model_available: false,
-        wake_word_models_available: false,
-    })
+    Ok(with_synced_thresholds(
+        &state,
+        VoiceprintUiSnapshot {
+            status: snap.status,
+            enrolled_at_epoch_ms: snap.enrolled_at_epoch_ms,
+            phrases_required: snap.phrases_required,
+            phrases_recorded: 0,
+            standard_threshold: snap.standard_threshold,
+            strict_threshold: snap.strict_threshold,
+            model_available: false,
+            wake_word_models_available: false,
+        },
+    ))
 }
 
 #[tauri::command]

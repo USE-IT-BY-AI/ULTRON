@@ -979,7 +979,7 @@ export function SettingsWindow() {
             </h2>
             <p className="text-xs text-zinc-400">
               All Category Locks are disabled by default. Enabling a lock
-              deterministically blocks that group of Sensitive Actions in Rust.
+              deterministically blocks that group of Sensitive Tools in Rust.
             </p>
           </div>
 
@@ -992,7 +992,8 @@ export function SettingsWindow() {
                 </div>
                 <div className="text-[11px] text-zinc-400">
                   Invokes macOS LocalAuthentication (deviceOwnerAuthentication)
-                  as an extra presence check after confirming Sensitive Actions.
+                  as an extra presence check after confirming Sensitive Tool
+                  uses.
                 </div>
               </div>
               <input

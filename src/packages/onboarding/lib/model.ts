@@ -8,6 +8,41 @@ export interface OnboardingStepDefinition {
   readonly subtitle: string;
 }
 
+export const ONBOARDING_STEPS: readonly OnboardingStepDefinition[] = [
+  {
+    id: "permissions",
+    index: 0,
+    title: "macOS 15 Permissions",
+    subtitle: "Check all 6 TCC permissions and open System Settings panes.",
+  },
+  {
+    id: "privacy",
+    index: 1,
+    title: "Screen Privacy",
+    subtitle:
+      "Review how Computer Use shares screen content with your provider.",
+  },
+  {
+    id: "shortcuts",
+    index: 2,
+    title: "Shortcuts Pack",
+    subtitle: "Install and verify the 15 bundled ULTRON AppIntent shortcuts.",
+  },
+  {
+    id: "voiceprint",
+    index: 3,
+    title: "Owner Voiceprint",
+    subtitle:
+      "Enroll 3 spoken phrases for Wake Word, or choose Push-to-Talk only.",
+  },
+  {
+    id: "byok",
+    index: 4,
+    title: "BYOK API Keys",
+    subtitle: "Configure your Keychain API keys and run a live auth check.",
+  },
+];
+
 export type TccPermissionId =
   | "microphone"
   | "accessibility"
@@ -424,4 +459,28 @@ export function sanitizeOnboardingSettings(
     onboarding_completed: Boolean(obj.onboarding_completed),
     screen_privacy_acknowledged: Boolean(obj.screen_privacy_acknowledged),
   };
+}
+
+export function tccStatusLabel(status: TccStatus): string {
+  switch (status) {
+    case "granted":
+      return "Granted";
+    case "denied":
+      return "Denied";
+    case "not_determined":
+      return "Not Requested";
+    case "needs_reauth":
+      return "Re-auth Required (-3801)";
+    case "restart_required":
+      return "Restart Required";
+    case "partial":
+      return "Partial Access";
+  }
+}
+
+export function canCompleteOnboarding(
+  screenPrivacyAcknowledged: boolean,
+  credentialsValidated = false
+): boolean {
+  return screenPrivacyAcknowledged && credentialsValidated;
 }

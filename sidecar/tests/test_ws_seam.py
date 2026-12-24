@@ -4268,34 +4268,49 @@ def test_batch3_registry_parity_ws_hardening_and_cancellation(
     asyncio.run(_run_cancel_test())
 
 
-def test_drain_queue_continues_after_item_exception(monkeypatch: pytest.MonkeyPatch) -> None:
-    import asyncio
+def test_drain_queue_continues_after_item_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from app import main as main_mod
+    from app.memory.store import MemoryStore
+    from app.router.hybrid_router import CommandOutcome
 
-    class _FakeWs:
-        def __init__(self) -> None:
-            self.sent: list[dict[str, object]] = []
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "test-secret-token")
+    calls = 0
 
-        async def send_json(self, payload: dict[str, object]) -> None:
-            self.sent.append(payload)
+    def _flaky_load_turns(self: MemoryStore, **_kwargs: object) -> tuple[()]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("boom")
+        return ()
 
-    executed: list[str] = []
+    async def _fake_handle_command(text: str, *_args: object, **_kwargs: object) -> CommandOutcome:
+        return CommandOutcome(
+            handled_by="fast_path",
+            action="reply",
+            language="en",
+            reply=f"ok:{text}",
+        )
 
-    async def _run() -> None:
-        session = main_mod._WsSession(_FakeWs())  # type: ignore[arg-type]
+    monkeypatch.setattr(MemoryStore, "load_active_session_turns", _flaky_load_turns)
+    monkeypatch.setattr(main_mod._router, "handle_command", _fake_handle_command)
+    client = TestClient(app)
+    with client.websocket_connect(
+        "/ws", headers={"Authorization": "Bearer test-secret-token"}
+    ) as ws:
+        ws.send_json({"type": "command.execute", "id": "q-1", "text": "fail-first"})
+        ws.send_json({"type": "command.execute", "id": "q-2", "text": "succeed-second"})
 
-        async def _fake_exec(req: main_mod._TextCommandPayload) -> None:
-            executed.append(req.cmd_id)
-            if req.cmd_id == "bad":
-                raise RuntimeError("boom")
+        results: dict[str, dict[str, object]] = {}
+        while len(results) < 2:
+            msg = ws.receive_json()
+            if msg.get("type") == "command.result":
+                results[str(msg["id"])] = msg
 
-        monkeypatch.setattr(session, "_execute_command", _fake_exec)
-        session._pending_queue.append(main_mod._TextCommandPayload(cmd_id="bad", text="fail"))
-        session._pending_queue.append(main_mod._TextCommandPayload(cmd_id="good", text="ok"))
-        await session._drain_queue()
-
-    asyncio.run(_run())
-    assert executed == ["bad", "good"]
+    assert calls == 2
+    assert results["q-1"]["error_code"] == "execution_error"
+    assert results["q-2"]["reply"] == "ok:succeed-second"
 
 
 

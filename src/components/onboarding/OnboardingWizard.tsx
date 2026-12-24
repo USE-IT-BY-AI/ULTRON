@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 
 import {
   ONBOARDING_STEPS,
-  canCompleteOnboarding,
+  evaluateOnboardingReadiness,
   type CredentialSlotId,
   type CredentialValidationStatus,
 } from "../../packages/onboarding/index.ts";
@@ -645,42 +645,41 @@ export function OnboardingWizard() {
           </button>
 
           <div className="flex items-center gap-2">
-            {!canCompleteOnboarding(
-              view.onboarding.screen_privacy_acknowledged,
-              Boolean(view.credentialCheck?.all_valid)
-            ) && isLast ? (
-              <span role="status" className="text-[11px] text-amber-300">
-                {!view.onboarding.screen_privacy_acknowledged
-                  ? "Acknowledge Screen Privacy in Step 2 to finish."
-                  : "Validate your BYOK API keys above to finish."}
-              </span>
-            ) : null}
+            {(() => {
+              const readiness = evaluateOnboardingReadiness(
+                view.onboarding.screen_privacy_acknowledged,
+                Boolean(view.credentialCheck?.all_valid)
+              );
+              return (
+                <>
+                  {!readiness.canComplete && isLast ? (
+                    <span role="status" className="text-[11px] text-amber-300">
+                      {readiness.blockingMessage}
+                    </span>
+                  ) : null}
 
-            {!isLast ? (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => controller.nextStep()}
-                className="rounded-lg bg-emerald-500 px-4 py-2 text-xs font-medium text-zinc-950 hover:bg-emerald-400 disabled:opacity-50"
-              >
-                Next
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={
-                  busy ||
-                  !canCompleteOnboarding(
-                    view.onboarding.screen_privacy_acknowledged,
-                    Boolean(view.credentialCheck?.all_valid)
-                  )
-                }
-                onClick={() => void controller.completeAndClose()}
-                className="rounded-lg bg-emerald-500 px-4 py-2 text-xs font-medium text-zinc-950 hover:bg-emerald-400 disabled:opacity-40"
-              >
-                Finish Setup
-              </button>
-            )}
+                  {!isLast ? (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => controller.nextStep()}
+                      className="rounded-lg bg-emerald-500 px-4 py-2 text-xs font-medium text-zinc-950 hover:bg-emerald-400 disabled:opacity-50"
+                    >
+                      Next
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={busy || !readiness.canComplete}
+                      onClick={() => void controller.completeAndClose()}
+                      className="rounded-lg bg-emerald-500 px-4 py-2 text-xs font-medium text-zinc-950 hover:bg-emerald-400 disabled:opacity-40"
+                    >
+                      Finish Setup
+                    </button>
+                  )}
+                </>
+              );
+            })()}
           </div>
         </footer>
       </div>

@@ -260,17 +260,17 @@ pub(crate) fn keywords_for_locale(
         "zh" | "zh-cn" | "zh-sg" | "zh-hans" | "zh-tw" | "zh-hk" | "zh-hant" => &[
             (
                 CategoryLock::FileDeletion,
-                &["删除", "移除", "废纸篓", "卸载", "刪除", "垃圾桶", "清除", "卸載"],
+                &["删除", "移除", "废纸篓", "卸载", "刪除", "垃圾桶", "清除"],
                 "destructive deletion/removal action",
             ),
             (
                 CategoryLock::MessagingAndEmail,
-                &["发送", "发布", "提交", "傳送", "發送", "發布", "回覆"],
+                &["发送", "发布", "提交", "傳送", "發送", "發布", "回覆", "撥打"],
                 "externally visible message/submission action",
             ),
             (
                 CategoryLock::SystemAndSecurity,
-                &["关机", "重启", "重新启动", "撥打", "關機", "重新啟動"],
+                &["關機", "重新啟動"],
                 "system or security state-altering action",
             ),
             (
@@ -3390,9 +3390,19 @@ mod tests {
                 "expected MessagingAndEmail for locale={locale}"
             );
             assert_eq!(
+                classify_keywords_for_locale("撥打電話", Some(locale)).map(|(c, _)| c),
+                Some(CategoryLock::MessagingAndEmail),
+                "expected MessagingAndEmail for 撥打 locale={locale}"
+            );
+            assert_eq!(
                 classify_keywords_for_locale("確認轉帳", Some(locale)).map(|(c, _)| c),
                 Some(CategoryLock::ComputerUseSensitive),
                 "expected ComputerUseSensitive for locale={locale}"
+            );
+            assert_eq!(
+                classify_keywords_for_locale("重新啟動", Some(locale)).map(|(c, _)| c),
+                Some(CategoryLock::SystemAndSecurity),
+                "expected SystemAndSecurity for locale={locale}"
             );
         }
     }

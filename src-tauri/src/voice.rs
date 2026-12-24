@@ -411,10 +411,11 @@ impl VoicePipeline {
                     // off the real-time audio worker thread so VAD draining never stalls.
                     enqueue_capture_start(&event_host, &event_tx, CommandTrigger::WakeWord);
                     let vp = event_voiceprint.clone();
+                    let epoch = vp.load_epoch();
                     let _ = std::thread::Builder::new()
                         .name("ultron-campp-prewarm".to_string())
                         .spawn(move || {
-                            let _ = vp.prepare_on_wake_word();
+                            let _ = vp.prepare_on_wake_word_if_epoch(epoch);
                         });
                 }
                 StandbyAudioEvent::PushToTalkStarted => {

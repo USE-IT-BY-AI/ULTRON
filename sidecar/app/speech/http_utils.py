@@ -7,15 +7,26 @@ import httpx
 from app.speech.config import SpeechError, SpeechErrorCode
 
 MAX_HTTP_RESPONSE_BYTES = 8 * 1024 * 1024
+_BLOCKED_METADATA_IPV6 = ipaddress.IPv6Address("fd00:ec2::254")
 _BLOCKED_METADATA_HOSTS = frozenset(
     {
         "169.254.169.254",
-        "fd00:ec2::254",
         "metadata.google.internal",
         "metadata.goog",
     }
 )
 _CTRL_OR_WS_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+_NUMERIC_IPV4_LABEL_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|[0-9]+)$")
+
+
+def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip == _BLOCKED_METADATA_IPV6 or ip.is_link_local or ip.is_unspecified:
+            return True
+        if ip.ipv4_mapped is not None:
+            return ip.ipv4_mapped.is_link_local or ip.ipv4_mapped.is_unspecified
+        return False
+    return ip.is_link_local or ip.is_unspecified
 
 
 def is_valid_http_url(url: str | None) -> bool:
@@ -39,10 +50,12 @@ def is_valid_http_url(url: str | None) -> bool:
     try:
         ip = ipaddress.ip_address(hostname)
     except ValueError:
+        # Reject alternate numeric/hex/octal IPv4 encodings (e.g. 2852039166, 0xa9fea9fe, 0251.0376.0251.0376).
+        labels = hostname.split(".")
+        if labels and all(_NUMERIC_IPV4_LABEL_RE.match(lbl) for lbl in labels):
+            return False
         return True
-    if ip.is_link_local or ip.is_unspecified:
-        return False
-    return True
+    return not _is_disallowed_ip(ip)
 
 
 def sanitize_secret(text: str, *secrets: str | None) -> str:
@@ -108,9 +121,18 @@ async def post_no_retry(
                             f"Response exceeded safe size limit ({max_response_bytes} bytes).",
                         )
                     chunks.append(chunk)
+                # aiter_bytes() yields already-decompressed payload bytes; strip encoding/length
+                # so httpx.Response does not attempt a second decompression pass.
+                clean_headers = httpx.Headers(
+                    [
+                        (k, v)
+                        for k, v in response.headers.multi_items()
+                        if k.lower() not in {"content-encoding", "content-length"}
+                    ]
+                )
                 return httpx.Response(
                     status_code=response.status_code,
-                    headers=response.headers,
+                    headers=clean_headers,
                     content=b"".join(chunks),
                     request=response.request,
                 )

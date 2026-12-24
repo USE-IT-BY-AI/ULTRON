@@ -2805,7 +2805,7 @@ def test_batch2_risk_parity_abort_reason_multistep_cu_and_audio_synthesize(
         assert q_ab["entries"][0]["error_code"] == "physical_input_override"
         assert "physical_input_override" in (q_ab["entries"][0]["action_summary"] or "")
 
-        # 5) Oversized audio_base64 rejected cleanly (Item 20)
+        # 5) Oversized audio_base64 rejected cleanly on both audio.transcribe and audio.command_stream (Item 20)
         ws.send_json(
             {
                 "type": "audio.transcribe",
@@ -2816,6 +2816,64 @@ def test_batch2_risk_parity_abort_reason_multistep_cu_and_audio_synthesize(
         tr_res = ws.receive_json()
         assert tr_res["type"] == "audio.transcribe_result"
         assert tr_res["error_code"] == "stt_error"
+
+        ws.send_json(
+            {
+                "type": "audio.command_stream",
+                "id": "ac-huge",
+                "audio_base64": "A" * (16 * 1024 * 1024 + 4),
+            }
+        )
+        ac_res = None
+        for _ in range(8):
+            msg = ws.receive_json()
+            if msg["type"] == "command.result" and msg["id"] == "ac-huge":
+                ac_res = msg
+                break
+        assert ac_res is not None
+        assert ac_res["error_code"] == "stt_provider_error"
+
+    # 6) post_no_retry handles gzip-compressed HTTP replies and strict URL validation blocks mapped/expanded metadata IPs
+    import asyncio
+    import gzip
+    import httpx
+    from app.speech import http_utils
+
+    for bad_url in (
+        "http://[::ffff:169.254.169.254]/v1",
+        "http://[::ffff:0.0.0.0]/v1",
+        "http://[fd00:0ec2::254]/v1",
+        "http://2852039166/v1",
+        "http://0xa9fea9fe/v1",
+    ):
+        assert http_utils.is_valid_http_url(bad_url) is False, f"should block {bad_url}"
+
+    class _GzipTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            payload = gzip.compress(b'{"text":"ok"}')
+            return httpx.Response(
+                200,
+                headers={"content-encoding": "gzip", "content-type": "application/json"},
+                content=payload,
+                request=request,
+            )
+
+    orig_transport = httpx.AsyncHTTPTransport
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **_kw: _GzipTransport())
+    try:
+        resp = asyncio.run(
+            http_utils.post_no_retry(
+                "https://api.example.com/v1/test",
+                headers={},
+                timeout_seconds=5.0,
+                api_key="sk-test",
+                network_error_code="stt_network_error",
+            )
+        )
+        assert resp.status_code == 200
+        assert resp.json() == {"text": "ok"}
+    finally:
+        monkeypatch.setattr(httpx, "AsyncHTTPTransport", orig_transport)
 
 
 def test_blocking_sqlite_runs_off_asyncio_loop_allowing_concurrent_abort_and_ping(

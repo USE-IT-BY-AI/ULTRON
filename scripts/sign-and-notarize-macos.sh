@@ -144,16 +144,22 @@ if [[ -n "${APP_PATH}" ]]; then
   /usr/bin/codesign --verify --deep --strict --verbose=2 "${APP_PATH}"
 
   if [[ "${IDENTITY}" != "-" ]]; then
-    TMP_ZIP="$(mktemp -u "${TMPDIR:-/tmp}/ultron-notary-XXXXXX").zip"
-    trap 'rm -f "${TMP_ZIP:-}"' EXIT
+    TMP_NOTARY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ultron-notary-XXXXXX")"
+    TMP_ZIP="${TMP_NOTARY_DIR}/ultron-notary.zip"
+    trap 'rm -rf "${TMP_NOTARY_DIR:-}"' EXIT
     echo "Archiving ${APP_PATH} for notarization..."
     /usr/bin/ditto -c -k --keepParent "${APP_PATH}" "${TMP_ZIP}"
     notarize_and_staple "${TMP_ZIP}" "${APP_PATH}"
-    rm -f "${TMP_ZIP}"
+    rm -rf "${TMP_NOTARY_DIR}"
     trap - EXIT
     echo "Checking Gatekeeper assessment on ${APP_PATH}..."
-    if /usr/bin/xcrun stapler validate "${APP_PATH}" >/dev/null 2>&1; then
+    if /usr/bin/xcrun stapler validate "${APP_PATH}"; then
       /usr/sbin/spctl --assess --type execute -vvv "${APP_PATH}"
+    else
+      echo "WARN: stapler validate failed or ticket missing; skipping spctl --assess for ${APP_PATH}." >&2
+      if [[ "${REQUIRE_NOTARIZED:-0}" == "1" ]]; then
+        exit 1
+      fi
     fi
   fi
 fi
@@ -172,8 +178,13 @@ if [[ -n "${DMG_PATH}" ]]; then
 
   if [[ "${IDENTITY}" != "-" ]]; then
     notarize_and_staple "${DMG_PATH}"
-    if /usr/bin/xcrun stapler validate "${DMG_PATH}" >/dev/null 2>&1; then
+    if /usr/bin/xcrun stapler validate "${DMG_PATH}"; then
       /usr/sbin/spctl --assess --type open --context context:primary-signature -vvv "${DMG_PATH}"
+    else
+      echo "WARN: stapler validate failed or ticket missing; skipping spctl --assess for ${DMG_PATH}." >&2
+      if [[ "${REQUIRE_NOTARIZED:-0}" == "1" ]]; then
+        exit 1
+      fi
     fi
   else
     echo "WARN: Ad-hoc signing ('-') used; skipping notarytool/stapler/spctl for ${DMG_PATH}."

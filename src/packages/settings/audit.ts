@@ -146,6 +146,7 @@ export function createAuditWorkspaceController(
       return emit({
         ...state,
         memory: { session_timeout_seconds: seconds },
+        errorMessage: null,
       });
     },
 
@@ -159,7 +160,7 @@ export function createAuditWorkspaceController(
         };
       }
       const saved = await client.updateMemorySettings(check.normalized);
-      emit({ ...state, memory: saved });
+      emit({ ...state, memory: saved, errorMessage: null });
       return {
         ok: true,
         statusMessage: `Saved Session Memory idle timeout (${saved.session_timeout_seconds}s).`,
@@ -179,12 +180,13 @@ export function createAuditWorkspaceController(
         ...state,
         filters,
         canPurgeRange,
+        errorMessage: null,
       });
     },
 
     async refresh() {
       const page = await client.queryAuditLogs(buildActiveQuery());
-      emit({ ...state, page });
+      emit({ ...state, page, errorMessage: null });
       return { ok: true, statusMessage: null, errorMessage: null };
     },
 
@@ -204,7 +206,7 @@ export function createAuditWorkspaceController(
       }
       const res = await client.purgeAuditLogs(check.normalized);
       const page = await client.queryAuditLogs(buildActiveQuery());
-      emit({ ...state, page });
+      emit({ ...state, page, errorMessage: null });
       return {
         ok: true,
         statusMessage: `Purged ${res.deleted} Audit Log ${res.deleted === 1 ? "entry" : "entries"} (date range).`,
@@ -216,7 +218,7 @@ export function createAuditWorkspaceController(
     async purgeAll() {
       const res = await client.purgeAuditLogs({ scope: "all" });
       const page = await client.queryAuditLogs(buildActiveQuery());
-      emit({ ...state, page });
+      emit({ ...state, page, errorMessage: null });
       return {
         ok: true,
         statusMessage: `Purged ${res.deleted} Audit Log ${res.deleted === 1 ? "entry" : "entries"} (complete purge).`,

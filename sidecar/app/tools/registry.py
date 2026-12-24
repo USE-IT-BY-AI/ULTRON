@@ -113,7 +113,9 @@ def _is_trash_mailbox_name(mailbox: str) -> bool:
     )
 
 
-_STATUS_QUERY_VALUES = frozenset({"status", "get", "check", "info", "state", "query"})
+_STATUS_QUERY_VALUES = frozenset(
+    {"status", "list", "get", "check", "read", "info", "state", "query"}
+)
 
 
 def _has_mutation_value_or_enabled(arguments: dict[str, object]) -> bool:

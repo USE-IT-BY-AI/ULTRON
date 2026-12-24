@@ -86,6 +86,7 @@ export function HudOverlay() {
             confirmLabel={confirmation.confirm_label}
             cancelLabel={confirmation.cancel_label}
             timeoutMs={confirmation.timeout_ms}
+            confirmHotkey={confirmation.confirm_hotkey}
             busy={confirmBusy}
             errorMessage={confirmError}
             onConfirm={() => handleConfirmationDecision(true)}

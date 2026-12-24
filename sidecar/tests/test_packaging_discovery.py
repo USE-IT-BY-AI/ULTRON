@@ -68,7 +68,15 @@ def test_pinned_download_scripts_use_immutable_https_urls_and_sha256(
         def __exit__(self, *args):
             self.close()
 
-    monkeypatch.setattr(dpv, "urlopen", lambda *_a, **_kw: _FakeResp(payload))
+    class _FakeOpener:
+        def open(self, *_a, **_kw):
+            return _FakeResp(payload)
+
+    monkeypatch.setattr(dpv, "build_opener", lambda *_a, **_kw: _FakeOpener())
+    with pytest.raises(ValueError, match="non-HTTPS redirect"):
+        dpv._HttpsOnlyRedirectHandler().redirect_request(
+            None, None, 302, "Found", {}, "http://example.com/downgrade.onnx"
+        )
     dest = tmp_path / "ok.onnx"
     dpv.download_verified_https_file("https://example.com/ok.onnx", dest, good_sha)
     assert dest.read_bytes() == payload

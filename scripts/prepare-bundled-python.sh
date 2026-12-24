@@ -76,9 +76,20 @@ if [[ -z "${DEST}" ]]; then
   exit 2
 fi
 
-if [[ "${DEST}" == "/" || "${DEST}" == "${HOME}" || "${DEST}" == "." || "${DEST}" == ".." || "${#DEST}" -lt 8 ]]; then
-  echo "Error: refusing unsafe --dest path '${DEST}'." >&2
-  exit 2
+check_safe_rm_dir() {
+  local flag="$1"
+  local raw="$2"
+  local norm="${raw%/}"
+  local home_norm="${HOME%/}"
+  if [[ -z "${norm}" || "${norm}" == "${home_norm}" || "${norm}" == "." || "${norm}" == ".." || "${norm}" == *".."* || "${#norm}" -lt 8 ]]; then
+    echo "Error: refusing unsafe ${flag} path '${raw}'." >&2
+    exit 2
+  fi
+}
+
+check_safe_rm_dir "--dest" "${DEST}"
+if [[ -n "${SIDECAR_DEST}" ]]; then
+  check_safe_rm_dir "--sidecar-dest" "${SIDECAR_DEST}"
 fi
 
 if [[ "$(uname -m)" != "arm64" ]]; then

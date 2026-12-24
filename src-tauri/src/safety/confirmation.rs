@@ -481,23 +481,34 @@ fn has_non_empty_list_or_str(args: &serde_json::Value, keys: &[&str]) -> bool {
 }
 
 fn is_status_query_value(args: &serde_json::Value) -> bool {
+    if args.get("enabled").is_some_and(|v| v.is_boolean())
+        || args.get("value").is_some_and(|v| v.is_boolean())
+    {
+        return false;
+    }
     let is_status = |val: Option<&str>| {
         matches!(
             val.map(str::trim).map(str::to_lowercase).as_deref(),
-            Some("status" | "list" | "get" | "check" | "read")
+            Some("status" | "list" | "get" | "check" | "read" | "info" | "state" | "query")
         )
     };
+    if let Some(val) = args.get("value").filter(|v| !v.is_null()) {
+        return is_status(val.as_str());
+    }
     is_status(args.get("operation").and_then(|v| v.as_str()))
         || is_status(args.get("action").and_then(|v| v.as_str()))
-        || is_status(args.get("value").and_then(|v| v.as_str()))
 }
 
 fn has_mutation_value_or_enabled(args: &serde_json::Value) -> bool {
-    args.get("enabled").and_then(|v| v.as_bool()).is_some()
-        || args
-            .get("value")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.trim().is_empty())
+    if args.get("enabled").is_some_and(|v| v.is_boolean())
+        || args.get("value").is_some_and(|v| v.is_boolean())
+        || args.get("value").is_some_and(|v| v.is_number())
+    {
+        return true;
+    }
+    args.get("value")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
 }
 
 /// Single Rust source of truth for normalizing Tier 1-2 operation names and
@@ -1746,6 +1757,8 @@ pub struct PendingConfirmation {
     pub confirm_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_hotkey: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1938,6 +1951,7 @@ impl ConfirmationGateEngine {
             prompt_kind: meta.prompt_kind,
             confirm_label: meta.confirm_label,
             cancel_label: meta.cancel_label,
+            confirm_hotkey: Some("Ctrl+Option+Return".to_string()),
         };
 
         let deadline = Instant::now() + self.timeout;
@@ -3307,5 +3321,41 @@ mod tests {
         assert!(cancel_start.elapsed() < Duration::from_millis(500));
         assert!(cancel_calls.load(Ordering::SeqCst) >= 1);
         assert!(matches!(outcome, GateOutcome::Rejected { .. }));
+    }
+
+    #[test]
+    fn set_system_setting_low_power_mode_parity_rejects_boolean_and_mutation_overrides() {
+        let mutating_cases = [
+            (
+                Some("get_low_power_mode"),
+                serde_json::json!({"setting": "get_low_power_mode", "value": true}),
+            ),
+            (
+                Some("low_power_mode"),
+                serde_json::json!({"setting": "low_power_mode", "enabled": true, "operation": "status"}),
+            ),
+            (
+                Some("low_power_mode"),
+                serde_json::json!({"setting": "low_power_mode", "operation": "status", "value": "on"}),
+            ),
+            (
+                Some("low_power_mode"),
+                serde_json::json!({"setting": "low_power_mode", "value": 1}),
+            ),
+        ];
+        for (op, args) in mutating_cases {
+            let norm = normalize_tier1_operation("set_system_setting", op, Some(&args), false);
+            assert_eq!(
+                norm.as_deref(),
+                Some("set_low_power_mode"),
+                "expected mutation escalation for args={args}"
+            );
+        }
+
+        let safe_status = serde_json::json!({"setting": "low_power_mode", "value": "info"});
+        assert_eq!(
+            normalize_tier1_operation("set_system_setting", Some("low_power_mode"), Some(&safe_status), false).as_deref(),
+            Some("get_low_power_mode")
+        );
     }
 }

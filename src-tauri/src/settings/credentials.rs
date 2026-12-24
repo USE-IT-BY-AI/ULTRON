@@ -113,11 +113,10 @@ impl CredentialProbeClient for CurlCredentialProbeClient {
         });
 
         // Read stdout in bounded chunks: retain up to 16 KiB head for snippet and a small tail
-        // for "\n%{http_code}", draining remaining bytes up to 4 MiB so large /models responses
-        // never close the pipe early and trigger SIGPIPE in curl.
+        // for "\n%{http_code}", continuously draining remaining bytes into a fixed stack buffer
+        // so large /models responses never trigger SIGPIPE or lose the trailing HTTP status code.
         const HEAD_CAP: usize = 16 * 1024;
         const TAIL_CAP: usize = 64;
-        const MAX_DRAIN: usize = 4 * 1024 * 1024;
         let mut head_buf = Vec::new();
         let mut tail_buf = Vec::new();
         let mut total_read = 0usize;
@@ -141,9 +140,6 @@ impl CredentialProbeClient for CurlCredentialProbeClient {
                                 tail_buf.drain(0..overflow);
                             }
                             tail_buf.extend_from_slice(&chunk[..n]);
-                        }
-                        if total_read >= MAX_DRAIN {
-                            break;
                         }
                     }
                     Err(_) => break,
@@ -272,6 +268,24 @@ fn redact_prefixed_tokens(input: &str, prefix: &str) -> String {
     out
 }
 
+const BLOCKED_METADATA_IPV6: std::net::Ipv6Addr =
+    std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+
+fn is_alt_numeric_ipv4_host(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    !labels.is_empty()
+        && labels.iter().all(|l| {
+            !l.is_empty()
+                && (l.bytes().all(|b| b.is_ascii_digit())
+                    || l.strip_prefix("0x")
+                        .or_else(|| l.strip_prefix("0X"))
+                        .is_some_and(|hex| {
+                            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                        }))
+        })
+        && host.parse::<std::net::Ipv4Addr>().is_err()
+}
+
 fn is_blocked_metadata_or_link_local(host: &str) -> bool {
     let clean = host
         .trim()
@@ -282,7 +296,7 @@ fn is_blocked_metadata_or_link_local(host: &str) -> bool {
     if clean.is_empty()
         || matches!(
             clean.as_str(),
-            "169.254.169.254" | "fd00:ec2::254" | "metadata.google.internal" | "metadata.goog"
+            "169.254.169.254" | "metadata.google.internal" | "metadata.goog"
         )
     {
         return true;
@@ -291,13 +305,15 @@ fn is_blocked_metadata_or_link_local(host: &str) -> bool {
         return match ip {
             std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
             std::net::IpAddr::V6(v6) => {
-                v6.is_unspecified()
+                v6 == BLOCKED_METADATA_IPV6
+                    || v6.is_unspecified()
                     || (v6.segments()[0] & 0xffc0) == 0xfe80
-                    || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local() || v4.is_unspecified())
+                    || v6.to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_link_local() || v4.is_unspecified())
             }
         };
     }
-    false
+    is_alt_numeric_ipv4_host(&clean)
 }
 
 fn validate_endpoint_url_strict(raw: &str) -> Result<(), String> {
@@ -323,6 +339,9 @@ fn validate_endpoint_url_strict(raw: &str) -> Result<(), String> {
         let Some((ipv6, tail)) = after_open.split_once(']') else {
             return Err("Custom provider base URL has an unclosed IPv6 literal.".to_string());
         };
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("Custom provider base URL has an invalid IPv6 literal.".to_string());
+        }
         if let Some(port_str) = tail.strip_prefix(':') {
             if port_str.is_empty() || port_str.parse::<u16>().is_err() {
                 return Err("Custom provider base URL has an invalid port.".to_string());
@@ -332,6 +351,9 @@ fn validate_endpoint_url_strict(raw: &str) -> Result<(), String> {
         }
         format!("[{ipv6}]")
     } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err("Custom provider base URL must bracket IPv6 addresses.".to_string());
+        }
         if port_str.is_empty() || port_str.parse::<u16>().is_err() {
             return Err("Custom provider base URL has an invalid port.".to_string());
         }
@@ -699,6 +721,11 @@ mod tests {
             "https://user:pass@example.com/v1",
             "http://169.254.169.254/latest/meta-data",
             "http://[fd00:ec2::254]/v1",
+            "http://[fd00:0ec2::254]/v1",
+            "http://[::ffff:169.254.169.254]/v1",
+            "http://a:b:8080/v1",
+            "http://2852039166/v1",
+            "http://0xa9fea9fe/v1",
             "http://metadata.google.internal/v1",
             "http://0.0.0.0:11434/v1",
             "https://example.com:notaport/v1",

@@ -940,6 +940,9 @@ export async function runSettingsTests(): Promise<void> {
     "https://user:pass@example.com/v1",
     "http://169.254.169.254/latest/meta-data",
     "http://[fd00:ec2::254]/v1",
+    "http://[fd00:0ec2::254]/v1",
+    "http://[::ffff:169.254.169.254]/v1",
+    "http://[febf::1]/v1",
     "http://metadata.google.internal/v1",
     "http://0.0.0.0:8080/v1",
   ]) {
@@ -968,5 +971,11 @@ export async function runSettingsTests(): Promise<void> {
   assertTrue(
     Boolean(failedAuditState.errorMessage?.includes("Audit Log load failed")),
     "audit controller surfaces hydrate errors"
+  );
+  const clearedAuditState = failingAudit.setTimeoutDraft(300);
+  assertEqual(
+    clearedAuditState.errorMessage,
+    null,
+    "audit controller clears stale hydrate error on subsequent action"
   );
 }

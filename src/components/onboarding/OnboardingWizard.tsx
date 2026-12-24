@@ -88,6 +88,7 @@ export function OnboardingWizard() {
   const [byokBusy, setByokBusy] = useState(false);
   const [byokFeedback, setByokFeedback] = useState<string | null>(null);
   const [byokError, setByokError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -110,7 +111,7 @@ export function OnboardingWizard() {
       })
       .catch((err) => {
         if (active) {
-          setByokError(
+          setLoadError(
             err instanceof Error ? err.message : "Failed to load BYOK settings."
           );
         }
@@ -273,14 +274,17 @@ export function OnboardingWizard() {
           </nav>
         </header>
 
-        {(view.currentStep === "byok" && byokError) || view.errorMessage ? (
+        {loadError ||
+        (view.currentStep === "byok" && byokError) ||
+        view.errorMessage ? (
           <div
             role="alert"
             className="rounded-lg border border-red-500/40 bg-red-950/50 px-3 py-2 text-xs text-red-200"
           >
-            {view.currentStep === "byok" && byokError
-              ? byokError
-              : view.errorMessage}
+            {loadError ||
+              (view.currentStep === "byok" && byokError
+                ? byokError
+                : view.errorMessage)}
           </div>
         ) : null}
 

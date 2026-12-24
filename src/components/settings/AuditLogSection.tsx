@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   AUDIT_OUTCOME_OPTIONS,
@@ -32,12 +32,14 @@ export function AuditLogSection({
     controller.getState()
   );
   const [confirmPurgeAll, setConfirmPurgeAll] = useState(false);
+  const onFeedbackRef = useRef(onFeedback);
+  onFeedbackRef.current = onFeedback;
 
   useEffect(() => {
     const unsubscribe = controller.subscribe((next) => {
       setView(next);
       if (next.errorMessage) {
-        onFeedback(null, next.errorMessage);
+        onFeedbackRef.current(null, next.errorMessage);
       }
     });
     void controller.hydrate();

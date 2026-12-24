@@ -6,8 +6,6 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
-from urllib.parse import urlparse
-from urllib.request import urlopen
 
 # Pinned immutable Hugging Face revision for rhasspy/piper-voices v1.0.0.
 BASE_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0"
@@ -37,6 +35,17 @@ STARTER_VOICES: dict[str, tuple[tuple[str, str], tuple[str, str]]] = {
 }
 
 
+from urllib.parse import urlparse
+from urllib.request import HTTPRedirectHandler, build_opener
+
+
+class _HttpsOnlyRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        if urlparse(newurl).scheme.lower() != "https":
+            raise ValueError(f"Refusing non-HTTPS redirect target: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def download_verified_https_file(
     url: str,
     dest: Path,
@@ -50,8 +59,9 @@ def download_verified_https_file(
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest.with_name(f"{dest.name}.tmp")
     hasher = hashlib.sha256()
+    opener = build_opener(_HttpsOnlyRedirectHandler())
     try:
-        with urlopen(url, timeout=timeout_seconds) as response, tmp_path.open("wb") as fh:
+        with opener.open(url, timeout=timeout_seconds) as response, tmp_path.open("wb") as fh:
             while True:
                 chunk = response.read(64 * 1024)
                 if not chunk:
@@ -66,7 +76,7 @@ def download_verified_https_file(
             )
         os.replace(tmp_path, dest)
         return dest
-    except Exception:
+    except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
 

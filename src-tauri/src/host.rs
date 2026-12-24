@@ -1254,11 +1254,28 @@ impl UltronHost {
                 let waiter_abort = self.abort_signal.clone();
                 let waiter_paused = self.paused.clone();
                 let waiter_capture_gate = self.capture_state_gate.clone();
+                let waiter_announcer = announcer.clone();
+                let waiter_pending = pending.clone();
                 let pending_id = pending.action_id.clone();
                 if std::thread::Builder::new()
                     .name("ultron-confirm-piper".to_string())
                     .spawn(move || {
-                        let _ = waiter_output.play_wav(&wav_bytes);
+                        if waiter_abort.0.lock().is_ok_and(|flag| *flag)
+                            || waiter_paused.load(Ordering::SeqCst)
+                        {
+                            return;
+                        }
+                        if waiter_output.play_wav(&wav_bytes).is_err() {
+                            if waiter_abort.0.lock().is_ok_and(|flag| *flag)
+                                || waiter_paused.load(Ordering::SeqCst)
+                            {
+                                return;
+                            }
+                            waiter_announcer.announce(&waiter_pending);
+                            if waiter_announcer.blocks_mic_until_done() {
+                                let _ = waiter_announcer.wait_until_done();
+                            }
+                        }
                         let Ok(_capture_guard) = waiter_capture_gate.lock() else {
                             return;
                         };
@@ -1918,6 +1935,10 @@ impl UltronHost {
         }
         let _ = self.audio_output.stop();
         self.confirmation_announcer().stop();
+        fail_pending_syntheses(
+            &self.pending_syntheses,
+            &HostError::Protocol("aborted".to_string()),
+        );
         if cancel_gate_and_capture {
             let _capture_guard = self
                 .capture_state_gate
@@ -1988,6 +2009,10 @@ impl UltronHost {
         let _ = self.audio_capture_controller().set_paused(true);
         let _ = self.audio_output.stop();
         self.confirmation_announcer().stop();
+        fail_pending_syntheses(
+            &self.pending_syntheses,
+            &HostError::Protocol("aborted".to_string()),
+        );
         if let Ok(mut flag) = self.abort_signal.0.lock() {
             *flag = true;
             self.abort_signal.1.notify_all();
@@ -2130,7 +2155,18 @@ impl UltronHost {
                 .is_none();
 
         if needs_connect {
-            let (sender, mut receiver) = self.transport.connect(endpoint.port, &endpoint.token)?;
+            let (sender, mut receiver) = match self.transport.connect(endpoint.port, &endpoint.token) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if !was_running && self.is_aborted() {
+                        if let Ok(mut sc) = self.sidecar.lock() {
+                            let _ = sc.shutdown();
+                        }
+                        self.clear_session();
+                    }
+                    return Err(err.into());
+                }
+            };
             if !was_running && self.is_aborted() {
                 if let Ok(mut sc) = self.sidecar.lock() {
                     let _ = sc.shutdown();
@@ -7575,6 +7611,7 @@ mod tests {
             prompt_kind: None,
             confirm_label: None,
             cancel_label: None,
+            confirm_hotkey: None,
         };
         let ann_dyn: Arc<dyn ConfirmationAnnouncer> = fallback_ann.clone();
         warm_host.present_confirmation_prompt("delete file", &ann_dyn, &pending);

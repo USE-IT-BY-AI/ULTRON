@@ -591,6 +591,7 @@ class _WsSession:
                 reply=reply,
                 aborted=aborted,
                 error_code=error_code,
+                chosen_target=chosen_target,
                 strict_voice_confirmed=strict_voice_confirmed,
             )
 
@@ -834,7 +835,12 @@ class _WsSession:
         while True:
             fn = await self._db_rpc_queue.get()
             try:
-                result = await asyncio.to_thread(fn)
+                try:
+                    result = await asyncio.to_thread(fn)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    result = {"type": "audit.error", "id": "", "error": str(exc)}
                 with suppress(WebSocketDisconnect, RuntimeError):
                     await self.send_json(result)
             finally:
@@ -984,12 +990,15 @@ class _WsSession:
         )
 
     def get_session_status_payload(self) -> dict[str, object]:
-        turns = self._memory.load_active_session_turns(
-            idle_timeout_seconds=self._session_timeout_seconds
-        )
-        pending = self._memory.get_active_clarification(
-            idle_timeout_seconds=self._session_timeout_seconds
-        )
+        try:
+            turns = self._memory.load_active_session_turns(
+                idle_timeout_seconds=self._session_timeout_seconds
+            )
+            pending = self._memory.get_active_clarification(
+                idle_timeout_seconds=self._session_timeout_seconds
+            )
+        except (ValueError, sqlite3.Error) as exc:
+            return {"type": "audit.error", "id": "", "error": str(exc)}
         return {
             "type": "session.status",
             "idle_timeout_seconds": self._session_timeout_seconds,
@@ -1206,9 +1215,9 @@ class _WsSession:
         try:
             await self.send_state("listening", transcript="", detail="Transcribing...")
             if len(request.audio_base64) > _MAX_AUDIO_BASE64_BYTES:
-                err_lang = detect_dominant_language("", None)
+                err_lang = "en"
                 err = SpeechError(
-                    "stt_error",
+                    "stt_provider_error",
                     f"Audio payload exceeded safe limit ({_MAX_AUDIO_BASE64_BYTES} base64 bytes).",
                 )
                 outcome = CommandOutcome(
@@ -1244,7 +1253,7 @@ class _WsSession:
             except asyncio.CancelledError:
                 raise
             except SpeechError as err:
-                err_lang = request.language if getattr(request, "language", None) in {"en", "ar"} else "en"
+                err_lang = "en"
                 outcome = CommandOutcome(
                     handled_by="error",
                     action="stt_error",
@@ -1398,7 +1407,10 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     if in_flight is not None and in_flight.command_text
                     else "en"
                 )
-                await session.send_state("standby", detail="Aborted")
+                await session.send_state(
+                    "standby",
+                    detail="تم الإيقاف." if abort_lang == "ar" else "Aborted",
+                )
                 abort_outcome = (
                     _router.abort_outcome()
                     if hasattr(_router, "abort_outcome") and abort_lang == "en"

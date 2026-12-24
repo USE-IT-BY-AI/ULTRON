@@ -1063,6 +1063,7 @@ mod tests {
             prompt_kind: None,
             confirm_label: None,
             cancel_label: None,
+            confirm_hotkey: None,
         };
 
         let quick = ProcessConfirmationAnnouncer::new(|_| {

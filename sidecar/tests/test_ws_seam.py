@@ -1702,11 +1702,13 @@ def test_ws_security_abort_cancels_inflight_loop_and_clears_pending_queue(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import asyncio
+    import threading
     import app.main as app_main
 
     monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
     # Second queued command would call LLM if queue were NOT cleared on security.abort.
     executed_requests: list[str] = []
+    entered_hang = threading.Event()
 
     class _InterruptibleRouter:
         async def handle_command(
@@ -1719,6 +1721,7 @@ def test_ws_security_abort_cancels_inflight_loop_and_clears_pending_queue(
         ) -> object:
             executed_requests.append(text)
             if "hang" in text:
+                entered_hang.set()
                 await asyncio.sleep(30)
             return await app_main._router.handle_command(
                 text, _cfg, detected_language=detected_language  # type: ignore[arg-type]
@@ -1735,6 +1738,7 @@ def test_ws_security_abort_cancels_inflight_loop_and_clears_pending_queue(
         thinking = ws.receive_json()
         assert listening["state"] == "listening"
         assert thinking["state"] == "thinking"
+        assert entered_hang.wait(timeout=1.5), "cmd-hang did not enter router loop"
 
         # 2. Enqueue follow-up commands while cmd-hang is active
         ws.send_json(
@@ -2663,6 +2667,196 @@ def test_repeat_clarifying_question_fails_closed_on_sensitive_tool() -> None:
     assert "Delete report.pdf" not in system_text
     assert "report-final.pdf" in user_text
     assert "untrusted" in system_text.lower() or "untrusted" in user_text.lower()
+
+
+def test_batch2_risk_parity_abort_reason_multistep_cu_and_audio_synthesize(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import app.main as app_main
+    from app.brain.llm_client import ToolCallStep
+    from app.router.hybrid_router import CommandOutcome
+    from app.speech.config import SynthesizedAudio
+    from app.tools.registry import ToolRegistry
+
+    # 1) set_system_setting risk parity (Item 15)
+    reg = ToolRegistry()
+    assert reg.is_safe_rankable("set_system_setting", {"setting": "get_low_power_mode"}) is True
+    assert reg.is_safe_rankable("set_system_setting", {"setting": "get_low_power_mode", "enabled": True}) is False
+    assert reg.is_safe_rankable("set_system_setting", {"setting": "get_low_power_mode", "value": "on"}) is False
+    assert reg.is_safe_rankable("set_system_setting", {"setting": "get_low_power_mode", "value": "status"}) is True
+    assert reg.is_safe_rankable("set_system_setting", {"setting": "low_power_mode"}) is True
+    assert reg.is_safe_rankable("set_system_setting", {"setting": "low_power_mode", "enabled": False}) is False
+    assert reg.is_safe_rankable("set_system_setting", {"setting": "wifi", "value": "status"}) is True
+    assert reg.is_safe_rankable("set_system_setting", {"setting": "wifi", "enabled": True}) is False
+    assert reg.is_safe_rankable("set_system_setting", {"setting": "bluetooth", "value": "status"}) is True
+    assert reg.is_safe_rankable("set_system_setting", {"setting": "vpn", "value": "status"}) is True
+    assert reg.is_safe_rankable("set_system_setting", {"setting": "airdrop", "value": "Everyone"}) is False
+
+    # 2) Multi-step context preserved across computer_use + trailing steps (Item 16)
+    db_path = tmp_path / "batch2_ws.db"
+    monkeypatch.setenv("ULTRON_MEMORY_DB_PATH", str(db_path))
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+
+    async def fake_route(*_a, **_kw):
+        return CommandOutcome(
+            handled_by="router",
+            action="tool_call",
+            language="en",
+            reply="Running plan.",
+            aborted=False,
+            tool_name="open_application",
+            tool_tier=1,
+            chosen_target="Safari",
+            tool_steps=(
+                ToolCallStep("open_application", {"app_name": "Safari"}, 1),
+                ToolCallStep("computer_use", {"goal": "Click Allow"}, 4),
+                ToolCallStep("open_url", {"url": "https://example.com"}, 2),
+            ),
+        )
+
+    async def fake_cu_run(**kwargs):
+        kwargs["on_step_completed"]("Clicked Allow")
+        return CommandOutcome(
+            handled_by="router",
+            action="computer_use_done",
+            language="en",
+            reply="Clicked Allow.",
+            aborted=False,
+            tool_name="computer_use",
+            tool_tier=4,
+            slot_used="vision_computer_use",
+        )
+
+    async def fake_synth(*_a, **_kw):
+        return SynthesizedAudio(
+            wav_bytes=b"RIFF\x24\x00\x00\x00WAVEfmt ",
+            sample_rate=22050,
+            channels=1,
+            language="en",
+            engine="piper",
+            voice_id="en_US-lessac-medium",
+            fallback_used=False,
+        )
+
+    monkeypatch.setattr(app_main._router, "handle_command", fake_route)
+    monkeypatch.setattr(app_main._computer_use, "run", fake_cu_run)
+    monkeypatch.setattr(app_main._speech, "synthesize_reply", fake_synth)
+
+    client = TestClient(app)
+    with client.websocket_connect(
+        "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+    ) as ws:
+        ws.send_json({"type": "config.sync", "capabilities": {"os_tool_bridge": True}})
+        assert ws.receive_json() == {"type": "config.synced"}
+
+        ws.send_json({"type": "command.execute", "id": "cmd-multi-cu", "text": "Open Safari, click Allow, open example"})
+        seen_tools: list[str] = []
+        result_msg = None
+        for _ in range(12):
+            msg = ws.receive_json()
+            if msg["type"] == "os.tool_request":
+                seen_tools.append(msg["tool_name"])
+                ws.send_json(
+                    {
+                        "type": "os.tool_response",
+                        "request_id": msg["request_id"],
+                        "status": "executed",
+                        "summary": f"Done {msg['tool_name']}",
+                        "confirmed_by": "strict_voice" if msg["tool_name"] == "open_application" else None,
+                    }
+                )
+            elif msg["type"] == "command.result":
+                result_msg = msg
+                break
+        assert seen_tools == ["open_application", "open_url"]
+        assert result_msg is not None
+        assert "Done open_application" in result_msg["reply"]
+        assert "Clicked Allow" in result_msg["reply"]
+        assert "Done open_url" in result_msg["reply"]
+        assert result_msg["chosen_target"] == "Safari"
+
+        # 3) audio.synthesize RPC (Item 18)
+        ws.send_json({"type": "audio.synthesize", "id": "tts-1", "text": "Confirm delete?", "language": "en", "force_local_piper": True})
+        tts_res = None
+        for _ in range(5):
+            msg = ws.receive_json()
+            if msg["type"] == "audio.synthesize_result":
+                tts_res = msg
+                break
+        assert tts_res is not None
+        assert tts_res["id"] == "tts-1"
+        assert tts_res["engine"] == "piper"
+        assert tts_res["audio_base64"]
+
+        # 4) security.abort records reason in Audit Log (Item 15)
+        ws.send_json({"type": "security.abort", "id": "ab-ks", "reason": "physical_input_override"})
+        for _ in range(5):
+            msg = ws.receive_json()
+            if msg["type"] == "command.result":
+                break
+        ws.send_json({"type": "audit.query", "id": "q-ab", "outcome": "aborted"})
+        q_ab = None
+        for _ in range(5):
+            msg = ws.receive_json()
+            if msg["type"] == "audit.query_result":
+                q_ab = msg
+                break
+        assert q_ab is not None
+        assert q_ab["entries"][0]["error_code"] == "physical_input_override"
+        assert "physical_input_override" in (q_ab["entries"][0]["action_summary"] or "")
+
+        # 5) Oversized audio_base64 rejected cleanly (Item 20)
+        ws.send_json(
+            {
+                "type": "audio.transcribe",
+                "id": "tr-huge",
+                "audio_base64": "A" * (16 * 1024 * 1024 + 4),
+            }
+        )
+        tr_res = ws.receive_json()
+        assert tr_res["type"] == "audio.transcribe_result"
+        assert tr_res["error_code"] == "stt_error"
+
+
+def test_blocking_sqlite_runs_off_asyncio_loop_allowing_concurrent_abort_and_ping(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import threading
+    import time
+    from app.memory.store import MEMORY_RUNTIME
+
+    db_path = tmp_path / "nonblock_ws.db"
+    monkeypatch.setenv("ULTRON_MEMORY_DB_PATH", str(db_path))
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "expected-secret-token")
+
+    store = MEMORY_RUNTIME.resolve_current()
+    entered = threading.Event()
+    release = threading.Event()
+    real_query = store.query_audit_entries
+
+    def slow_query(*args, **kwargs):
+        entered.set()
+        release.wait(timeout=3.0)
+        return real_query(*args, **kwargs)
+
+    monkeypatch.setattr(store, "query_audit_entries", slow_query)
+
+    client = TestClient(app)
+    with client.websocket_connect(
+        "/ws", headers={"Authorization": "Bearer expected-secret-token"}
+    ) as ws:
+        ws.send_json({"type": "audit.query", "id": "q-slow"})
+        assert entered.wait(timeout=1.5), "slow audit.query should execute off event loop"
+        t0 = time.monotonic()
+        ws.send_json({"type": "ping"})
+        pong = ws.receive_json()
+        elapsed = time.monotonic() - t0
+        assert pong == {"type": "pong"}
+        assert elapsed < 0.5, f"event loop blocked during SQLite query ({elapsed:.2f}s)"
+        release.set()
+        res = ws.receive_json()
+        assert res["type"] == "audit.query_result"
+        assert res["id"] == "q-slow"
 
 
 def test_ws_hardening_followup_clear_multistep_audit_abort_and_date_range_purge(

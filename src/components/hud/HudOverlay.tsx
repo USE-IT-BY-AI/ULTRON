@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useUltronState } from "../../hooks/useUltronState";
 import type { HudStatus } from "../../packages/hud/index.ts";
@@ -16,20 +17,43 @@ const STATUS_BADGE: Record<HudStatus, string> = {
 export function HudOverlay() {
   const { status, transcript, detail, visible, notice, confirmation } =
     useUltronState();
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
+  const inFlightActionRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    inFlightActionRef.current = null;
+    setConfirmBusy(false);
+    setConfirmError(null);
+  }, [confirmation?.action_id]);
 
   if (!visible) {
     return null;
   }
 
   const handleConfirmationDecision = (approved: boolean) => {
-    if (!confirmation) {
+    if (!confirmation || inFlightActionRef.current === confirmation.action_id) {
       return;
     }
+    const actionId = confirmation.action_id;
+    inFlightActionRef.current = actionId;
+    setConfirmBusy(true);
+    setConfirmError(null);
     void submitHudConfirmation(
       (command, args) => invoke(command, args),
-      confirmation.action_id,
+      actionId,
       approved
-    );
+    ).catch((err) => {
+      if (inFlightActionRef.current === actionId) {
+        inFlightActionRef.current = null;
+        setConfirmBusy(false);
+        setConfirmError(
+          err instanceof Error
+            ? err.message
+            : "Failed to send confirmation decision."
+        );
+      }
+    });
   };
 
   return (
@@ -61,6 +85,9 @@ export function HudOverlay() {
             promptKind={confirmation.prompt_kind}
             confirmLabel={confirmation.confirm_label}
             cancelLabel={confirmation.cancel_label}
+            timeoutMs={confirmation.timeout_ms}
+            busy={confirmBusy}
+            errorMessage={confirmError}
             onConfirm={() => handleConfirmationDecision(true)}
             onCancel={() => handleConfirmationDecision(false)}
           />

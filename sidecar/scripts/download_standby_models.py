@@ -4,13 +4,28 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from urllib.request import urlretrieve
+import sys
 
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from download_piper_voices import download_verified_https_file, verify_existing_sha256  # noqa: E402
+
+# Pinned immutable Hugging Face commit SHAs and SHA-256 digests (MIT / Apache-2.0).
 SILERO_VAD_16K_URL = (
-    "https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad_16k_op15.onnx"
+    "https://huggingface.co/onnx-community/silero-vad/resolve/"
+    "e71cae966052b992a7eca6b17738916ce0eca4ec/onnx/model.onnx"
+)
+SILERO_VAD_16K_SHA256 = (
+    "a4a068cd6cf1ea8355b84327595838ca748ec29a25bc91fc82e6c299ccdc5808"
 )
 WESPEAKER_CAMPP_URL = (
-    "https://huggingface.co/Wespeaker/wespeaker-voxceleb-campplus/resolve/main/voxceleb_CAM%2B%2B.onnx"
+    "https://huggingface.co/Wespeaker/wespeaker-voxceleb-campplus/resolve/"
+    "acf623ad8ca746e50baa432255cf8fc57c669c45/voxceleb_CAM%2B%2B.onnx"
+)
+WESPEAKER_CAMPP_SHA256 = (
+    "b50810498b5bcf5773d086f6993d344476bd0c88b566a41e8d801aaf8461efad"
 )
 GOOGLE_SPEECH_EMBEDDING_TFHUB = "https://tfhub.dev/google/speech_embedding/1"
 
@@ -18,18 +33,18 @@ GOOGLE_SPEECH_EMBEDDING_TFHUB = "https://tfhub.dev/google/speech_embedding/1"
 def download_silero_vad(target_dir: Path) -> Path:
     target_dir.mkdir(parents=True, exist_ok=True)
     vad_path = target_dir / "silero_vad_16k_op15.onnx"
-    if not vad_path.exists():
+    if not vad_path.exists() or not verify_existing_sha256(vad_path, SILERO_VAD_16K_SHA256):
         print("Downloading silero_vad_16k_op15.onnx (MIT)...")
-        urlretrieve(SILERO_VAD_16K_URL, vad_path)
+        download_verified_https_file(SILERO_VAD_16K_URL, vad_path, SILERO_VAD_16K_SHA256)
     return vad_path
 
 
 def download_wespeaker_campp(target_dir: Path) -> Path:
     target_dir.mkdir(parents=True, exist_ok=True)
     campp_path = target_dir / "voxceleb_CAM++.onnx"
-    if not campp_path.exists():
+    if not campp_path.exists() or not verify_existing_sha256(campp_path, WESPEAKER_CAMPP_SHA256):
         print("Downloading voxceleb_CAM++.onnx (Apache-2.0)...")
-        urlretrieve(WESPEAKER_CAMPP_URL, campp_path)
+        download_verified_https_file(WESPEAKER_CAMPP_URL, campp_path, WESPEAKER_CAMPP_SHA256)
     return campp_path
 
 

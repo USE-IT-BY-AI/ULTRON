@@ -128,6 +128,10 @@ impl ProcessConfirmationAnnouncer {
 }
 
 impl ConfirmationAnnouncer for ProcessConfirmationAnnouncer {
+    fn prefers_piper_tts(&self) -> bool {
+        true
+    }
+
     fn announce(&self, pending: &PendingConfirmation) {
         self.stop();
         // Reserve generation and mark announcing BEFORE spawning so a concurrent

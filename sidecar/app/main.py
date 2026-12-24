@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 from collections import deque
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 import hmac
@@ -10,6 +11,7 @@ import os
 import socket
 import sqlite3
 import sys
+import threading
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, status
 import uvicorn
@@ -62,6 +64,42 @@ def _is_authorized(websocket: WebSocket) -> bool:
     if not provided:
         return False
     return hmac.compare_digest(provided, expected)
+
+
+_MAX_AUDIO_BASE64_BYTES = 16 * 1024 * 1024
+
+
+def _is_parent_alive(expected_pid: int) -> bool:
+    if os.getppid() != expected_pid:
+        return False
+    try:
+        os.kill(expected_pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _start_parent_watchdog(server: uvicorn.Server) -> None:
+    raw_pid = os.environ.get("ULTRON_PARENT_PID", "").strip()
+    if not raw_pid:
+        return
+    try:
+        expected_pid = int(raw_pid)
+    except ValueError:
+        return
+    if expected_pid <= 1:
+        return
+
+    def _watch() -> None:
+        while not server.should_exit:
+            if not _is_parent_alive(expected_pid):
+                server.should_exit = True
+                return
+            threading.Event().wait(1.5)
+
+    threading.Thread(target=_watch, name="ultron-parent-watchdog", daemon=True).start()
 
 
 def _parse_int(raw: object, default: int) -> int:
@@ -149,6 +187,8 @@ class _WsSession:
         self._active_task: asyncio.Task[None] | None = None
         self._expiry_task: asyncio.Task[None] | None = None
         self._transcribe_tasks: set[asyncio.Task[None]] = set()
+        self._db_rpc_queue: asyncio.Queue[Callable[[], dict[str, object]]] = asyncio.Queue()
+        self._db_rpc_task: asyncio.Task[None] | None = None
         self._current_command: _InFlightCommand | None = None
         self._pending_queue: deque[_TextCommandPayload | _AudioCommandPayload] = deque()
         self._pending_tool_requests: dict[str, asyncio.Future[dict[str, object]]] = {}
@@ -194,7 +234,9 @@ class _WsSession:
 
         async def _expire_after_idle() -> None:
             await asyncio.sleep(timeout_s + 0.005)
-            self._memory.expire_if_idle(idle_timeout_seconds=timeout_s)
+            await asyncio.to_thread(
+                self._memory.expire_if_idle, idle_timeout_seconds=timeout_s
+            )
 
         with suppress(RuntimeError):
             self._expiry_task = asyncio.create_task(_expire_after_idle())
@@ -232,6 +274,9 @@ class _WsSession:
             if self._expiry_task is not None and not self._expiry_task.done():
                 self._expiry_task.cancel()
             self._expiry_task = None
+            if self._db_rpc_task is not None and not self._db_rpc_task.done():
+                self._db_rpc_task.cancel()
+            self._db_rpc_task = None
         for fut in list(self._pending_tool_requests.values()):
             if not fut.done():
                 fut.cancel()
@@ -364,6 +409,7 @@ class _WsSession:
         completed_steps: list[str] = []
         chosen_target = outcome.chosen_target
         strict_voice_confirmed = False
+        last_cu_outcome: CommandOutcome | None = None
         for index, step in enumerate(outcome.tool_steps, start=1):
             label = self._format_step_label(step)
             if self._current_command is not None:
@@ -380,13 +426,14 @@ class _WsSession:
             if step.tool_name == "computer_use":
                 goal = str(args.get("goal") or command_text or label).strip()
                 app_name = str(args.get("app_name")).strip() if args.get("app_name") else None
+                prior_step_count = len(completed_steps)
 
                 def _record_cu_step(text_step: str) -> None:
                     completed_steps.append(text_step)
                     if self._current_command is not None:
                         self._current_command.completed_steps.append(text_step)
 
-                return await _computer_use.run(
+                cu_outcome = await _computer_use.run(
                     cmd_id=f"{cmd_id}-step-{index}",
                     goal=goal,
                     app_name=app_name,
@@ -397,6 +444,28 @@ class _WsSession:
                     send_state=self.send_state,
                     on_step_completed=_record_cu_step,
                 )
+                if cu_outcome.strict_voice_confirmed:
+                    strict_voice_confirmed = True
+                if cu_outcome.chosen_target:
+                    chosen_target = cu_outcome.chosen_target
+                if cu_outcome.aborted or cu_outcome.handled_by == "error" or cu_outcome.error_code:
+                    reply = cu_outcome.reply
+                    if prior_step_count > 0:
+                        prior_summary = "; ".join(completed_steps[:prior_step_count])
+                        if prior_summary and prior_summary not in reply:
+                            reply = f"{prior_summary}; {reply}"
+                    return replace(
+                        cu_outcome,
+                        reply=reply,
+                        chosen_target=chosen_target,
+                        strict_voice_confirmed=strict_voice_confirmed,
+                    )
+                last_cu_outcome = cu_outcome
+                if len(completed_steps) == prior_step_count and cu_outcome.reply:
+                    completed_steps.append(cu_outcome.reply)
+                    if self._current_command is not None:
+                        self._current_command.completed_steps.append(cu_outcome.reply)
+                continue
             tool_req_payload = self._build_os_tool_payload(
                 f"{cmd_id}-step-{index}",
                 step.tool_name,
@@ -525,16 +594,21 @@ class _WsSession:
                 strict_voice_confirmed=strict_voice_confirmed,
             )
 
-        summary_reply = "; ".join(completed_steps) if completed_steps else outcome.reply
+        if last_cu_outcome is not None and len(outcome.tool_steps) == 1:
+            summary_reply = last_cu_outcome.reply
+        else:
+            summary_reply = "; ".join(completed_steps) if completed_steps else outcome.reply
         if chosen_target and chosen_target not in summary_reply:
             summary_reply = format_chosen_reply_prefix(
                 outcome.language, chosen_target, summary_reply
             )
+        base_outcome = last_cu_outcome or outcome
         return replace(
-            outcome,
+            base_outcome,
             reply=summary_reply,
             chosen_target=chosen_target,
             strict_voice_confirmed=strict_voice_confirmed,
+            tool_steps=outcome.tool_steps,
         )
 
     async def _run_router_safe(
@@ -634,6 +708,11 @@ class _WsSession:
         async def _run() -> None:
             result_payload: dict[str, object]
             try:
+                if len(audio_base64) > _MAX_AUDIO_BASE64_BYTES:
+                    raise SpeechError(
+                        "stt_error",
+                        f"Audio payload exceeded safe limit ({_MAX_AUDIO_BASE64_BYTES} base64 bytes).",
+                    )
                 pcm_bytes = _speech.decode_encoded_pcm16(audio_base64, encoding=encoding)
                 res = await _speech.transcribe_pcm16(
                     pcm_bytes,
@@ -676,6 +755,65 @@ class _WsSession:
         self._transcribe_tasks.add(task)
         task.add_done_callback(self._transcribe_tasks.discard)
 
+    def start_audio_synthesize(self, payload: dict[str, object]) -> None:
+        req_id = str(payload.get("id", ""))
+        text = str(payload.get("text") or "").strip()
+        raw_lang = str(payload.get("language") or "").strip().lower()
+        language = raw_lang if raw_lang in {"en", "ar"} else detect_dominant_language(text, None)
+        force_local = bool(payload.get("force_local_piper", True))
+
+        async def _run() -> None:
+            result_payload: dict[str, object]
+            if not text:
+                result_payload = {
+                    "type": "audio.synthesize_result",
+                    "id": req_id,
+                    "audio_base64": "",
+                    "mime_type": "audio/wav",
+                    "sample_rate": 0,
+                    "channels": 0,
+                    "engine": "none",
+                    "error_code": "tts_error",
+                    "error": "text cannot be empty",
+                }
+            else:
+                audio = await self._try_synthesize_reply(
+                    text,
+                    language=language,
+                    force_local_piper=force_local,
+                )
+                if audio is None:
+                    result_payload = {
+                        "type": "audio.synthesize_result",
+                        "id": req_id,
+                        "audio_base64": "",
+                        "mime_type": "audio/wav",
+                        "sample_rate": 0,
+                        "channels": 0,
+                        "engine": "none",
+                        "error_code": "tts_error",
+                        "error": "Piper TTS synthesis unavailable",
+                    }
+                else:
+                    ipc_audio = audio.to_ipc_payload(req_id, text)
+                    result_payload = {
+                        "type": "audio.synthesize_result",
+                        "id": req_id,
+                        "audio_base64": ipc_audio["audio_base64"],
+                        "mime_type": ipc_audio["mime_type"],
+                        "sample_rate": audio.sample_rate,
+                        "channels": audio.channels,
+                        "engine": audio.engine,
+                        "error_code": None,
+                        "error": None,
+                    }
+            with suppress(WebSocketDisconnect, RuntimeError):
+                await self.send_json(result_payload)
+
+        task = asyncio.create_task(_run())
+        self._transcribe_tasks.add(task)
+        task.add_done_callback(self._transcribe_tasks.discard)
+
     @staticmethod
     def _derive_audit_outcome(outcome: CommandOutcome) -> str:
         if outcome.action == "clarifying_question":
@@ -692,6 +830,21 @@ class _WsSession:
             return "error"
         return "success"
 
+    async def _drain_db_rpc_queue(self) -> None:
+        while True:
+            fn = await self._db_rpc_queue.get()
+            try:
+                result = await asyncio.to_thread(fn)
+                with suppress(WebSocketDisconnect, RuntimeError):
+                    await self.send_json(result)
+            finally:
+                self._db_rpc_queue.task_done()
+
+    def start_db_rpc(self, fn: Callable[[], dict[str, object]]) -> None:
+        self._db_rpc_queue.put_nowait(fn)
+        if self._db_rpc_task is None or self._db_rpc_task.done():
+            self._db_rpc_task = asyncio.create_task(self._drain_db_rpc_queue())
+
     def _record_turn_and_audit(
         self,
         *,
@@ -700,7 +853,7 @@ class _WsSession:
         voiceprint: VoiceprintContext,
         outcome: CommandOutcome,
         had_pending_clarification: bool = False,
-    ) -> None:
+    ) -> bool:
         target_summary = outcome.chosen_target
         if not target_summary and len(outcome.tool_steps) > 1:
             target_summary = "; ".join(
@@ -776,20 +929,20 @@ class _WsSession:
             )
             wrote_session = True
 
-        if wrote_session:
-            self._schedule_proactive_expiry()
+        return wrote_session
 
     def record_security_abort_audit(
         self,
         cmd_id: str,
         reply: str,
         *,
+        reason: str = "host_abort",
         in_flight: _InFlightCommand | None = None,
     ) -> None:
         self._memory.set_pending_clarification(
             None, idle_timeout_seconds=self._session_timeout_seconds
         )
-        self._schedule_proactive_expiry()
+        clean_reason = reason.strip() or "host_abort"
         vp = (
             in_flight.voiceprint
             if in_flight is not None
@@ -800,10 +953,15 @@ class _WsSession:
             if in_flight is not None and in_flight.command_text
             else "[security.abort]"
         )
-        action_summary = (
+        steps_summary = (
             "; ".join(in_flight.completed_steps)
             if in_flight is not None and in_flight.completed_steps
-            else None
+            else ""
+        )
+        action_summary = (
+            f"reason={clean_reason}; {steps_summary}"
+            if steps_summary
+            else f"reason={clean_reason}"
         )
         effective_cmd_id = (
             cmd_id
@@ -822,6 +980,7 @@ class _WsSession:
             action_summary=action_summary,
             outcome="aborted",
             reply_text=reply,
+            error_code=clean_reason,
         )
 
     def get_session_status_payload(self) -> dict[str, object]:
@@ -926,19 +1085,23 @@ class _WsSession:
         is_follow_up: bool | None = None,
     ) -> CommandOutcome:
         active_turns = tuple(
-            self._memory.load_active_session_turns(
-                idle_timeout_seconds=self._session_timeout_seconds
+            await asyncio.to_thread(
+                self._memory.load_active_session_turns,
+                idle_timeout_seconds=self._session_timeout_seconds,
             )
         )
         if is_follow_up is False:
-            self._memory.set_pending_clarification(
-                None, idle_timeout_seconds=self._session_timeout_seconds
+            await asyncio.to_thread(
+                self._memory.set_pending_clarification,
+                None,
+                idle_timeout_seconds=self._session_timeout_seconds,
             )
             self._schedule_proactive_expiry()
             pending_clarification = None
         else:
-            pending_clarification = self._memory.get_active_clarification(
-                idle_timeout_seconds=self._session_timeout_seconds
+            pending_clarification = await asyncio.to_thread(
+                self._memory.get_active_clarification,
+                idle_timeout_seconds=self._session_timeout_seconds,
             )
         outcome = await self._run_router_safe(
             command_text,
@@ -957,13 +1120,16 @@ class _WsSession:
             command_text=command_text,
             pending_clarification=pending_clarification,
         )
-        self._record_turn_and_audit(
+        wrote_session = await asyncio.to_thread(
+            self._record_turn_and_audit,
             cmd_id=cmd_id,
             command_text=audit_command_text or command_text,
             voiceprint=voiceprint.with_strict_upgrade(outcome.strict_voice_confirmed),
             outcome=outcome,
             had_pending_clarification=pending_clarification is not None,
         )
+        if wrote_session:
+            self._schedule_proactive_expiry()
         return outcome
 
     async def _execute_command(self, item: _TextCommandPayload) -> None:
@@ -1039,6 +1205,34 @@ class _WsSession:
         )
         try:
             await self.send_state("listening", transcript="", detail="Transcribing...")
+            if len(request.audio_base64) > _MAX_AUDIO_BASE64_BYTES:
+                err_lang = detect_dominant_language("", None)
+                err = SpeechError(
+                    "stt_error",
+                    f"Audio payload exceeded safe limit ({_MAX_AUDIO_BASE64_BYTES} base64 bytes).",
+                )
+                outcome = CommandOutcome(
+                    handled_by="error",
+                    action="stt_error",
+                    language=err_lang,
+                    reply=err.owner_message(err_lang),
+                    aborted=False,
+                    error_code=err.code,
+                    transcript="",
+                )
+                wrote_session = await asyncio.to_thread(
+                    self._record_turn_and_audit,
+                    cmd_id=request.cmd_id,
+                    command_text="[audio_payload_too_large]",
+                    voiceprint=request.voiceprint,
+                    outcome=outcome,
+                )
+                if wrote_session:
+                    self._schedule_proactive_expiry()
+                await self._finalize_audio_command(
+                    request.cmd_id, "", outcome, force_local_piper=True
+                )
+                return
             try:
                 transcript_res = await _speech.transcribe_encoded_audio(
                     request.audio_base64,
@@ -1050,21 +1244,25 @@ class _WsSession:
             except asyncio.CancelledError:
                 raise
             except SpeechError as err:
+                err_lang = request.language if getattr(request, "language", None) in {"en", "ar"} else "en"
                 outcome = CommandOutcome(
                     handled_by="error",
                     action="stt_error",
-                    language="en",
-                    reply=err.owner_message("en"),
+                    language=err_lang,
+                    reply=err.owner_message(err_lang),
                     aborted=False,
                     error_code=err.code,
                     transcript="",
                 )
-                self._record_turn_and_audit(
+                wrote_session = await asyncio.to_thread(
+                    self._record_turn_and_audit,
                     cmd_id=request.cmd_id,
                     command_text="[audio_stt_error]",
                     voiceprint=request.voiceprint,
                     outcome=outcome,
                 )
+                if wrote_session:
+                    self._schedule_proactive_expiry()
                 await self._finalize_audio_command(
                     request.cmd_id, "", outcome, force_local_piper=True
                 )
@@ -1160,45 +1358,66 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 session.start_audio_transcribe(payload)
                 continue
 
+            if msg_type == "audio.synthesize":
+                session.start_audio_synthesize(payload)
+                continue
+
             if msg_type == "os.tool_response":
                 session.resolve_tool_response(payload)
                 continue
 
             if msg_type == "session.status":
-                await session.send_json(session.get_session_status_payload())
+                session.start_db_rpc(session.get_session_status_payload)
                 continue
 
             if msg_type == "audit.query":
-                await session.send_json(session.query_audit_payload(payload))
+                session.start_db_rpc(
+                    lambda p=payload: session.query_audit_payload(p)
+                )
                 continue
 
             if msg_type == "audit.purge":
-                await session.send_json(session.purge_audit_payload(payload))
+                session.start_db_rpc(
+                    lambda p=payload: session.purge_audit_payload(p)
+                )
                 continue
 
             if msg_type == "audit.append":
-                await session.send_json(session.append_audit_payload(payload))
+                session.start_db_rpc(
+                    lambda p=payload: session.append_audit_payload(p)
+                )
                 continue
 
             if msg_type == "security.abort":
                 in_flight = session.current_command
                 await session.cancel_active_task()
                 cmd_id = str(payload.get("id", ""))
+                abort_reason = str(payload.get("reason") or "host_abort").strip() or "host_abort"
+                abort_lang = (
+                    detect_dominant_language(in_flight.command_text, None)
+                    if in_flight is not None and in_flight.command_text
+                    else "en"
+                )
                 await session.send_state("standby", detail="Aborted")
                 abort_outcome = (
                     _router.abort_outcome()
-                    if hasattr(_router, "abort_outcome")
+                    if hasattr(_router, "abort_outcome") and abort_lang == "en"
                     else CommandOutcome(
                         handled_by="fast_path",
                         action="abort",
-                        language="en",
-                        reply="Stopped.",
+                        language=abort_lang,
+                        reply="تم الإيقاف." if abort_lang == "ar" else "Stopped.",
                         aborted=True,
                     )
                 )
-                session.record_security_abort_audit(
-                    cmd_id, abort_outcome.reply, in_flight=in_flight
+                await asyncio.to_thread(
+                    session.record_security_abort_audit,
+                    cmd_id,
+                    abort_outcome.reply,
+                    reason=abort_reason,
+                    in_flight=in_flight,
                 )
+                session._schedule_proactive_expiry()
                 await session.send_json(abort_outcome.to_ipc_payload(cmd_id))
     except WebSocketDisconnect:
         return
@@ -1215,6 +1434,7 @@ def run_server(host: str = "127.0.0.1", port: int = 0) -> None:
 
     config = uvicorn.Config(app, host=host, port=actual_port, log_level="warning")
     server = uvicorn.Server(config)
+    _start_parent_watchdog(server)
 
     print(json.dumps({"event": "ready", "port": actual_port}), flush=True)
     try:

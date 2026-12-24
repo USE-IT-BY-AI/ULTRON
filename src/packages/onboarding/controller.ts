@@ -146,6 +146,18 @@ export function createOnboardingController(
           voiceprintGateway.getVoiceprintStatus(),
         ]);
 
+      const errors: string[] = [];
+      if (tccRes.status === "rejected") {
+        errors.push(`TCC check failed: ${String(tccRes.reason)}`);
+      }
+      if (onboardingRes.status === "rejected") {
+        errors.push(
+          `Onboarding settings failed: ${String(onboardingRes.reason)}`
+        );
+      }
+      if (shortcutsRes.status === "rejected") {
+        errors.push(`Shortcuts check failed: ${String(shortcutsRes.reason)}`);
+      }
       return emit({
         busy: false,
         tcc:
@@ -163,6 +175,7 @@ export function createOnboardingController(
         voiceprint:
           vpRes.status === "fulfilled" ? vpRes.value : DEFAULT_VOICEPRINT,
         voiceprintUnavailable: vpRes.status === "rejected",
+        errorMessage: errors.length > 0 ? errors.join(" | ") : null,
       });
     },
 
@@ -187,14 +200,16 @@ export function createOnboardingController(
     },
 
     async refreshTcc() {
-      const tcc = await onboardingClient.getTccDiagnostics();
-      return emit({
-        tcc,
-        statusMessage: tcc.all_granted
-          ? "All 6 macOS 15 TCC permissions are granted."
-          : "Refreshed macOS 15 TCC diagnostics.",
-        errorMessage: null,
+      await runAction(async () => {
+        const tcc = await onboardingClient.getTccDiagnostics();
+        return {
+          tcc,
+          statusMessage: tcc.all_granted
+            ? "All 6 macOS 15 TCC permissions are granted."
+            : "Refreshed macOS 15 TCC diagnostics.",
+        };
       });
+      return state;
     },
 
     async requestTccPermission(pane) {
@@ -232,12 +247,14 @@ export function createOnboardingController(
     },
 
     async refreshShortcuts() {
-      const shortcuts = await onboardingClient.getShortcutsPackStatus();
-      return emit({
-        shortcuts,
-        statusMessage: `Shortcuts Pack verified: ${shortcuts.installed_count}/${shortcuts.total_count} installed.`,
-        errorMessage: null,
+      await runAction(async () => {
+        const shortcuts = await onboardingClient.getShortcutsPackStatus();
+        return {
+          shortcuts,
+          statusMessage: `Shortcuts Pack verified: ${shortcuts.installed_count}/${shortcuts.total_count} installed.`,
+        };
       });
+      return state;
     },
 
     async installMissingShortcuts() {

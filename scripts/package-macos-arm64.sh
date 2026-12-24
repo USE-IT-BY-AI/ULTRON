@@ -13,10 +13,12 @@ PYTHON_ARCHIVE=""
 VOICES_DIR=""
 MODELS_DIR=""
 DOWNLOAD_VOICES=0
+DOWNLOAD_MODELS=0
 SKIP_TAURI_BUILD=0
 APP_PATH=""
 OUTPUT_DMG=""
 REQUIRE_VOICES=0
+REQUIRE_MODELS=0
 REQUIRE_NOTARIZED=0
 MAX_DMG_MIB=300
 IDENTITY="${APPLE_SIGNING_IDENTITY:--}"
@@ -31,12 +33,14 @@ Options:
   --voices-dir <dir>      Copy starter EN/AR Piper voices from local dir
   --download-voices       Download missing starter EN/AR Piper voices
   --models-dir <dir>      Optional directory of GPL-clean ONNX standby/voiceprint models
+  --download-models       Download missing standby ONNX models (silero_vad_16k_op15.onnx, voxceleb_CAM++.onnx)
   --skip-tauri-build      Reuse an existing built ULTRON.app (requires --app-path or default target dir)
   --app-path <path>       Override path to ULTRON.app
   --output-dmg <path>     Output path for compressed .dmg
   --identity <identity>   Developer ID identity (defaults to $APPLE_SIGNING_IDENTITY or '-' ad-hoc)
   --require-voices        Fail verification if starter Piper voices are missing
-  --require-notarized     Fail verification unless notarized & stapled
+  --require-models        Fail verification if standby ONNX models are missing
+  --require-notarized     Fail verification unless notarized & stapled (and TAURI_UPDATER_PUBKEY is set)
   --max-dmg-mib <int>     Max compressed DMG size in MiB (default: 300)
 EOF
 }
@@ -48,11 +52,13 @@ while [[ $# -gt 0 ]]; do
     --voices-dir) VOICES_DIR="$2"; shift 2 ;;
     --download-voices) DOWNLOAD_VOICES=1; shift ;;
     --models-dir) MODELS_DIR="$2"; shift 2 ;;
+    --download-models) DOWNLOAD_MODELS=1; shift ;;
     --skip-tauri-build) SKIP_TAURI_BUILD=1; shift ;;
     --app-path) APP_PATH="$2"; shift 2 ;;
     --output-dmg) OUTPUT_DMG="$2"; shift 2 ;;
     --identity) IDENTITY="$2"; shift 2 ;;
     --require-voices) REQUIRE_VOICES=1; shift ;;
+    --require-models) REQUIRE_MODELS=1; shift ;;
     --require-notarized) REQUIRE_NOTARIZED=1; shift ;;
     --max-dmg-mib) MAX_DMG_MIB="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -62,6 +68,11 @@ done
 
 if [[ "$(uname -m)" != "arm64" ]]; then
   echo "Error: Apple Silicon (arm64) host required for aarch64-apple-darwin packaging." >&2
+  exit 1
+fi
+
+if [[ "${REQUIRE_NOTARIZED}" -eq 1 && -z "${TAURI_UPDATER_PUBKEY:-}" ]]; then
+  echo "Error: TAURI_UPDATER_PUBKEY is required when --require-notarized is enabled." >&2
   exit 1
 fi
 
@@ -123,6 +134,9 @@ fi
 if [[ -n "${MODELS_DIR}" ]]; then
   STAGE_ARGS+=(--models-dir "${MODELS_DIR}")
 fi
+if [[ "${DOWNLOAD_MODELS}" -eq 1 ]]; then
+  STAGE_ARGS+=(--download-models)
+fi
 "${SCRIPT_DIR}/prepare-bundled-python.sh" "${STAGE_ARGS[@]}"
 
 # 2. Normalize bundled Shortcuts Pack into Contents/Resources/shortcuts if Tauri placed it under _up_/.
@@ -165,7 +179,7 @@ if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
   UPDATER_NAME="ULTRON_${APP_VERSION}_aarch64.app.tar.gz"
   UPDATER_TARBALL="${OUT_DIR}/${UPDATER_NAME}"
   echo "Creating signed updater tarball at ${UPDATER_TARBALL} (version ${APP_VERSION})..."
-  /usr/bin/tar -czf "${UPDATER_TARBALL}" -C "$(dirname "${APP_PATH}")" "$(basename "${APP_PATH}")"
+  COPYFILE_DISABLE=1 /usr/bin/tar -czf "${UPDATER_TARBALL}" -C "$(dirname "${APP_PATH}")" "$(basename "${APP_PATH}")"
   (cd "${REPO_ROOT}" && npx tauri signer sign --app-version "${APP_VERSION}" "${UPDATER_TARBALL}")
   RELEASE_BASE_URL="${ULTRON_RELEASE_BASE_URL:-https://github.com/USE-IT-BY-AI/ULTRON/releases/download/v${APP_VERSION}}"
   python3 - "${OUT_DIR}/latest.json" "${APP_VERSION}" "${RELEASE_BASE_URL}/${UPDATER_NAME}" "${UPDATER_TARBALL}.sig" <<'PYEOF'
@@ -192,6 +206,9 @@ fi
 VERIFY_ARGS=(--app "${APP_PATH}" --dmg "${OUTPUT_DMG}" --max-dmg-mib "${MAX_DMG_MIB}")
 if [[ "${REQUIRE_VOICES}" -eq 1 ]]; then
   VERIFY_ARGS+=(--require-voices)
+fi
+if [[ "${REQUIRE_MODELS}" -eq 1 ]]; then
+  VERIFY_ARGS+=(--require-models)
 fi
 if [[ "${REQUIRE_NOTARIZED}" -eq 1 ]]; then
   VERIFY_ARGS+=(--require-notarized)

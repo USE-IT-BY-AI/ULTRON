@@ -933,4 +933,40 @@ export async function runSettingsTests(): Promise<void> {
     "os_tools",
     "controller loads scrubbed preview"
   );
+
+  // Batch 2: strict custom base_url validation + hydrate error surfacing
+  for (const badUrl of [
+    "https://:bad/v1",
+    "https://user:pass@example.com/v1",
+    "http://169.254.169.254/latest/meta-data",
+    "http://[fd00:ec2::254]/v1",
+    "http://metadata.google.internal/v1",
+    "http://0.0.0.0:8080/v1",
+  ]) {
+    const res = validateDualSlots(
+      { provider: "custom", model: "local", base_url: badUrl },
+      { provider: "openai", model: "gpt-4o", base_url: null }
+    );
+    assertEqual(
+      res.valid,
+      false,
+      `should reject disallowed base_url ${badUrl}`
+    );
+  }
+
+  const failingSettingsClient = createSettingsClient(async (command) => {
+    throw new Error(`boom:${command}`);
+  });
+  const failingUpdates = createUpdatesPrivacyController(failingSettingsClient);
+  const failedUpState = await failingUpdates.hydrate();
+  assertTrue(
+    Boolean(failedUpState.errorMessage?.includes("Update status load failed")),
+    "updates controller surfaces hydrate errors"
+  );
+  const failingAudit = createAuditWorkspaceController(failingSettingsClient);
+  const failedAuditState = await failingAudit.hydrate();
+  assertTrue(
+    Boolean(failedAuditState.errorMessage?.includes("Audit Log load failed")),
+    "audit controller surfaces hydrate errors"
+  );
 }

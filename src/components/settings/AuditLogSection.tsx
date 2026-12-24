@@ -31,9 +31,15 @@ export function AuditLogSection({
   const [view, setView] = useState<AuditWorkspaceState>(() =>
     controller.getState()
   );
+  const [confirmPurgeAll, setConfirmPurgeAll] = useState(false);
 
   useEffect(() => {
-    const unsubscribe = controller.subscribe(setView);
+    const unsubscribe = controller.subscribe((next) => {
+      setView(next);
+      if (next.errorMessage) {
+        onFeedback(null, next.errorMessage);
+      }
+    });
     void controller.hydrate();
     return unsubscribe;
   }, [controller]);
@@ -192,18 +198,40 @@ export function AuditLogSection({
               </button>
             </div>
 
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() =>
-                void onBusyAction(async () => {
-                  applyFeedback(await controller.purgeAll());
-                })
-              }
-              className="rounded-lg border border-red-500/40 bg-red-950/40 px-2.5 py-1 text-xs font-medium text-red-200 hover:bg-red-900/50 disabled:opacity-50"
-            >
-              Purge All Logs
-            </button>
+            {confirmPurgeAll ? (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setConfirmPurgeAll(false);
+                    void onBusyAction(async () => {
+                      applyFeedback(await controller.purgeAll());
+                    });
+                  }}
+                  className="rounded-lg border border-red-500/60 bg-red-700 px-2.5 py-1 text-xs font-medium text-white hover:bg-red-600 disabled:opacity-50"
+                >
+                  Confirm Purge All
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setConfirmPurgeAll(false)}
+                  className="rounded-lg border border-zinc-700 bg-zinc-800 px-2 py-1 text-xs text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setConfirmPurgeAll(true)}
+                className="rounded-lg border border-red-500/40 bg-red-950/40 px-2.5 py-1 text-xs font-medium text-red-200 hover:bg-red-900/50 disabled:opacity-50"
+              >
+                Purge All Logs
+              </button>
+            )}
           </div>
 
           <div className="max-h-64 overflow-y-auto rounded-lg border border-zinc-800 bg-zinc-950/70 divide-y divide-zinc-800/80 text-xs">

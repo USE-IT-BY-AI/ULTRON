@@ -416,6 +416,13 @@ pub enum IpcOutbound {
         sample_rate: u32,
         channels: u8,
     },
+    #[serde(rename = "audio.synthesize")]
+    AudioSynthesize {
+        id: String,
+        text: String,
+        language: String,
+        force_local_piper: bool,
+    },
     #[serde(rename = "os.tool_response")]
     OsToolResponse(OsToolResponse),
     #[serde(rename = "security.abort")]
@@ -465,12 +472,32 @@ pub struct AuditErrorPayload {
     pub error: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct AudioSynthesizeResult {
+    pub id: String,
+    #[serde(default)]
+    pub audio_base64: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub sample_rate: u32,
+    #[serde(default)]
+    pub channels: u8,
+    #[serde(default)]
+    pub engine: String,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum IpcInbound {
     ConfigSynced,
     UiStateUpdate(UiStateUpdate),
     AudioReply(AudioReplyPayload),
     AudioTranscribeResult(AudioTranscribeResult),
+    AudioSynthesizeResult(AudioSynthesizeResult),
     OsToolRequest(OsToolRequest),
     CommandResult(CommandResult),
     AuditQueryResult(AuditQueryResultPayload),
@@ -500,6 +527,8 @@ enum TaggedInbound {
     AudioReply(AudioReplyPayload),
     #[serde(rename = "audio.transcribe_result")]
     AudioTranscribeResult(AudioTranscribeResult),
+    #[serde(rename = "audio.synthesize_result")]
+    AudioSynthesizeResult(AudioSynthesizeResult),
     #[serde(rename = "os.tool_request")]
     OsToolRequest(OsToolRequest),
     #[serde(rename = "command.result")]
@@ -707,6 +736,14 @@ impl IpcTransport for TungsteniteIpcTransport {
                                     break;
                                 }
                             }
+                            Ok(TaggedInbound::AudioSynthesizeResult(res)) => {
+                                if inbound_tx
+                                    .send(Ok(Some(IpcInbound::AudioSynthesizeResult(res))))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
                             Ok(TaggedInbound::AuditError { id, error }) => {
                                 if inbound_tx
                                     .send(Ok(Some(IpcInbound::AuditError(AuditErrorPayload {
@@ -795,6 +832,7 @@ mod tests {
                 Some(IpcInbound::ConfigSynced)
                 | Some(IpcInbound::AudioReply(_))
                 | Some(IpcInbound::AudioTranscribeResult(_))
+                | Some(IpcInbound::AudioSynthesizeResult(_))
                 | Some(IpcInbound::OsToolRequest(_))
                 | Some(IpcInbound::AuditQueryResult(_))
                 | Some(IpcInbound::AuditPurgeResult(_))

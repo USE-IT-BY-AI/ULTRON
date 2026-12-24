@@ -429,8 +429,16 @@ impl SidecarProcess for PythonSidecarProcess {
 
         #[cfg(unix)]
         {
+            let pgid_target = format!("-{}", self.child.id());
             let pid = self.child.id().to_string();
-            let _ = Command::new("kill").args(["-TERM", &pid]).status();
+            // Terminate the entire process group first; fall back to direct PID if signaling group fails.
+            let group_ok = Command::new("kill")
+                .args(["-TERM", "--", &pgid_target])
+                .status()
+                .is_ok_and(|s| s.success());
+            if !group_ok {
+                let _ = Command::new("kill").args(["-TERM", &pid]).status();
+            }
             let deadline = Instant::now() + Duration::from_secs(2);
             while Instant::now() < deadline {
                 if matches!(self.child.try_wait(), Ok(Some(_))) {
@@ -438,6 +446,7 @@ impl SidecarProcess for PythonSidecarProcess {
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
+            let _ = Command::new("kill").args(["-KILL", "--", &pgid_target]).status();
         }
 
         kill_and_wait(&mut self.child);
@@ -471,7 +480,13 @@ impl SidecarLauncher for PythonSidecarLauncher {
         let mut cmd = Command::new(&discovered.python_bin);
         cmd.args(["-m", "app.main", "--port", "0"])
             .current_dir(&discovered.sidecar_dir)
-            .env("ULTRON_IPC_TOKEN", token);
+            .env("ULTRON_IPC_TOKEN", token)
+            .env("ULTRON_PARENT_PID", std::process::id().to_string());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         configure_sidecar_python_cmd(
             &mut cmd,
             discovered.python_home.as_deref(),

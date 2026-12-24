@@ -3,7 +3,8 @@ use crate::audio::{
     AudioError, AudioOutputAdapter, NoopAudioOutputAdapter, PostVadAudioBuffer,
 };
 use crate::ipc::{
-    AudioEncoding, AudioReplyPayload, AudioTranscribeResult, CommandResult, IpcCapabilities,
+    AudioEncoding, AudioReplyPayload, AudioSynthesizeResult, AudioTranscribeResult, CommandResult,
+    IpcCapabilities,
     IpcError, IpcInbound, IpcOutbound, IpcReceiver, IpcSender, IpcTransport, OsToolCandidate,
     OsToolRequest, OsToolResponse, OsToolStatus, UiStateUpdate, UltronState,
 };
@@ -200,6 +201,11 @@ pub trait ConfirmationAnnouncer: Send + Sync {
     fn blocks_mic_until_done(&self) -> bool {
         false
     }
+    /// Returns true when the host should prefer local offline Piper TTS over this announcer
+    /// whenever the Python Sidecar is already warm (falling back here if cold/unavailable).
+    fn prefers_piper_tts(&self) -> bool {
+        false
+    }
     /// Waits for the active announcement to finish. Returns `true` if it finished
     /// naturally or `false` if interrupted/cancelled via `stop()`.
     fn wait_until_done(&self) -> bool {
@@ -245,7 +251,18 @@ fn fail_pending_audit(pending_map: &PendingAuditWaiters) {
 type PendingTranscribeWaiters =
     Arc<Mutex<HashMap<String, mpsc::Sender<Result<AudioTranscribeResult, HostError>>>>>;
 
+type PendingSynthesisWaiters =
+    Arc<Mutex<HashMap<String, mpsc::Sender<Result<AudioSynthesizeResult, HostError>>>>>;
+
 fn fail_pending_transcriptions(pending_map: &PendingTranscribeWaiters, err: &HostError) {
+    if let Ok(mut map) = pending_map.lock() {
+        for (_, tx) in map.drain() {
+            let _ = tx.send(Err(err.clone()));
+        }
+    }
+}
+
+fn fail_pending_syntheses(pending_map: &PendingSynthesisWaiters, err: &HostError) {
     if let Ok(mut map) = pending_map.lock() {
         for (_, tx) in map.drain() {
             let _ = tx.send(Err(err.clone()));
@@ -286,6 +303,7 @@ pub struct UltronHost {
     session_sender: Mutex<Option<Arc<dyn IpcSender>>>,
     session_receiver: Mutex<Option<Box<dyn IpcReceiver>>>,
     pending_transcriptions: PendingTranscribeWaiters,
+    pending_syntheses: PendingSynthesisWaiters,
     pending_audit: PendingAuditWaiters,
     hud_gate: Mutex<()>,
     capture_state_gate: Arc<Mutex<()>>,
@@ -366,6 +384,7 @@ impl UltronHost {
             session_sender: Mutex::new(None),
             session_receiver: Mutex::new(None),
             pending_transcriptions: Arc::new(Mutex::new(HashMap::new())),
+            pending_syntheses: Arc::new(Mutex::new(HashMap::new())),
             pending_audit: Arc::new(Mutex::new(HashMap::new())),
             hud_gate: Mutex::new(()),
             capture_state_gate: Arc::new(Mutex::new(())),
@@ -918,7 +937,15 @@ impl UltronHost {
             .map_err(|_| HostError::LockPoisoned)?;
         self.clear_abort_flag()?;
         self.apply_hud_state_update(UiStateUpdate::new(UltronState::Listening, "", detail))?;
-        self.ensure_connected()?;
+        if let Err(err) = self.ensure_connected() {
+            if self.is_aborted() {
+                return Ok(());
+            }
+            return Err(err);
+        }
+        if self.is_aborted() {
+            return Ok(());
+        }
         self.sync_existing_session()
     }
 
@@ -1128,6 +1155,68 @@ impl UltronHost {
         result
     }
 
+    fn has_warm_sidecar_sender(&self) -> bool {
+        self.session_sender
+            .lock()
+            .is_ok_and(|guard| guard.is_some())
+    }
+
+    /// Synthesizes a Confirmation Gate announcement via the warm Sidecar's local offline
+    /// Piper TTS without ever cold-spawning Python. Returns `None` if cold or unavailable.
+    fn synthesize_confirmation_wav(&self, text: &str, language: &str) -> Option<Vec<u8>> {
+        let sender = self.session_sender.lock().ok()?.clone()?;
+        let req_id = format!(
+            "tts-confirm-{}",
+            self.next_command_seq.fetch_add(1, Ordering::SeqCst)
+        );
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut pending = self.pending_syntheses.lock().ok()?;
+            pending.insert(req_id.clone(), tx);
+        }
+        if sender
+            .send(&IpcOutbound::AudioSynthesize {
+                id: req_id.clone(),
+                text: text.to_string(),
+                language: language.to_string(),
+                force_local_piper: true,
+            })
+            .is_err()
+        {
+            if let Ok(mut pending) = self.pending_syntheses.lock() {
+                pending.remove(&req_id);
+            }
+            return None;
+        }
+        let res = match rx.recv_timeout(Duration::from_secs(4)) {
+            Ok(Ok(payload)) => payload,
+            _ => {
+                if let Ok(mut pending) = self.pending_syntheses.lock() {
+                    pending.remove(&req_id);
+                }
+                return None;
+            }
+        };
+        if res.error_code.is_some() || res.audio_base64.trim().is_empty() {
+            return None;
+        }
+        base64::engine::general_purpose::STANDARD
+            .decode(res.audio_base64.trim())
+            .ok()
+    }
+
+    fn format_confirmation_announcement(pending: &PendingConfirmation) -> (String, &'static str) {
+        let has_arabic = pending
+            .action_label
+            .chars()
+            .any(|c| ('\u{0600}'..='\u{06FF}').contains(&c));
+        if has_arabic {
+            (format!("تأكيد الإجراء: {}", pending.action_label), "ar")
+        } else {
+            (format!("Confirm action: {}", pending.action_label), "en")
+        }
+    }
+
     fn present_confirmation_prompt(
         &self,
         transcript: &str,
@@ -1149,6 +1238,53 @@ impl UltronHost {
         if self.is_aborted() {
             return;
         }
+
+        // Prefer local offline Piper TTS when the Sidecar is already warm (ADR-0008),
+        // playing through AudioOutputAdapter so abort/Kill Switch cuts it off immediately.
+        // Fall back to ProcessConfirmationAnnouncer (/usr/bin/say) if cold or unavailable.
+        if self.has_warm_sidecar_sender() && announcer.prefers_piper_tts() {
+            let (prompt_text, lang) = Self::format_confirmation_announcement(pending);
+            if let Some(wav_bytes) = self.synthesize_confirmation_wav(&prompt_text, lang) {
+                if self.is_aborted() {
+                    return;
+                }
+                let waiter_output = self.audio_output.clone();
+                let waiter_engine = self.confirmation_engine();
+                let waiter_capture = self.audio_capture_controller();
+                let waiter_abort = self.abort_signal.clone();
+                let waiter_paused = self.paused.clone();
+                let waiter_capture_gate = self.capture_state_gate.clone();
+                let pending_id = pending.action_id.clone();
+                if std::thread::Builder::new()
+                    .name("ultron-confirm-piper".to_string())
+                    .spawn(move || {
+                        let _ = waiter_output.play_wav(&wav_bytes);
+                        let Ok(_capture_guard) = waiter_capture_gate.lock() else {
+                            return;
+                        };
+                        if waiter_abort.0.lock().is_ok_and(|flag| *flag)
+                            || waiter_paused.load(Ordering::SeqCst)
+                        {
+                            return;
+                        }
+                        if let Some((active, remaining)) =
+                            waiter_engine.active_pending_with_remaining()
+                        {
+                            if active.action_id == pending_id && !remaining.is_zero() {
+                                let _ = waiter_capture.begin_confirmation_window(remaining);
+                            }
+                        }
+                    })
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+            if self.is_aborted() {
+                return;
+            }
+        }
+
         announcer.announce(pending);
         if announcer.blocks_mic_until_done() {
             let waiter_announcer = announcer.clone();
@@ -1634,6 +1770,7 @@ impl UltronHost {
             match msg {
                 IpcInbound::ConfigSynced
                 | IpcInbound::AudioTranscribeResult(_)
+                | IpcInbound::AudioSynthesizeResult(_)
                 | IpcInbound::AuditQueryResult(_)
                 | IpcInbound::AuditPurgeResult(_)
                 | IpcInbound::AuditAppendResult(_)
@@ -1971,6 +2108,12 @@ impl UltronHost {
             let mut sc = self.sidecar.lock().map_err(|_| HostError::LockPoisoned)?;
             let was_running = sc.is_running();
             let endpoint = sc.ensure_started()?;
+            if !was_running && self.is_aborted() {
+                let _ = sc.shutdown();
+                return Err(HostError::Protocol(
+                    "aborted during sidecar startup".to_string(),
+                ));
+            }
             (was_running, endpoint)
         };
 
@@ -1988,14 +2131,28 @@ impl UltronHost {
 
         if needs_connect {
             let (sender, mut receiver) = self.transport.connect(endpoint.port, &endpoint.token)?;
+            if !was_running && self.is_aborted() {
+                if let Ok(mut sc) = self.sidecar.lock() {
+                    let _ = sc.shutdown();
+                }
+                self.clear_session();
+                return Err(HostError::Protocol(
+                    "aborted during sidecar connect".to_string(),
+                ));
+            }
             self.pending_abort_acks.store(0, Ordering::SeqCst);
             fail_pending_transcriptions(
                 &self.pending_transcriptions,
                 &HostError::Protocol("IPC reconnected".to_string()),
             );
+            fail_pending_syntheses(
+                &self.pending_syntheses,
+                &HostError::Protocol("IPC reconnected".to_string()),
+            );
             fail_pending_audit(&self.pending_audit);
             let (session_tx, session_rx) = mpsc::channel();
             let pending_map = self.pending_transcriptions.clone();
+            let pending_synth_map = self.pending_syntheses.clone();
             let pending_audit_map = self.pending_audit.clone();
             let reader = std::thread::Builder::new()
                 .name("ultron-ipc-reader".to_string())
@@ -2003,6 +2160,13 @@ impl UltronHost {
                     match receiver.recv() {
                         Ok(Some(IpcInbound::AudioTranscribeResult(res))) => {
                             if let Ok(mut map) = pending_map.lock() {
+                                if let Some(tx) = map.remove(&res.id) {
+                                    let _ = tx.send(Ok(res));
+                                }
+                            }
+                        }
+                        Ok(Some(IpcInbound::AudioSynthesizeResult(res))) => {
+                            if let Ok(mut map) = pending_synth_map.lock() {
                                 if let Some(tx) = map.remove(&res.id) {
                                     let _ = tx.send(Ok(res));
                                 }
@@ -2048,6 +2212,12 @@ impl UltronHost {
                                     "sidecar closed during transcription".to_string(),
                                 ),
                             );
+                            fail_pending_syntheses(
+                                &pending_synth_map,
+                                &HostError::Protocol(
+                                    "sidecar closed during synthesis".to_string(),
+                                ),
+                            );
                             fail_pending_audit(&pending_audit_map);
                             let _ = session_tx.send(Ok(None));
                             break;
@@ -2055,6 +2225,10 @@ impl UltronHost {
                         Err(err) => {
                             fail_pending_transcriptions(
                                 &pending_map,
+                                &HostError::Ipc(err.clone()),
+                            );
+                            fail_pending_syntheses(
+                                &pending_synth_map,
                                 &HostError::Ipc(err.clone()),
                             );
                             fail_pending_audit(&pending_audit_map);
@@ -2090,6 +2264,10 @@ impl UltronHost {
         self.pending_abort_acks.store(0, Ordering::SeqCst);
         fail_pending_transcriptions(
             &self.pending_transcriptions,
+            &HostError::Protocol("IPC session cleared".to_string()),
+        );
+        fail_pending_syntheses(
+            &self.pending_syntheses,
             &HostError::Protocol("IPC session cleared".to_string()),
         );
         fail_pending_audit(&self.pending_audit);
@@ -2444,6 +2622,7 @@ mod tests {
                 }
                 IpcOutbound::OsToolResponse(_)
                 | IpcOutbound::AudioTranscribe { .. }
+                | IpcOutbound::AudioSynthesize { .. }
                 | IpcOutbound::AuditQuery { .. }
                 | IpcOutbound::AuditPurge { .. }
                 | IpcOutbound::AuditAppend { .. } => {}
@@ -7268,5 +7447,142 @@ mod tests {
                 "ultron-confirm-listen must never reopen mic after abort/pause (test_pause={test_pause})"
             );
         }
+    }
+
+    #[test]
+    fn cold_spawn_abort_shuts_down_sidecar_and_warm_piper_announces_confirmation() {
+        use crate::sidecar::{SidecarLauncher, SidecarProcess};
+        // 1) Cold-spawn abort terminates newly spawned sidecar cleanly.
+        struct AbortDuringSpawnLauncher {
+            abort_fn: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+            spawned: Arc<AtomicBool>,
+            terminated: Arc<AtomicBool>,
+        }
+        struct AbortSpawnProc(Arc<AtomicBool>);
+        impl SidecarProcess for AbortSpawnProc {
+            fn port(&self) -> u16 { 12345 }
+            fn is_running(&mut self) -> bool { !self.0.load(Ordering::SeqCst) }
+            fn terminate(&mut self) -> Result<(), SidecarError> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        impl SidecarLauncher for AbortDuringSpawnLauncher {
+            fn spawn(&self, _token: &str) -> Result<Box<dyn SidecarProcess>, SidecarError> {
+                self.spawned.store(true, Ordering::SeqCst);
+                if let Some(cb) = self.abort_fn.lock().unwrap().take() {
+                    cb();
+                }
+                Ok(Box::new(AbortSpawnProc(self.terminated.clone())))
+            }
+        }
+        struct UnusedT;
+        impl IpcTransport for UnusedT {
+            fn connect(&self, _: u16, _: &str) -> Result<(Arc<dyn IpcSender>, Box<dyn IpcReceiver>), IpcError> {
+                Err(IpcError::Transport("unused".into()))
+            }
+        }
+
+        let spawned = Arc::new(AtomicBool::new(false));
+        let terminated = Arc::new(AtomicBool::new(false));
+        let launcher = Arc::new(AbortDuringSpawnLauncher {
+            abort_fn: Mutex::new(None),
+            spawned: spawned.clone(),
+            terminated: terminated.clone(),
+        });
+        let host = Arc::new(UltronHost::new(
+            SidecarManager::new(launcher.clone(), Arc::new(FakeClock::new())),
+            Arc::new(UnusedT),
+            Arc::new(FakeHudHost::new()),
+        ));
+        let h_abort = host.clone();
+        *launcher.abort_fn.lock().unwrap() = Some(Box::new(move || {
+            let _ = h_abort.abort();
+        }));
+        assert!(host.begin_voice_listening_and_prewarm("Listening").is_ok());
+        assert!(spawned.load(Ordering::SeqCst));
+        assert!(terminated.load(Ordering::SeqCst), "cold-spawned sidecar must terminate on mid-spawn abort");
+
+        // 2) Warm Sidecar Piper TTS announcement plays WAV instead of falling back to announcer.
+        struct PiperPrefAnnouncer(AtomicUsize);
+        impl ConfirmationAnnouncer for PiperPrefAnnouncer {
+            fn prefers_piper_tts(&self) -> bool { true }
+            fn announce(&self, _: &PendingConfirmation) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        struct RecordingAudioOut(AtomicUsize);
+        impl AudioOutputAdapter for RecordingAudioOut {
+            fn play_wav(&self, wav_bytes: &[u8]) -> Result<(), AudioError> {
+                assert_eq!(wav_bytes, b"PIPER_WAV");
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn stop(&self) -> Result<(), AudioError> { Ok(()) }
+        }
+        struct SynthSender(mpsc::Sender<Result<Option<IpcInbound>, IpcError>>);
+        impl IpcSender for SynthSender {
+            fn send(&self, msg: &IpcOutbound) -> Result<(), IpcError> {
+                if let IpcOutbound::AudioSynthesize { id, force_local_piper, .. } = msg {
+                    assert!(*force_local_piper);
+                    let _ = self.0.send(Ok(Some(IpcInbound::AudioSynthesizeResult(
+                        crate::ipc::AudioSynthesizeResult {
+                            id: id.clone(),
+                            audio_base64: base64::engine::general_purpose::STANDARD.encode(b"PIPER_WAV"),
+                            mime_type: "audio/wav".into(),
+                            sample_rate: 22050,
+                            channels: 1,
+                            engine: "piper".into(),
+                            error_code: None,
+                            error: None,
+                        },
+                    ))));
+                }
+                Ok(())
+            }
+        }
+        let (in_tx, in_rx) = mpsc::channel();
+        let synth_sender = Arc::new(SynthSender(in_tx.clone()));
+        let audio_out = Arc::new(RecordingAudioOut(AtomicUsize::new(0)));
+        let fallback_ann = Arc::new(PiperPrefAnnouncer(AtomicUsize::new(0)));
+        let warm_host = Arc::new(
+            UltronHost::new(
+                SidecarManager::new(Arc::new(FakeLauncher::new()), Arc::new(FakeClock::new())),
+                Arc::new(UnusedT),
+                Arc::new(FakeHudHost::new()),
+            )
+            .with_audio_output(audio_out.clone())
+            .with_confirmation_announcer(fallback_ann.clone()),
+        );
+        *warm_host.session_sender.lock().unwrap() = Some(synth_sender);
+        let synth_map = warm_host.pending_syntheses.clone();
+        std::thread::spawn(move || {
+            while let Ok(Ok(Some(IpcInbound::AudioSynthesizeResult(res)))) = in_rx.recv() {
+                if let Ok(mut map) = synth_map.lock() {
+                    if let Some(tx) = map.remove(&res.id) {
+                        let _ = tx.send(Ok(res));
+                    }
+                }
+            }
+        });
+        let pending = PendingConfirmation {
+            action_id: "a-piper".into(),
+            action_label: "Delete file".into(),
+            reason: "Sensitive".into(),
+            category: crate::safety::CategoryLock::FileDeletion,
+            touch_id_required: false,
+            timeout_ms: 5000,
+            prompt_kind: None,
+            confirm_label: None,
+            cancel_label: None,
+        };
+        let ann_dyn: Arc<dyn ConfirmationAnnouncer> = fallback_ann.clone();
+        warm_host.present_confirmation_prompt("delete file", &ann_dyn, &pending);
+        let dl = std::time::Instant::now() + Duration::from_secs(2);
+        while audio_out.0.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(audio_out.0.load(Ordering::SeqCst), 1, "Piper WAV must play via AudioOutputAdapter");
+        assert_eq!(fallback_ann.0.load(Ordering::SeqCst), 0, "fallback /usr/bin/say must not run when Piper succeeds");
     }
 }

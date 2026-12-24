@@ -36,6 +36,7 @@ export interface AuditWorkspaceState {
   readonly filters: AuditFilterDraft;
   readonly page: AuditLogPage;
   readonly canPurgeRange: boolean;
+  readonly errorMessage: string | null;
 }
 
 export interface AuditActionFeedback {
@@ -81,6 +82,7 @@ export function createAuditWorkspaceController(
     },
     page: buildDefaultAuditLogPage(),
     canPurgeRange: false,
+    errorMessage: null,
   };
   const listeners = new Set<(next: AuditWorkspaceState) => void>();
 
@@ -115,18 +117,28 @@ export function createAuditWorkspaceController(
     },
 
     async hydrate() {
-      const [memory, page] = await Promise.all([
-        client
-          .getMemorySettings()
-          .catch(() => buildDefaultMemorySettingsSnapshot()),
-        client
-          .queryAuditLogs({ limit: 100 })
-          .catch(() => buildDefaultAuditLogPage()),
+      const [memRes, pageRes] = await Promise.allSettled([
+        client.getMemorySettings(),
+        client.queryAuditLogs({ limit: 100 }),
       ]);
+      const errors: string[] = [];
+      if (memRes.status === "rejected") {
+        errors.push(`Memory settings load failed: ${String(memRes.reason)}`);
+      }
+      if (pageRes.status === "rejected") {
+        errors.push(`Audit Log load failed: ${String(pageRes.reason)}`);
+      }
       return emit({
         ...state,
-        memory,
-        page,
+        memory:
+          memRes.status === "fulfilled"
+            ? memRes.value
+            : buildDefaultMemorySettingsSnapshot(),
+        page:
+          pageRes.status === "fulfilled"
+            ? pageRes.value
+            : buildDefaultAuditLogPage(),
+        errorMessage: errors.length > 0 ? errors.join(" | ") : null,
       });
     },
 

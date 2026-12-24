@@ -145,12 +145,16 @@ if [[ -n "${APP_PATH}" ]]; then
 
   if [[ "${IDENTITY}" != "-" ]]; then
     TMP_ZIP="$(mktemp -u "${TMPDIR:-/tmp}/ultron-notary-XXXXXX").zip"
+    trap 'rm -f "${TMP_ZIP:-}"' EXIT
     echo "Archiving ${APP_PATH} for notarization..."
     /usr/bin/ditto -c -k --keepParent "${APP_PATH}" "${TMP_ZIP}"
     notarize_and_staple "${TMP_ZIP}" "${APP_PATH}"
     rm -f "${TMP_ZIP}"
+    trap - EXIT
     echo "Checking Gatekeeper assessment on ${APP_PATH}..."
-    /usr/sbin/spctl --assess --type execute -vvv "${APP_PATH}" || true
+    if /usr/bin/xcrun stapler validate "${APP_PATH}" >/dev/null 2>&1; then
+      /usr/sbin/spctl --assess --type execute -vvv "${APP_PATH}"
+    fi
   fi
 fi
 

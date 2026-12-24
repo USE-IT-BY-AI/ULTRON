@@ -111,9 +111,13 @@ export function SettingsWindow() {
       update: createDefaultUpdateStatusSnapshot(),
       privacy: createDefaultPrivacySettingsSnapshot(),
       previewReport: null,
+      errorMessage: null,
     })
   );
   const [enrolling, setEnrolling] = useState(false);
+  const [confirmRemoveProvider, setConfirmRemoveProvider] =
+    useState<ApiKeyProviderId | null>(null);
+  const [confirmResetVoiceprint, setConfirmResetVoiceprint] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -149,6 +153,7 @@ export function SettingsWindow() {
       requestAnimationFrame(() => scrollToSection(requestedInitial));
     }
 
+    let active = true;
     let unlisten: (() => void) | undefined;
     void listen<string>("settings:navigate", (event) => {
       if (event.payload === "audit-log" || event.payload === "updates") {
@@ -156,13 +161,18 @@ export function SettingsWindow() {
       }
     })
       .then((fn) => {
-        unlisten = fn;
+        if (!active) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       })
       .catch(() => {
         // Ignore in non-Tauri browser preview contexts
       });
 
     return () => {
+      active = false;
       if (unlisten) {
         unlisten();
       }
@@ -175,29 +185,67 @@ export function SettingsWindow() {
       try {
         const [
           loaded,
-          loadedVp,
-          loadedSafety,
-          loadedTcc,
-          loadedShortcuts,
+          vpRes,
+          safetyRes,
+          tccRes,
+          shortcutsRes,
           loadedUpdatesPrivacy,
         ] = await Promise.all([
           client.getSettings(),
-          client
-            .getVoiceprintStatus()
-            .catch(() => createDefaultVoiceprintSnapshot()),
-          client
-            .getSafetySettings()
-            .catch(() => createDefaultSafetySettingsSnapshot()),
-          onboardingClient
-            .getTccDiagnostics()
-            .catch(() => createDefaultTccDiagnostics()),
-          onboardingClient
-            .getShortcutsPackStatus()
-            .catch(() => createDefaultShortcutsPackStatus()),
+          Promise.resolve()
+            .then(() => client.getVoiceprintStatus())
+            .then(
+              (value) => ({ ok: true as const, value }),
+              (reason: unknown) => ({ ok: false as const, reason })
+            ),
+          Promise.resolve()
+            .then(() => client.getSafetySettings())
+            .then(
+              (value) => ({ ok: true as const, value }),
+              (reason: unknown) => ({ ok: false as const, reason })
+            ),
+          Promise.resolve()
+            .then(() => onboardingClient.getTccDiagnostics())
+            .then(
+              (value) => ({ ok: true as const, value }),
+              (reason: unknown) => ({ ok: false as const, reason })
+            ),
+          Promise.resolve()
+            .then(() => onboardingClient.getShortcutsPackStatus())
+            .then(
+              (value) => ({ ok: true as const, value }),
+              (reason: unknown) => ({ ok: false as const, reason })
+            ),
           updatesController.hydrate(),
         ]);
         if (!active) {
           return;
+        }
+        const loadErrors: string[] = [];
+        const loadedVp = vpRes.ok
+          ? vpRes.value
+          : (loadErrors.push(`Voiceprint load failed: ${String(vpRes.reason)}`),
+            createDefaultVoiceprintSnapshot());
+        const loadedSafety = safetyRes.ok
+          ? safetyRes.value
+          : (loadErrors.push(
+              `Safety settings load failed: ${String(safetyRes.reason)}`
+            ),
+            createDefaultSafetySettingsSnapshot());
+        const loadedTcc = tccRes.ok
+          ? tccRes.value
+          : (loadErrors.push(
+              `TCC diagnostics load failed: ${String(tccRes.reason)}`
+            ),
+            createDefaultTccDiagnostics());
+        const loadedShortcuts = shortcutsRes.ok
+          ? shortcutsRes.value
+          : (loadErrors.push(
+              `Shortcuts status load failed: ${String(shortcutsRes.reason)}`
+            ),
+            createDefaultShortcutsPackStatus());
+        if (loadedUpdatesPrivacy.errorMessage) {
+          loadErrors.push(loadedUpdatesPrivacy.errorMessage);
         }
         setSnapshot(loaded);
         setFastSlot(loaded.fast_router);
@@ -214,6 +262,9 @@ export function SettingsWindow() {
         setTcc(loadedTcc);
         setShortcuts(loadedShortcuts);
         setUpdatesPrivacy(loadedUpdatesPrivacy);
+        if (loadErrors.length > 0) {
+          setErrorMessage(loadErrors.join(" | "));
+        }
         if (pendingSectionRef.current) {
           const target = pendingSectionRef.current;
           pendingSectionRef.current = null;
@@ -702,14 +753,38 @@ export function SettingsWindow() {
                       {configured ? "Update" : "Save"}
                     </button>
                     {configured ? (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void handleRemoveKey(provider.id)}
-                        className="shrink-0 rounded-lg border border-red-500/40 bg-red-950/40 px-2.5 py-1.5 text-xs font-medium text-red-200 hover:bg-red-900/50 disabled:opacity-40"
-                      >
-                        Remove
-                      </button>
+                      confirmRemoveProvider === provider.id ? (
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => {
+                              setConfirmRemoveProvider(null);
+                              void handleRemoveKey(provider.id);
+                            }}
+                            className="rounded-lg border border-red-500/60 bg-red-700 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-red-600 disabled:opacity-40"
+                          >
+                            Confirm Remove
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => setConfirmRemoveProvider(null)}
+                            className="rounded-lg border border-zinc-700 bg-zinc-800 px-2 py-1.5 text-xs text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setConfirmRemoveProvider(provider.id)}
+                          className="shrink-0 rounded-lg border border-red-500/40 bg-red-950/40 px-2.5 py-1.5 text-xs font-medium text-red-200 hover:bg-red-900/50 disabled:opacity-40"
+                        >
+                          Remove
+                        </button>
+                      )
                     ) : null}
                   </div>
                 </div>
@@ -847,14 +922,38 @@ export function SettingsWindow() {
               ) : null}
 
               {voiceprint.status === "enrolled" ? (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleClearVoiceprint()}
-                  className="rounded-lg border border-red-500/40 bg-red-950/40 px-3 py-1.5 text-xs font-medium text-red-200 hover:bg-red-900/50 disabled:opacity-50"
-                >
-                  Reset Voiceprint
-                </button>
+                confirmResetVoiceprint ? (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setConfirmResetVoiceprint(false);
+                        void handleClearVoiceprint();
+                      }}
+                      className="rounded-lg border border-red-500/60 bg-red-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-600 disabled:opacity-50"
+                    >
+                      Confirm Reset
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setConfirmResetVoiceprint(false)}
+                      className="rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setConfirmResetVoiceprint(true)}
+                    className="rounded-lg border border-red-500/40 bg-red-950/40 px-3 py-1.5 text-xs font-medium text-red-200 hover:bg-red-900/50 disabled:opacity-50"
+                  >
+                    Reset Voiceprint
+                  </button>
+                )
               ) : null}
             </div>
           </div>

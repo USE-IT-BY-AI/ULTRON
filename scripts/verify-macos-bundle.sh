@@ -10,7 +10,10 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 APP_PATH=""
 DMG_PATH=""
+APP_ENTITLEMENTS="${REPO_ROOT}/src-tauri/entitlements.plist"
+SIDECAR_ENTITLEMENTS="${REPO_ROOT}/src-tauri/sidecar.entitlements"
 REQUIRE_VOICES=0
+REQUIRE_MODELS=0
 REQUIRE_NOTARIZED=0
 MAX_DMG_MIB=300
 MIN_DMG_MIB=0
@@ -20,12 +23,15 @@ usage() {
 Usage: scripts/verify-macos-bundle.sh --app <ULTRON.app> [options]
 
 Options:
-  --app <path>            Path to ULTRON.app bundle (required)
-  --dmg <path>            Optional path to ULTRON.dmg
-  --require-voices        Fail if starter EN/AR Piper voice models are not bundled
-  --require-notarized     Fail unless stapler validate and spctl --assess succeed
-  --max-dmg-mib <int>     Maximum allowed compressed DMG size in MiB (default: 300)
-  --min-dmg-mib <int>     Optional minimum expected DMG size in MiB (default: 0)
+  --app <path>                   Path to ULTRON.app bundle (required)
+  --dmg <path>                   Optional path to ULTRON.dmg
+  --entitlements <plist>         Main app entitlements plist to verify
+  --sidecar-entitlements <plist> Bundled Python helper entitlements plist to verify
+  --require-voices               Fail if starter EN/AR Piper voice models are not bundled
+  --require-models               Fail if standby ONNX models (silero_vad_16k_op15.onnx, voxceleb_CAM++.onnx) are missing
+  --require-notarized            Fail unless stapler validate and spctl --assess succeed
+  --max-dmg-mib <int>            Maximum allowed compressed DMG size in MiB (default: 300)
+  --min-dmg-mib <int>            Optional minimum expected DMG size in MiB (default: 0)
 EOF
 }
 
@@ -33,7 +39,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --app) APP_PATH="$2"; shift 2 ;;
     --dmg) DMG_PATH="$2"; shift 2 ;;
+    --entitlements) APP_ENTITLEMENTS="$2"; shift 2 ;;
+    --sidecar-entitlements) SIDECAR_ENTITLEMENTS="$2"; shift 2 ;;
     --require-voices) REQUIRE_VOICES=1; shift ;;
+    --require-models) REQUIRE_MODELS=1; shift ;;
     --require-notarized) REQUIRE_NOTARIZED=1; shift ;;
     --max-dmg-mib) MAX_DMG_MIB="$2"; shift 2 ;;
     --min-dmg-mib) MIN_DMG_MIB="$2"; shift 2 ;;
@@ -104,8 +113,8 @@ else
   done
 fi
 
-# 2. Entitlements plist validation.
-for plist in "${REPO_ROOT}/src-tauri/entitlements.plist" "${REPO_ROOT}/src-tauri/sidecar.entitlements"; do
+# 2. Entitlements plist validation (honor custom --entitlements / --sidecar-entitlements).
+for plist in "${APP_ENTITLEMENTS}" "${SIDECAR_ENTITLEMENTS}"; do
   if [[ ! -f "${plist}" ]]; then
     fail "Missing entitlements file ${plist}"
     continue
@@ -128,11 +137,12 @@ done
 
 # 3. Verify ZERO Mach-O binaries inside Contents/Resources/.
 if [[ -d "${CONTENTS}/Resources" ]]; then
-  STRAY_MACHO="$(find "${CONTENTS}/Resources" -type f | while IFS= read -r f; do
+  STRAY_MACHO=""
+  while IFS= read -r -d '' f; do
     if file -b "${f}" | grep -q "Mach-O"; then
-      echo "${f}"
+      STRAY_MACHO+="${f}"$'\n'
     fi
-  done)"
+  done < <(find "${CONTENTS}/Resources" -type f -print0)
   if [[ -n "${STRAY_MACHO}" ]]; then
     fail "Mach-O binary found inside Contents/Resources/ (must live in Helpers/ or Frameworks/):\n${STRAY_MACHO}"
   else
@@ -218,6 +228,22 @@ else
   warn "Starter Piper voices not staged in ${VOICES_DIR} (pass --require-voices for release)"
 fi
 
+# 7b. Verify standby ONNX models (silero_vad_16k_op15.onnx, voxceleb_CAM++.onnx).
+MODELS_DIR="${CONTENTS}/Resources/models"
+MISSING_MODELS=0
+for model in silero_vad_16k_op15.onnx voxceleb_CAM++.onnx; do
+  if [[ ! -f "${MODELS_DIR}/${model}" ]]; then
+    MISSING_MODELS=1
+  fi
+done
+if [[ "${MISSING_MODELS}" -eq 0 ]]; then
+  pass "Standby ONNX models (silero_vad_16k_op15.onnx, voxceleb_CAM++.onnx) bundled"
+elif [[ "${REQUIRE_MODELS}" -eq 1 ]]; then
+  fail "Missing standby ONNX models in ${MODELS_DIR}"
+else
+  warn "Standby ONNX models not staged in ${MODELS_DIR} (pass --require-models for release)"
+fi
+
 # 8. Verify code signature and signed entitlements.
 if /usr/bin/codesign --verify --deep --strict --verbose=1 "${APP_PATH}" >/dev/null 2>&1; then
   pass "codesign --verify --deep --strict passed for ${APP_PATH}"
@@ -230,20 +256,33 @@ check_signed_entitlements() {
   local label="$2"
   local ents
   ents="$(/usr/bin/codesign -d --entitlements - --xml "${target}" 2>/dev/null || true)"
-  if echo "${ents}" | grep -q "com.apple.security.cs.allow-unsigned-executable-memory"; then
-    pass "Signed ${label} entitlements include allow-unsigned-executable-memory"
+  local check_out
+  if check_out="$(python3 - "${ents}" <<'PYEOF'
+import plistlib, sys
+raw = sys.argv[1].encode("utf-8")
+try:
+    data = plistlib.loads(raw) if raw.strip() else {}
+except Exception as exc:
+    print(f"parse_error:{exc}")
+    sys.exit(2)
+allow_mem = data.get("com.apple.security.cs.allow-unsigned-executable-memory") is True
+get_task = data.get("com.apple.security.get-task-allow") is True
+disable_lv = data.get("com.apple.security.cs.disable-library-validation") is True
+print(f"{int(allow_mem)} {int(get_task)} {int(disable_lv)}")
+PYEOF
+)"; then
+    read -r allow_mem get_task disable_lv <<< "${check_out}"
+    [[ "${allow_mem}" == "1" ]] \
+      && pass "Signed ${label} entitlements include allow-unsigned-executable-memory=true" \
+      || fail "Signed ${label} entitlements missing allow-unsigned-executable-memory=true"
+    [[ "${get_task}" == "0" ]] \
+      && pass "Signed ${label} entitlements exclude get-task-allow=true" \
+      || fail "Signed ${label} entitlements must not set get-task-allow=true"
+    [[ "${disable_lv}" == "0" ]] \
+      && pass "Signed ${label} entitlements exclude disable-library-validation=true" \
+      || fail "Signed ${label} entitlements must not set disable-library-validation=true"
   else
-    fail "Signed ${label} entitlements missing allow-unsigned-executable-memory"
-  fi
-  if echo "${ents}" | grep -q "get-task-allow"; then
-    fail "Signed ${label} entitlements must not include get-task-allow"
-  else
-    pass "Signed ${label} entitlements exclude get-task-allow"
-  fi
-  if echo "${ents}" | grep -q "disable-library-validation"; then
-    fail "Signed ${label} entitlements must not include disable-library-validation"
-  else
-    pass "Signed ${label} entitlements exclude disable-library-validation"
+    fail "Failed to parse signed ${label} entitlements XML: ${check_out}"
   fi
 }
 

@@ -201,7 +201,7 @@ fn cached_locale_with_probe(
     slot.get_or_init(probe).as_deref()
 }
 
-fn active_system_language_code() -> Option<&'static str> {
+pub(crate) fn active_system_language_code() -> Option<&'static str> {
     static CACHED_LOCALE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     CACHED_LOCALE
         .get_or_init(detect_system_language_code)

@@ -281,11 +281,50 @@ export function validateSlot(slot: LlmSlotConfig): SlotValidationResult {
       };
     }
 
-    const match = /^https?:\/\/([^/?#]+)/i.exec(baseUrl);
-    if (!match || !match[1]) {
+    let parsed: URL;
+    try {
+      parsed = new URL(baseUrl);
+    } catch {
       return {
         valid: false,
         error: "Base URL must be a valid http:// or https:// URL.",
+        normalized: null,
+      };
+    }
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      !parsed.hostname
+    ) {
+      return {
+        valid: false,
+        error: "Base URL must be a valid http:// or https:// URL.",
+        normalized: null,
+      };
+    }
+    if (parsed.username || parsed.password) {
+      return {
+        valid: false,
+        error: "Base URL must not embed credentials (user:pass@host).",
+        normalized: null,
+      };
+    }
+    const cleanHost = parsed.hostname
+      .replace(/^\[|\]$/g, "")
+      .replace(/\.$/, "")
+      .toLowerCase();
+    const isBlockedHost =
+      cleanHost === "169.254.169.254" ||
+      cleanHost.startsWith("169.254.") ||
+      cleanHost === "fd00:ec2::254" ||
+      cleanHost.startsWith("fe80:") ||
+      cleanHost === "0.0.0.0" ||
+      cleanHost === "::" ||
+      cleanHost === "metadata.google.internal" ||
+      cleanHost === "metadata.goog";
+    if (isBlockedHost) {
+      return {
+        valid: false,
+        error: "Base URL targets a disallowed metadata or link-local address.",
         normalized: null,
       };
     }

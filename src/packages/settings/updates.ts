@@ -25,6 +25,7 @@ export interface UpdatesPrivacyState {
   readonly update: UpdateStatusSnapshot;
   readonly privacy: PrivacySettingsSnapshot;
   readonly previewReport: ScrubbedCrashReport | null;
+  readonly errorMessage: string | null;
 }
 
 export interface UpdatesPrivacyFeedback {
@@ -74,6 +75,7 @@ export function createUpdatesPrivacyController(
     update: buildDefaultUpdateStatusSnapshot(),
     privacy: buildDefaultPrivacySettingsSnapshot(),
     previewReport: null,
+    errorMessage: null,
   };
 
   const setState = (
@@ -89,15 +91,30 @@ export function createUpdatesPrivacyController(
     },
 
     async hydrate() {
-      const [update, privacy] = await Promise.all([
-        client
-          .getUpdateStatus()
-          .catch(() => buildDefaultUpdateStatusSnapshot()),
-        client
-          .getPrivacySettings()
-          .catch(() => buildDefaultPrivacySettingsSnapshot()),
+      const [updateRes, privacyRes] = await Promise.allSettled([
+        client.getUpdateStatus(),
+        client.getPrivacySettings(),
       ]);
-      return setState({ update, privacy });
+      const errors: string[] = [];
+      if (updateRes.status === "rejected") {
+        errors.push(`Update status load failed: ${String(updateRes.reason)}`);
+      }
+      if (privacyRes.status === "rejected") {
+        errors.push(
+          `Privacy settings load failed: ${String(privacyRes.reason)}`
+        );
+      }
+      return setState({
+        update:
+          updateRes.status === "fulfilled"
+            ? updateRes.value
+            : buildDefaultUpdateStatusSnapshot(),
+        privacy:
+          privacyRes.status === "fulfilled"
+            ? privacyRes.value
+            : buildDefaultPrivacySettingsSnapshot(),
+        errorMessage: errors.length > 0 ? errors.join(" | ") : null,
+      });
     },
 
     async checkForUpdates() {

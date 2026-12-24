@@ -22,6 +22,7 @@ MODELS_DIR=""
 PYTHON_ARCHIVE=""
 FROM_VENV=""
 DOWNLOAD_VOICES=0
+DOWNLOAD_MODELS=0
 AS_FRAMEWORK=0
 
 usage() {
@@ -37,22 +38,32 @@ Options:
   --download-voices       Download missing starter EN/AR voices via download_piper_voices.py
   --models-dest <dir>     Destination for GPL-clean standby/voiceprint ONNX models (e.g. Contents/Resources/models)
   --models-dir <dir>      Source directory containing local GPL-clean ONNX models
+  --download-models       Download missing standby ONNX models via download_standby_models.py
   --python-archive <file> Local python-build-standalone .tar.gz archive (optional PBS_SHA256 verification)
   --from-venv <dir>       Stage from an existing local Apple Silicon uv venv + its base PBS Python
 EOF
 }
 
+require_opt_arg() {
+  if [[ "$2" -lt 2 ]]; then
+    echo "Error: option $1 requires a value." >&2
+    usage >&2
+    exit 2
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --dest) DEST="$2"; shift 2 ;;
-    --sidecar-dest) SIDECAR_DEST="$2"; shift 2 ;;
-    --voices-dest) VOICES_DEST="$2"; shift 2 ;;
-    --voices-dir) VOICES_DIR="$2"; shift 2 ;;
+    --dest) require_opt_arg "$1" "$#"; DEST="$2"; shift 2 ;;
+    --sidecar-dest) require_opt_arg "$1" "$#"; SIDECAR_DEST="$2"; shift 2 ;;
+    --voices-dest) require_opt_arg "$1" "$#"; VOICES_DEST="$2"; shift 2 ;;
+    --voices-dir) require_opt_arg "$1" "$#"; VOICES_DIR="$2"; shift 2 ;;
     --download-voices) DOWNLOAD_VOICES=1; shift ;;
-    --models-dest) MODELS_DEST="$2"; shift 2 ;;
-    --models-dir) MODELS_DIR="$2"; shift 2 ;;
-    --python-archive) PYTHON_ARCHIVE="$2"; shift 2 ;;
-    --from-venv) FROM_VENV="$2"; shift 2 ;;
+    --models-dest) require_opt_arg "$1" "$#"; MODELS_DEST="$2"; shift 2 ;;
+    --models-dir) require_opt_arg "$1" "$#"; MODELS_DIR="$2"; shift 2 ;;
+    --download-models) DOWNLOAD_MODELS=1; shift ;;
+    --python-archive) require_opt_arg "$1" "$#"; PYTHON_ARCHIVE="$2"; shift 2 ;;
+    --from-venv) require_opt_arg "$1" "$#"; FROM_VENV="$2"; shift 2 ;;
     --framework) AS_FRAMEWORK=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -63,6 +74,22 @@ if [[ -z "${DEST}" ]]; then
   echo "Error: --dest is required." >&2
   usage >&2
   exit 2
+fi
+
+check_safe_rm_dir() {
+  local flag="$1"
+  local raw="$2"
+  local norm="${raw%/}"
+  local home_norm="${HOME%/}"
+  if [[ -z "${norm}" || "${norm}" == "${home_norm}" || "${norm}" == "." || "${norm}" == ".." || "${norm}" == *".."* || "${#norm}" -lt 8 ]]; then
+    echo "Error: refusing unsafe ${flag} path '${raw}'." >&2
+    exit 2
+  fi
+}
+
+check_safe_rm_dir "--dest" "${DEST}"
+if [[ -n "${SIDECAR_DEST}" ]]; then
+  check_safe_rm_dir "--sidecar-dest" "${SIDECAR_DEST}"
 fi
 
 if [[ "$(uname -m)" != "arm64" ]]; then
@@ -127,8 +154,9 @@ else
     PBS_PY="${DEST}/bin/python3"
   fi
   echo "Installing pinned sidecar dependencies into bundled runtime (via uv pip)..."
-  uv pip install --python "${PBS_PY}" --no-compile --no-deps --no-cache \
-    -r <(uv export --directory "${REPO_ROOT}/sidecar" --no-dev --no-emit-project --frozen --format requirements-txt)
+  EXPORTED_REQS="${TMP_DIR}/requirements.txt"
+  uv export --directory "${REPO_ROOT}/sidecar" --no-dev --no-emit-project --frozen --format requirements-txt > "${EXPORTED_REQS}"
+  uv pip install --python "${PBS_PY}" --no-compile --no-deps --no-cache -r "${EXPORTED_REQS}"
 fi
 
 echo "Pruning bundled Python runtime per docs/research/python-piper-bundling.md..."
@@ -163,7 +191,21 @@ rm -rf \
   "${SITE_PKGS}/pluggy" \
   "${SITE_PKGS}/iniconfig" \
   "${SITE_PKGS}/ruff" \
-  "${SITE_PKGS}/ruff-"*.dist-info
+  "${SITE_PKGS}/ruff-"*.dist-info \
+  "${SITE_PKGS}/boto3" \
+  "${SITE_PKGS}/boto3-"*.dist-info \
+  "${SITE_PKGS}/botocore" \
+  "${SITE_PKGS}/botocore-"*.dist-info \
+  "${SITE_PKGS}/tokenizers" \
+  "${SITE_PKGS}/tokenizers-"*.dist-info \
+  "${SITE_PKGS}/huggingface_hub" \
+  "${SITE_PKGS}/huggingface_hub-"*.dist-info \
+  "${SITE_PKGS}/hf_xet" \
+  "${SITE_PKGS}/hf_xet-"*.dist-info \
+  "${SITE_PKGS}/s3transfer" \
+  "${SITE_PKGS}/s3transfer-"*.dist-info \
+  "${SITE_PKGS}/jmespath" \
+  "${SITE_PKGS}/jmespath-"*.dist-info
 
 # Remove unused non-EN/AR Piper language assets (~24.3 MB uncompressed savings).
 for piper_dir in "${SITE_PKGS}/piper_tts" "${SITE_PKGS}/piper"; do
@@ -292,14 +334,20 @@ if [[ -n "${VOICES_DEST}" ]]; then
   fi
 fi
 
-# Stage GPL-clean standby / voiceprint ONNX models if provided.
-if [[ -n "${MODELS_DEST}" && -n "${MODELS_DIR}" && -d "${MODELS_DIR}" ]]; then
-  mkdir -p "${MODELS_DEST}"
-  for model in silero_vad_16k_op15.onnx silero_vad.onnx speech_embedding.onnx ultron_wakeword.onnx voxceleb_CAM++.onnx voxceleb_campplus.onnx; do
-    if [[ -f "${MODELS_DIR}/${model}" ]]; then
-      cp -f "${MODELS_DIR}/${model}" "${MODELS_DEST}/"
-    fi
-  done
+# Stage GPL-clean standby / voiceprint ONNX models if provided or requested.
+if [[ -n "${MODELS_DEST}" ]]; then
+  if [[ -n "${MODELS_DIR}" && -d "${MODELS_DIR}" ]]; then
+    mkdir -p "${MODELS_DEST}"
+    for model in silero_vad_16k_op15.onnx silero_vad.onnx speech_embedding.onnx ultron_wakeword.onnx voxceleb_CAM++.onnx voxceleb_campplus.onnx; do
+      if [[ -f "${MODELS_DIR}/${model}" ]]; then
+        cp -f "${MODELS_DIR}/${model}" "${MODELS_DEST}/"
+      fi
+    done
+  fi
+  if [[ "${DOWNLOAD_MODELS}" -eq 1 ]]; then
+    mkdir -p "${MODELS_DEST}"
+    python3 "${REPO_ROOT}/sidecar/scripts/download_standby_models.py" --dest "${MODELS_DEST}"
+  fi
 fi
 
 echo "Bundled Python size: $(du -sh "${DEST}" | awk '{print $1}')"

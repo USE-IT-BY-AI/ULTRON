@@ -113,6 +113,31 @@ def _is_trash_mailbox_name(mailbox: str) -> bool:
     )
 
 
+_STATUS_QUERY_VALUES = frozenset(
+    {"status", "list", "get", "check", "read", "info", "state", "query"}
+)
+
+
+def _has_mutation_value_or_enabled(arguments: dict[str, object]) -> bool:
+    if isinstance(arguments.get("enabled"), bool):
+        return True
+    raw_val = arguments.get("value")
+    if raw_val is None:
+        return False
+    if isinstance(raw_val, bool):
+        return True
+    return bool(str(raw_val).strip())
+
+
+def _is_status_query_value(arguments: dict[str, object]) -> bool:
+    if isinstance(arguments.get("enabled"), bool):
+        return False
+    raw_val = arguments.get("value")
+    if raw_val is None:
+        return False
+    return str(raw_val).strip().lower() in _STATUS_QUERY_VALUES
+
+
 @dataclass(frozen=True)
 class ToolDefinition:
     name: str
@@ -176,6 +201,17 @@ class ToolDefinition:
                     if str(arguments.get(k) or "").strip()
                 ]
                 if not dest_vals or any(_is_trash_mailbox_name(v) for v in dest_vals):
+                    return False
+            if self.name == "set_system_setting":
+                if op in {"low_power_mode", "get_low_power_mode", "set_low_power_mode"}:
+                    if _has_mutation_value_or_enabled(arguments) and not _is_status_query_value(
+                        arguments
+                    ):
+                        return False
+                    return True
+                if op in {"wifi", "wi-fi", "bluetooth", "vpn"}:
+                    return _is_status_query_value(arguments)
+                if op == "airdrop":
                     return False
             if op in self.require_distinct_output_ops or op in self.forbid_same_output_ops:
                 in_p = str(
@@ -510,7 +546,6 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                 "caffeinate_stop",
                 "battery",
                 "battery_status",
-                "get_low_power_mode",
                 "dark_mode",
                 "brightness",
                 "night_shift",

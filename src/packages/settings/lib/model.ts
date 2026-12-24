@@ -281,11 +281,69 @@ export function validateSlot(slot: LlmSlotConfig): SlotValidationResult {
       };
     }
 
-    const match = /^https?:\/\/([^/?#]+)/i.exec(baseUrl);
-    if (!match || !match[1]) {
+    let parsed: URL;
+    try {
+      parsed = new URL(baseUrl);
+    } catch {
       return {
         valid: false,
         error: "Base URL must be a valid http:// or https:// URL.",
+        normalized: null,
+      };
+    }
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      !parsed.hostname
+    ) {
+      return {
+        valid: false,
+        error: "Base URL must be a valid http:// or https:// URL.",
+        normalized: null,
+      };
+    }
+    if (parsed.username || parsed.password) {
+      return {
+        valid: false,
+        error: "Base URL must not embed credentials (user:pass@host).",
+        normalized: null,
+      };
+    }
+    const cleanHost = parsed.hostname
+      .replace(/^\[|\]$/g, "")
+      .replace(/\.$/, "")
+      .toLowerCase();
+    const isBlockedIpv6LinkLocal = /^fe[89ab][0-9a-f]:/.test(cleanHost);
+    const isBlockedMetadataIpv6 = /^fd00:0*ec2:(?::|0+:)*0*254$/.test(
+      cleanHost
+    );
+    const mappedIpv4Match = cleanHost.match(/^::ffff:([0-9a-f]+):([0-9a-f]+)$/);
+    const isBlockedMappedIpv4 = mappedIpv4Match
+      ? (() => {
+          const hi = Number.parseInt(mappedIpv4Match[1], 16);
+          const lo = Number.parseInt(mappedIpv4Match[2], 16);
+          const o1 = (hi >> 8) & 0xff;
+          const o2 = hi & 0xff;
+          return (
+            (o1 === 169 && o2 === 254) || (o1 === 0 && o2 === 0 && lo === 0)
+          );
+        })()
+      : cleanHost.startsWith("::ffff:169.254.") ||
+        cleanHost === "::ffff:0.0.0.0";
+    const isBlockedHost =
+      cleanHost === "169.254.169.254" ||
+      cleanHost.startsWith("169.254.") ||
+      cleanHost === "fd00:ec2::254" ||
+      isBlockedMetadataIpv6 ||
+      isBlockedIpv6LinkLocal ||
+      isBlockedMappedIpv4 ||
+      cleanHost === "0.0.0.0" ||
+      cleanHost === "::" ||
+      cleanHost === "metadata.google.internal" ||
+      cleanHost === "metadata.goog";
+    if (isBlockedHost) {
+      return {
+        valid: false,
+        error: "Base URL targets a disallowed metadata or link-local address.",
         normalized: null,
       };
     }

@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
   tccStatusLabel,
   type ShortcutsPackStatus,
@@ -5,6 +6,16 @@ import {
   type TccSettingsPane,
   type TccStatus,
 } from "../../packages/onboarding/index.ts";
+
+function defaultUiLocale(): "en" | "ar" {
+  if (
+    typeof navigator !== "undefined" &&
+    navigator.language?.toLowerCase().startsWith("ar")
+  ) {
+    return "ar";
+  }
+  return "en";
+}
 
 function statusBadgeClass(status: TccStatus): string {
   switch (status) {
@@ -37,6 +48,7 @@ export function TccDiagnosticsPanel({
   onRequest,
   onOpenPane,
 }: TccDiagnosticsPanelProps) {
+  const [lang, setLang] = useState<"en" | "ar">(defaultUiLocale);
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -49,14 +61,23 @@ export function TccDiagnosticsPanel({
             spawning the Python Sidecar.
           </p>
         </div>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={onRefresh}
-          className="rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-50"
-        >
-          Re-check Permissions
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setLang((prev) => (prev === "en" ? "ar" : "en"))}
+            className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800"
+          >
+            {lang === "en" ? "العربية" : "EN"}
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onRefresh}
+            className="rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-50"
+          >
+            Re-check Permissions
+          </button>
+        </div>
       </div>
 
       {tcc.input_monitoring_restart_required ? (
@@ -102,7 +123,15 @@ export function TccDiagnosticsPanel({
                   ) : null}
                 </div>
                 <p className="text-[11px] text-zinc-400">{perm.summary}</p>
-                <p className="text-[11px] text-zinc-300">{perm.guidance_en}</p>
+                <p
+                  dir={lang === "ar" ? "rtl" : "ltr"}
+                  lang={lang}
+                  className="text-[11px] text-zinc-300"
+                >
+                  {lang === "ar" && perm.guidance_ar
+                    ? perm.guidance_ar
+                    : perm.guidance_en}
+                </p>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -191,6 +220,7 @@ export function ShortcutsPackPanel({
   onInstallMissing,
   onReinstallOne,
 }: ShortcutsPackPanelProps) {
+  const [lang, setLang] = useState<"en" | "ar">(defaultUiLocale);
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -206,6 +236,13 @@ export function ShortcutsPackPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setLang((prev) => (prev === "en" ? "ar" : "en"))}
+            className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800"
+          >
+            {lang === "en" ? "العربية" : "EN"}
+          </button>
           <button
             type="button"
             disabled={busy}
@@ -265,7 +302,15 @@ export function ShortcutsPackPanel({
                   </span>
                 </div>
               </div>
-              <p className="text-[11px] text-zinc-400">{item.description_en}</p>
+              <p
+                dir={lang === "ar" ? "rtl" : "ltr"}
+                lang={lang}
+                className="text-[11px] text-zinc-400"
+              >
+                {lang === "ar" && item.description_ar
+                  ? item.description_ar
+                  : item.description_en}
+              </p>
             </div>
 
             <div className="flex items-center justify-between text-[10px] text-zinc-500">

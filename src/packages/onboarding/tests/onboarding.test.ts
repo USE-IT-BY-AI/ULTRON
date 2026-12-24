@@ -560,4 +560,28 @@ export async function runOnboardingTests(): Promise<void> {
     degraded.voiceprintUnavailable,
     "marks voiceprintUnavailable without crashing wizard hydrate"
   );
+
+  // Hydrate / refreshTcc / refreshShortcuts surface IPC failures instead of throwing unhandled rejections.
+  const failingOnboarding = createOnboardingClient(async (command) => {
+    throw new Error(`IPC failed: ${command}`);
+  });
+  const errController = createOnboardingController(
+    failingOnboarding,
+    vpGateway
+  );
+  const errHydrated = await errController.hydrate();
+  assertTrue(
+    Boolean(errHydrated.errorMessage?.includes("TCC check failed")),
+    "hydrate surfaces TCC/onboarding/shortcuts failures"
+  );
+  const errTcc = await errController.refreshTcc();
+  assertTrue(
+    Boolean(errTcc.errorMessage?.includes("get_tcc_diagnostics")),
+    "refreshTcc captures IPC error cleanly"
+  );
+  const errShortcuts = await errController.refreshShortcuts();
+  assertTrue(
+    Boolean(errShortcuts.errorMessage?.includes("get_shortcuts_pack_status")),
+    "refreshShortcuts captures IPC error cleanly"
+  );
 }

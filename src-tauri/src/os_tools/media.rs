@@ -681,7 +681,8 @@ mod media_priv {
         let (png_bytes, _) = capture_sck_png_bytes().map_err(|err| {
             if ax_tree::is_screen_recording_reauth_error(err.code, &err.message) {
                 crate::settings::tcc::record_screen_recording_reauth_required();
-                OsToolError::PermissionDenied(ax_tree::screen_recording_reauth_message(false))
+                let ar = crate::safety::confirmation::active_system_language_code() == Some("ar");
+                OsToolError::PermissionDenied(ax_tree::screen_recording_reauth_message(ar))
             } else {
                 OsToolError::Execution(err.message)
             }

@@ -88,22 +88,38 @@ export function OnboardingWizard() {
   const [byokBusy, setByokBusy] = useState(false);
   const [byokFeedback, setByokFeedback] = useState<string | null>(null);
   const [byokError, setByokError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   useEffect(() => {
-    const unsubscribe = controller.subscribe(setView);
+    let active = true;
+    const unsubscribe = controller.subscribe((next) => {
+      if (active) {
+        setView(next);
+      }
+    });
     void controller.hydrate();
     void settingsClient
       .getSettings()
       .then((loaded) => {
+        if (!active) {
+          return;
+        }
         setSnapshot(loaded);
         setFastSlot(loaded.fast_router);
         setVisionSlot(loaded.vision_computer_use);
         setSttDraft(loaded.stt);
       })
-      .catch(() => {
-        // Leave defaults editable if settings fail to load in preview mode.
+      .catch((err) => {
+        if (active) {
+          setLoadError(
+            err instanceof Error ? err.message : "Failed to load BYOK settings."
+          );
+        }
       });
-    return unsubscribe;
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, [controller, settingsClient]);
 
   useEffect(() => {
@@ -125,7 +141,7 @@ export function OnboardingWizard() {
   const isFirst = activeIndex <= 0;
   const isLast = activeIndex >= ONBOARDING_STEPS.length - 1;
 
-  const saveByokDrafts = async (): Promise<boolean> => {
+  const saveByokDrafts = async (manageBusy = true): Promise<boolean> => {
     const slotCheck = validateDualSlots(fastSlot, visionSlot);
     if (!slotCheck.valid) {
       setByokError(slotCheck.error ?? "Invalid LLM slot configuration.");
@@ -136,7 +152,9 @@ export function OnboardingWizard() {
       setByokError(speechCheck.error ?? "Invalid STT configuration.");
       return false;
     }
-    setByokBusy(true);
+    if (manageBusy) {
+      setByokBusy(true);
+    }
     setByokError(null);
     try {
       const updatedSlots = await settingsClient.updateSlots(
@@ -157,7 +175,9 @@ export function OnboardingWizard() {
       setByokError(err instanceof Error ? err.message : String(err));
       return false;
     } finally {
-      setByokBusy(false);
+      if (manageBusy) {
+        setByokBusy(false);
+      }
     }
   };
 
@@ -196,19 +216,16 @@ export function OnboardingWizard() {
         setKeyDrafts((prev) => ({ ...prev, [provider]: "" }));
       }
       setSnapshot(currentSnapshot);
+      const saved = await saveByokDrafts(false);
+      if (!saved) {
+        return;
+      }
+      await controller.validateCredentials();
     } catch (err) {
       setByokError(err instanceof Error ? err.message : String(err));
-      setByokBusy(false);
-      return;
     } finally {
       setByokBusy(false);
     }
-
-    const saved = await saveByokDrafts();
-    if (!saved) {
-      return;
-    }
-    await controller.validateCredentials();
   };
 
   const nextPhraseIndex = Math.min(
@@ -257,15 +274,28 @@ export function OnboardingWizard() {
           </nav>
         </header>
 
-        {view.errorMessage || byokError ? (
-          <div className="rounded-lg border border-red-500/40 bg-red-950/50 px-3 py-2 text-xs text-red-200">
-            {byokError ?? view.errorMessage}
+        {loadError ||
+        (view.currentStep === "byok" && byokError) ||
+        view.errorMessage ? (
+          <div
+            role="alert"
+            className="rounded-lg border border-red-500/40 bg-red-950/50 px-3 py-2 text-xs text-red-200"
+          >
+            {loadError ||
+              (view.currentStep === "byok" && byokError
+                ? byokError
+                : view.errorMessage)}
           </div>
         ) : null}
 
-        {view.statusMessage || byokFeedback ? (
-          <div className="rounded-lg border border-emerald-500/40 bg-emerald-950/40 px-3 py-2 text-xs text-emerald-200">
-            {byokFeedback ?? view.statusMessage}
+        {(view.currentStep === "byok" && byokFeedback) || view.statusMessage ? (
+          <div
+            role="status"
+            className="rounded-lg border border-emerald-500/40 bg-emerald-950/40 px-3 py-2 text-xs text-emerald-200"
+          >
+            {view.currentStep === "byok" && byokFeedback
+              ? byokFeedback
+              : view.statusMessage}
           </div>
         ) : null}
 

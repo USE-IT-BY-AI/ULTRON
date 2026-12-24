@@ -173,6 +173,49 @@ def test_elevenlabs_voice_id_is_url_encoded(monkeypatch: pytest.MonkeyPatch) -> 
     assert "/text-to-speech/21m00Tcm4TlvDq8ikWAM?output_format=pcm_22050" in captured_urls[1]
 
 
+def test_memory_store_closes_sqlite_connections_and_blocks_disallowed_urls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+    from app.speech.http_utils import is_valid_http_url
+
+    closed_count = 0
+    real_connect = sqlite3.connect
+
+    class _TrackingConn(sqlite3.Connection):
+        def close(self) -> None:
+            nonlocal closed_count
+            closed_count += 1
+            super().close()
+
+    def tracking_connect(*args, **kwargs):
+        kwargs["factory"] = _TrackingConn
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", tracking_connect)
+    store = MemoryStore(db_path=tmp_path / "close_check.db")
+    store.append_session_turn(
+        cmd_id="c1",
+        command_text="hi",
+        reply_text="hello",
+        idle_timeout_seconds=300,
+    )
+    assert closed_count >= 2
+
+    # URL validation rejects userinfo, metadata IPs, and link-local/unspecified addresses.
+    for bad_url in (
+        "https://user:pass@example.com/v1",
+        "http://169.254.169.254/latest/meta-data",
+        "http://[fd00:ec2::254]/v1",
+        "http://0.0.0.0:8080/v1",
+        "http://metadata.google.internal/v1",
+        "https://:bad/v1",
+    ):
+        assert is_valid_http_url(bad_url) is False, f"should reject {bad_url}"
+    assert is_valid_http_url("http://127.0.0.1:11434/v1") is True
+    assert is_valid_http_url("https://api.openai.com/v1") is True
+
+
 def test_pending_clarification_expires_after_followup_window_while_retaining_session_turns(
     tmp_path: Path,
 ) -> None:

@@ -891,8 +891,9 @@ mod imp {
         let bundle_id = front_app.bundleIdentifier().map(|s| s.to_string());
         if let Some(ref bid) = bundle_id {
             if is_password_manager_bundle(bid) {
+                let ar = crate::safety::confirmation::active_system_language_code() == Some("ar");
                 return Err(OsToolError::PermissionDenied(
-                    password_manager_blocked_message(bid, false),
+                    password_manager_blocked_message(bid, ar),
                 ));
             }
         }

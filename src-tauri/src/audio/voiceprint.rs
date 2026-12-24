@@ -6,7 +6,7 @@ use ort::value::Tensor;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -412,6 +412,7 @@ pub struct LazyVoiceprintVerifier {
     loaded: Mutex<Option<Box<dyn VoiceprintEmbedder>>>,
     load_count: AtomicUsize,
     unload_count: AtomicUsize,
+    epoch: AtomicU64,
 }
 
 impl LazyVoiceprintVerifier {
@@ -421,7 +422,12 @@ impl LazyVoiceprintVerifier {
             loaded: Mutex::new(None),
             load_count: AtomicUsize::new(0),
             unload_count: AtomicUsize::new(0),
+            epoch: AtomicU64::new(0),
         }
+    }
+
+    pub fn load_epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -460,8 +466,18 @@ impl LazyVoiceprintVerifier {
         Ok(())
     }
 
+    pub fn ensure_loaded_if_epoch(&self, expected_epoch: u64) -> Result<(), AudioError> {
+        let mut guard = self.loaded.lock().map_err(|_| AudioError::LockPoisoned)?;
+        if self.epoch.load(Ordering::SeqCst) != expected_epoch {
+            return Ok(());
+        }
+        let _ = self.ensure_loaded_locked(&mut guard)?;
+        Ok(())
+    }
+
     pub fn unload(&self) {
         if let Ok(mut guard) = self.loaded.lock() {
+            self.epoch.fetch_add(1, Ordering::SeqCst);
             if guard.take().is_some() {
                 self.unload_count.fetch_add(1, Ordering::SeqCst);
             }
@@ -547,8 +563,16 @@ impl VoiceprintGate {
         self.verifier.is_loaded()
     }
 
+    pub fn load_epoch(&self) -> u64 {
+        self.verifier.load_epoch()
+    }
+
     pub fn prepare_on_wake_word(&self) -> Result<(), AudioError> {
         self.verifier.ensure_loaded()
+    }
+
+    pub fn prepare_on_wake_word_if_epoch(&self, expected_epoch: u64) -> Result<(), AudioError> {
+        self.verifier.ensure_loaded_if_epoch(expected_epoch)
     }
 
     pub fn release_on_standby(&self) {
@@ -829,5 +853,21 @@ mod tests {
         assert!((gate.snapshot().strict_threshold - 0.65).abs() < 1e-5);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn stale_prewarm_epoch_skips_loading_after_unload() {
+        let factory = Arc::new(CountingFactory::new(unit_vec(0, 1, 0.0)));
+        let verifier = LazyVoiceprintVerifier::new(factory);
+        let stale_epoch = verifier.load_epoch();
+        verifier.unload();
+        assert_ne!(verifier.load_epoch(), stale_epoch);
+        verifier.ensure_loaded_if_epoch(stale_epoch).unwrap();
+        assert!(!verifier.is_loaded());
+        assert_eq!(verifier.load_count(), 0);
+        let current_epoch = verifier.load_epoch();
+        verifier.ensure_loaded_if_epoch(current_epoch).unwrap();
+        assert!(verifier.is_loaded());
+        assert_eq!(verifier.load_count(), 1);
     }
 }

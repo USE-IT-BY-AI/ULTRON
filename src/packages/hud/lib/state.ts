@@ -11,6 +11,7 @@ export interface ConfirmationPromptPayload {
   prompt_kind?: string;
   confirm_label?: string;
   cancel_label?: string;
+  confirm_hotkey?: string;
 }
 
 export interface HudViewState {

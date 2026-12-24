@@ -407,8 +407,16 @@ impl VoicePipeline {
             machine,
             move |event| match event {
                 StandbyAudioEvent::WakeWordDetected { .. } => {
-                    let _ = event_voiceprint.prepare_on_wake_word();
+                    // Dispatch capture & parallel Sidecar prewarm immediately; load WeSpeaker CAM++
+                    // off the real-time audio worker thread so VAD draining never stalls.
                     enqueue_capture_start(&event_host, &event_tx, CommandTrigger::WakeWord);
+                    let vp = event_voiceprint.clone();
+                    let epoch = vp.load_epoch();
+                    let _ = std::thread::Builder::new()
+                        .name("ultron-campp-prewarm".to_string())
+                        .spawn(move || {
+                            let _ = vp.prepare_on_wake_word_if_epoch(epoch);
+                        });
                 }
                 StandbyAudioEvent::PushToTalkStarted => {
                     enqueue_capture_start(&event_host, &event_tx, CommandTrigger::PushToTalk);
@@ -953,6 +961,7 @@ mod tests {
                 IpcOutbound::CommandExecute { .. }
                 | IpcOutbound::OsToolResponse(_)
                 | IpcOutbound::AudioTranscribe { .. }
+                | IpcOutbound::AudioSynthesize { .. }
                 | IpcOutbound::AuditQuery { .. }
                 | IpcOutbound::AuditPurge { .. } => {}
             }

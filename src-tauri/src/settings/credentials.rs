@@ -112,19 +112,54 @@ impl CredentialProbeClient for CurlCredentialProbeClient {
             buf
         });
 
-        let mut stdout_buf = Vec::new();
-        if let Some(out) = child.stdout.take() {
-            let _ = out.take(16 * 1024).read_to_end(&mut stdout_buf);
+        // Read stdout in bounded chunks: retain up to 16 KiB head for snippet and a small tail
+        // for "\n%{http_code}", continuously draining remaining bytes into a fixed stack buffer
+        // so large /models responses never trigger SIGPIPE or lose the trailing HTTP status code.
+        const HEAD_CAP: usize = 16 * 1024;
+        const TAIL_CAP: usize = 64;
+        let mut head_buf = Vec::new();
+        let mut tail_buf = Vec::new();
+        let mut total_read = 0usize;
+        if let Some(mut out) = child.stdout.take() {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match out.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        total_read = total_read.saturating_add(n);
+                        if head_buf.len() < HEAD_CAP {
+                            let take = (HEAD_CAP - head_buf.len()).min(n);
+                            head_buf.extend_from_slice(&chunk[..take]);
+                        }
+                        if n >= TAIL_CAP {
+                            tail_buf.clear();
+                            tail_buf.extend_from_slice(&chunk[n - TAIL_CAP..n]);
+                        } else {
+                            let overflow = (tail_buf.len() + n).saturating_sub(TAIL_CAP);
+                            if overflow > 0 {
+                                tail_buf.drain(0..overflow);
+                            }
+                            tail_buf.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
         }
         let stderr_buf = stderr_handle.join().unwrap_or_default();
         let status = child
             .wait()
             .map_err(|e| format!("curl probe wait failed: {e}"))?;
 
-        let raw = String::from_utf8_lossy(&stdout_buf);
-        let (body, code_str) = match raw.rsplit_once('\n') {
-            Some((b, c)) => (b, c.trim()),
-            None => ("", raw.trim()),
+        let tail_raw = String::from_utf8_lossy(&tail_buf);
+        let code_str = match tail_raw.rsplit_once('\n') {
+            Some((_, c)) => c.trim(),
+            None => tail_raw.trim(),
+        };
+        let head_raw = String::from_utf8_lossy(&head_buf);
+        let body = match head_raw.rsplit_once('\n') {
+            Some((b, _)) if total_read <= HEAD_CAP => b,
+            _ => head_raw.as_ref(),
         };
         let http_status = code_str.parse::<u16>().unwrap_or(0);
         if !status.success() || http_status == 0 {
@@ -233,15 +268,111 @@ fn redact_prefixed_tokens(input: &str, prefix: &str) -> String {
     out
 }
 
+const BLOCKED_METADATA_IPV6: std::net::Ipv6Addr =
+    std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+
+fn is_alt_numeric_ipv4_host(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    !labels.is_empty()
+        && labels.iter().all(|l| {
+            !l.is_empty()
+                && (l.bytes().all(|b| b.is_ascii_digit())
+                    || l.strip_prefix("0x")
+                        .or_else(|| l.strip_prefix("0X"))
+                        .is_some_and(|hex| {
+                            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                        }))
+        })
+        && host.parse::<std::net::Ipv4Addr>().is_err()
+}
+
+fn is_blocked_metadata_or_link_local(host: &str) -> bool {
+    let clean = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean.is_empty()
+        || matches!(
+            clean.as_str(),
+            "169.254.169.254" | "metadata.google.internal" | "metadata.goog"
+        )
+    {
+        return true;
+    }
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+            std::net::IpAddr::V6(v6) => {
+                v6 == BLOCKED_METADATA_IPV6
+                    || v6.is_unspecified()
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || v6.to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_link_local() || v4.is_unspecified())
+            }
+        };
+    }
+    is_alt_numeric_ipv4_host(&clean)
+}
+
+fn validate_endpoint_url_strict(raw: &str) -> Result<(), String> {
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Custom provider base URL cannot contain whitespace or control characters.".to_string());
+    }
+    let lower = raw.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        &raw[8..8 + r.len()]
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        &raw[7..7 + r.len()]
+    } else {
+        return Err("Custom provider base URL must begin with http:// or https://.".to_string());
+    };
+    let authority = rest.split(&['/', '?', '#'][..]).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("Custom provider base URL must include a valid hostname.".to_string());
+    }
+    if authority.contains('@') {
+        return Err("Custom provider base URL must not embed credentials (user:pass@host).".to_string());
+    }
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err("Custom provider base URL has an unclosed IPv6 literal.".to_string());
+        };
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("Custom provider base URL has an invalid IPv6 literal.".to_string());
+        }
+        if let Some(port_str) = tail.strip_prefix(':') {
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return Err("Custom provider base URL has an invalid port.".to_string());
+            }
+        } else if !tail.is_empty() {
+            return Err("Custom provider base URL has an invalid authority.".to_string());
+        }
+        format!("[{ipv6}]")
+    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err("Custom provider base URL must bracket IPv6 addresses.".to_string());
+        }
+        if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+            return Err("Custom provider base URL has an invalid port.".to_string());
+        }
+        h.to_string()
+    } else {
+        authority.to_string()
+    };
+    if host.is_empty() || is_blocked_metadata_or_link_local(&host) {
+        return Err("Custom provider base URL targets a disallowed metadata or link-local address.".to_string());
+    }
+    Ok(())
+}
+
 fn resolve_custom_models_url(base_url: Option<&str>) -> Result<String, String> {
     let raw = base_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Custom provider requires a valid http:// or https:// base URL.".to_string())?;
-    let lower = raw.to_ascii_lowercase();
-    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-        return Err("Custom provider base URL must begin with http:// or https://.".to_string());
-    }
+    validate_endpoint_url_strict(raw)?;
     let trimmed = raw.trim_end_matches('/');
     if trimmed.ends_with("/models") {
         Ok(trimmed.to_string())
@@ -585,6 +716,25 @@ mod tests {
         );
         assert_eq!(report.status, CredentialValidationStatus::Valid);
         assert!(escape_curl_config_value("ok\nheader = evil").is_err());
+
+        for bad in [
+            "https://user:pass@example.com/v1",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[fd00:ec2::254]/v1",
+            "http://[fd00:0ec2::254]/v1",
+            "http://[::ffff:169.254.169.254]/v1",
+            "http://a:b:8080/v1",
+            "http://2852039166/v1",
+            "http://0xa9fea9fe/v1",
+            "http://metadata.google.internal/v1",
+            "http://0.0.0.0:11434/v1",
+            "https://example.com:notaport/v1",
+        ] {
+            assert!(
+                resolve_custom_models_url(Some(bad)).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
 
         let redacted = redact_secrets(
             "hf_abcdefghijkl ghp_1234567890ab github_pat_1234567890ab AKIAIOSFODNN7EXAMPLE xi_abcdefghijkl eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",

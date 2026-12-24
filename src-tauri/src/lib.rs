@@ -128,6 +128,10 @@ impl ProcessConfirmationAnnouncer {
 }
 
 impl ConfirmationAnnouncer for ProcessConfirmationAnnouncer {
+    fn prefers_piper_tts(&self) -> bool {
+        true
+    }
+
     fn announce(&self, pending: &PendingConfirmation) {
         self.stop();
         // Reserve generation and mark announcing BEFORE spawning so a concurrent
@@ -1059,6 +1063,7 @@ mod tests {
             prompt_kind: None,
             confirm_label: None,
             cancel_label: None,
+            confirm_hotkey: None,
         };
 
         let quick = ProcessConfirmationAnnouncer::new(|_| {

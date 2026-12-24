@@ -526,13 +526,19 @@ export function SettingsWindow() {
         </header>
 
         {errorMessage ? (
-          <div className="rounded-lg border border-red-500/40 bg-red-950/50 px-3 py-2 text-xs text-red-200">
+          <div
+            role="alert"
+            className="rounded-lg border border-red-500/40 bg-red-950/50 px-3 py-2 text-xs text-red-200"
+          >
             {errorMessage}
           </div>
         ) : null}
 
         {statusMessage ? (
-          <div className="rounded-lg border border-emerald-500/40 bg-emerald-950/40 px-3 py-2 text-xs text-emerald-200">
+          <div
+            role="status"
+            className="rounded-lg border border-emerald-500/40 bg-emerald-950/40 px-3 py-2 text-xs text-emerald-200"
+          >
             {statusMessage}
           </div>
         ) : null}
@@ -712,9 +718,12 @@ export function SettingsWindow() {
                 >
                   <div className="min-w-[180px]">
                     <div className="flex items-center gap-2">
-                      <span className="text-xs font-semibold text-zinc-100">
+                      <label
+                        htmlFor={`settings-key-${provider.id}`}
+                        className="text-xs font-semibold text-zinc-100"
+                      >
                         {provider.label}
-                      </span>
+                      </label>
                       <span
                         className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
                           configured
@@ -729,7 +738,11 @@ export function SettingsWindow() {
 
                   <div className="flex flex-1 items-center gap-2">
                     <input
+                      id={`settings-key-${provider.id}`}
                       type="password"
+                      autoComplete="off"
+                      spellCheck={false}
+                      aria-label={`${provider.label} API key`}
                       value={draft}
                       onChange={(event) =>
                         setKeyDrafts((prev) => ({
@@ -966,7 +979,7 @@ export function SettingsWindow() {
             </h2>
             <p className="text-xs text-zinc-400">
               All Category Locks are disabled by default. Enabling a lock
-              deterministically blocks that group of Sensitive actions in Rust.
+              deterministically blocks that group of Sensitive Actions in Rust.
             </p>
           </div>
 
@@ -979,7 +992,7 @@ export function SettingsWindow() {
                 </div>
                 <div className="text-[11px] text-zinc-400">
                   Invokes macOS LocalAuthentication (deviceOwnerAuthentication)
-                  as an extra presence check after confirming Sensitive actions.
+                  as an extra presence check after confirming Sensitive Actions.
                 </div>
               </div>
               <input
@@ -1052,6 +1065,8 @@ export function SettingsWindow() {
                 </span>
                 <textarea
                   rows={2}
+                  dir="auto"
+                  spellCheck={false}
                   disabled={busy}
                   value={keywordsDraft}
                   onChange={(event) => setKeywordsDraft(event.target.value)}
@@ -1101,6 +1116,8 @@ export function SettingsWindow() {
                   <span>Kill Switch Hotkey</span>
                   <input
                     type="text"
+                    autoComplete="off"
+                    spellCheck={false}
                     disabled={busy}
                     value={killSwitchHotkeyDraft}
                     onChange={(event) =>

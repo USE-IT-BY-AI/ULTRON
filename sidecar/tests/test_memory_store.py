@@ -359,3 +359,67 @@ def test_memory_cli_queries_and_purges_sqlite_without_sidecar_server(
     purged = json.loads(capsys.readouterr().out)
     assert purged["deleted"] == 1
 
+
+def test_query_audit_entries_escapes_sql_like_wildcards(tmp_path: Path) -> None:
+    db_path = tmp_path / "like.db"
+    store = MemoryStore(db_path=db_path, clock_ms=lambda: 1_700_000_000_000)
+    store.append_audit_entry(
+        cmd_id="cmd-pct",
+        command_text="Set brightness to 50%",
+        voiceprint_status="ptt_bypass",
+        voiceprint_score=1.0,
+        handled_by="router",
+        action="tool_call",
+        tool_tier=1,
+        tool_name="set_system_setting",
+        action_summary="brightness(50%)",
+        outcome="success",
+        reply_text="Done.",
+    )
+    store.append_audit_entry(
+        cmd_id="cmd-plain",
+        command_text="Set brightness to fifty",
+        voiceprint_status="ptt_bypass",
+        voiceprint_score=1.0,
+        handled_by="router",
+        action="tool_call",
+        tool_tier=1,
+        tool_name="set_system_setting",
+        action_summary="brightness(50)",
+        outcome="success",
+        reply_text="Done.",
+    )
+    store.append_audit_entry(
+        cmd_id="cmd-under",
+        command_text="Run list_files now",
+        voiceprint_status="ptt_bypass",
+        voiceprint_score=1.0,
+        handled_by="router",
+        action="tool_call",
+        tool_tier=1,
+        tool_name="list_files",
+        action_summary="list_files",
+        outcome="success",
+        reply_text="Done.",
+    )
+    store.append_audit_entry(
+        cmd_id="cmd-no-under",
+        command_text="Run listXfiles now",
+        voiceprint_status="ptt_bypass",
+        voiceprint_score=1.0,
+        handled_by="router",
+        action="tool_call",
+        tool_tier=1,
+        tool_name="open_application",
+        action_summary="listXfiles",
+        outcome="success",
+        reply_text="Done.",
+    )
+
+    pct_res = store.query_audit_entries(search="%")
+    assert [e.cmd_id for e in pct_res.entries] == ["cmd-pct"]
+
+    under_res = store.query_audit_entries(search="list_files")
+    assert [e.cmd_id for e in under_res.entries] == ["cmd-under"]
+
+

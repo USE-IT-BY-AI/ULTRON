@@ -1171,14 +1171,25 @@ end run"#;
                 None => default_screenshot_path(),
             };
             let target_str = target.to_string_lossy().to_string();
-            return try_private_with_fallback(
-                || self.hooks.native_screen_capture(&target_str),
-                || {
+            return match self.hooks.native_screen_capture(&target_str) {
+                Ok(val) => Ok(FallbackOutcome::private_api(val)),
+                Err(err @ OsToolError::PermissionDenied(_)) => {
+                    if crate::os_tools::ax_tree::is_screen_recording_reauth_error(
+                        None,
+                        &err.to_string(),
+                    ) {
+                        crate::settings::tcc::record_screen_recording_reauth_required();
+                    }
+                    Err(err)
+                }
+                Err(_) => {
                     let mut opts_with_path = opts.clone();
-                    opts_with_path.output_path = Some(target_str.clone());
-                    self.hooks.public_screencapture_fallback(&opts_with_path)
-                },
-            );
+                    opts_with_path.output_path = Some(target_str);
+                    self.hooks
+                        .public_screencapture_fallback(&opts_with_path)
+                        .map(FallbackOutcome::public_fallback)
+                }
+            };
         }
         self.hooks
             .public_screencapture_fallback(opts)
@@ -1205,13 +1216,14 @@ end run"#;
                 .run_pack_shortcut("ULTRON Voice Memo", &format!("record|{label}"), ar)?;
             return Ok("voice_memo".to_string());
         }
+        // VoiceMemo strictly requires the bundled `ULTRON Voice Memo` shortcut.
+        // Audio uses `ULTRON Voice Memo` when installed, propagates any runtime/permission
+        // failure from the installed shortcut, and falls back to QuickTime only when missing.
         if matches!(kind, RecordingKind::Audio) {
             let label = output_path.map(str::trim).unwrap_or("");
-            if self
-                .shortcuts
-                .run_pack_shortcut("ULTRON Voice Memo", &format!("record|{label}"), ar)
-                .is_ok()
-            {
+            if self.shortcuts.is_installed("ULTRON Voice Memo")? {
+                self.shortcuts
+                    .run_pack_shortcut("ULTRON Voice Memo", &format!("record|{label}"), ar)?;
                 return Ok("voice_memo".to_string());
             }
         }
@@ -1345,5 +1357,104 @@ mod tests {
             adapter.control_media_app(MediaApp::Tv, "play_playlist", Some("Favorites")),
             Err(OsToolError::InvalidInput(_))
         ));
+    }
+
+    struct ReauthDeniedMediaHooks;
+    impl MediaPrivateHooks for ReauthDeniedMediaHooks {
+        fn private_media_remote(&self, _cmd: MediaPlaybackCommand) -> Result<String, OsToolError> {
+            Err(OsToolError::Execution("MediaRemote restricted".to_string()))
+        }
+
+        fn public_media_fallback(&self, _cmd: MediaPlaybackCommand) -> Result<String, OsToolError> {
+            Ok("ok".to_string())
+        }
+
+        fn native_screen_capture(&self, _output_path: &str) -> Result<String, OsToolError> {
+            Err(OsToolError::PermissionDenied(
+                crate::os_tools::ax_tree::screen_recording_reauth_message(false),
+            ))
+        }
+
+        fn public_screencapture_fallback(
+            &self,
+            _opts: &ScreenshotOptions,
+        ) -> Result<String, OsToolError> {
+            panic!("must not fall back to screencapture on -3801 PermissionDenied");
+        }
+    }
+
+    #[derive(Clone)]
+    struct StubShortcuts {
+        installed: Vec<String>,
+        run_error: Option<OsToolError>,
+    }
+
+    impl ShortcutsAdapter for StubShortcuts {
+        fn list_shortcuts(&self, _folder: Option<&str>) -> Result<Vec<String>, OsToolError> {
+            Ok(self.installed.clone())
+        }
+
+        fn run_shortcut(
+            &self,
+            _shortcut_name: &str,
+            _opts: &crate::os_tools::shortcuts::RunShortcutOptions<'_>,
+        ) -> Result<String, OsToolError> {
+            match &self.run_error {
+                Some(err) => Err(err.clone()),
+                None => Ok("ok".to_string()),
+            }
+        }
+    }
+
+    #[test]
+    fn take_screenshot_surfaces_3801_permission_denied_without_fallback() {
+        crate::settings::tcc::clear_screen_recording_reauth_required();
+        let media = MacOsMediaAdapter::with_hooks(Box::new(ReauthDeniedMediaHooks));
+        let err = media
+            .take_screenshot(&ScreenshotOptions {
+                output_path: Some("/tmp/ultron-test-3801.png".to_string()),
+                ..Default::default()
+            })
+            .expect_err("expected -3801 error to surface directly");
+        assert!(matches!(err, OsToolError::PermissionDenied(_)));
+        assert!(err.to_string().contains("-3801"));
+        assert!(crate::settings::tcc::is_screen_recording_reauth_required());
+        crate::settings::tcc::clear_screen_recording_reauth_required();
+    }
+
+    #[test]
+    fn start_recording_audio_handles_missing_shortcut_and_propagates_other_errors() {
+        // Installed shortcut returning a non-missing error must NOT be silently swallowed.
+        let runtime_err = MacOsMediaAdapter::default().with_shortcuts(Arc::new(StubShortcuts {
+            installed: vec!["ULTRON Voice Memo".to_string()],
+            run_error: Some(OsToolError::PermissionDenied(
+                "Shortcuts automation denied".to_string(),
+            )),
+        }));
+        let err = runtime_err
+            .start_recording_localized(RecordingKind::Audio, None, false)
+            .expect_err("non-missing shortcut error must propagate");
+        assert!(matches!(err, OsToolError::PermissionDenied(_)));
+
+        // VoiceMemo strictly errors when the shortcut is missing.
+        let missing = MacOsMediaAdapter::default().with_shortcuts(Arc::new(StubShortcuts {
+            installed: Vec::new(),
+            run_error: None,
+        }));
+        let vm_err = missing
+            .start_recording_localized(RecordingKind::VoiceMemo, None, false)
+            .expect_err("VoiceMemo must require ULTRON Voice Memo shortcut");
+        assert!(vm_err.to_string().contains("ULTRON Shortcuts Pack"));
+
+        // Installed shortcut succeeds cleanly with "voice_memo".
+        let ok = MacOsMediaAdapter::default().with_shortcuts(Arc::new(StubShortcuts {
+            installed: vec!["ULTRON Voice Memo".to_string()],
+            run_error: None,
+        }));
+        assert_eq!(
+            ok.start_recording_localized(RecordingKind::Audio, None, false)
+                .unwrap(),
+            "voice_memo"
+        );
     }
 }

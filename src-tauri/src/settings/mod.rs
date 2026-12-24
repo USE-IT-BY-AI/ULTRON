@@ -167,6 +167,8 @@ pub struct TtsConfig {
     pub voice: String,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
 }
 
 impl Default for TtsConfig {
@@ -175,6 +177,7 @@ impl Default for TtsConfig {
             provider: TtsProviderId::Piper,
             voice: "auto".to_string(),
             model: None,
+            base_url: None,
         }
     }
 }
@@ -375,6 +378,8 @@ pub struct RuntimeTtsConfig {
     pub voice: String,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
     #[serde(default)]
     pub api_key: Option<String>,
 }
@@ -385,6 +390,7 @@ impl fmt::Debug for RuntimeTtsConfig {
             .field("provider", &self.provider)
             .field("voice", &self.voice)
             .field("model", &self.model)
+            .field("base_url", &self.base_url)
             .field("api_key", &redacted_secret(&self.api_key))
             .finish()
     }
@@ -538,11 +544,28 @@ fn normalize_and_validate_tts(tts: TtsConfig) -> Result<TtsConfig, SettingsError
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty())
     };
+    let base_url = if tts.provider == TtsProviderId::Piper {
+        None
+    } else {
+        match tts
+            .base_url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+        {
+            Some(url) => {
+                credentials::validate_endpoint_url_strict(&url)
+                    .map_err(SettingsError::Validation)?;
+                Some(url)
+            }
+            None => None,
+        }
+    };
 
     Ok(TtsConfig {
         provider: tts.provider,
         voice: normalized_voice,
         model,
+        base_url,
     })
 }
 
@@ -1070,6 +1093,7 @@ impl ByokSettingsManager {
                     provider: guard.tts.provider,
                     voice: guard.tts.voice.clone(),
                     model: guard.tts.model.clone(),
+                    base_url: guard.tts.base_url.clone(),
                     api_key: tts_key,
                 },
                 session_timeout_seconds: guard.session_timeout_seconds,
@@ -1317,6 +1341,7 @@ mod tests {
             provider: TtsProviderId::Elevenlabs,
             voice: "voice-123".to_string(),
             model: Some("eleven_multilingual_v2".to_string()),
+            base_url: None,
         };
         let updated = mgr
             .update_speech(next_stt.clone(), next_tts.clone())
@@ -1347,6 +1372,7 @@ mod tests {
                     provider: TtsProviderId::OpenaiTts,
                     voice: "  ".to_string(),
                     model: Some("tts-1".to_string()),
+                    base_url: None,
                 },
             ),
             Err(SettingsError::Validation(_))
@@ -1356,6 +1382,42 @@ mod tests {
         let (_rev, runtime) = mgr.resolve_runtime_config().expect("resolve runtime");
         assert_eq!(runtime.stt.api_key.as_deref(), Some(stt_secret));
         assert_eq!(runtime.tts.api_key.as_deref(), Some(el_secret));
+        assert_eq!(runtime.tts.base_url, None);
+
+        // TTS base_url is validated strictly and propagated into RuntimeTtsConfig.
+        let valid_tts_url = mgr
+            .update_speech(
+                next_stt.clone(),
+                TtsConfig {
+                    provider: TtsProviderId::OpenaiTts,
+                    voice: "alloy".to_string(),
+                    model: Some("tts-1".to_string()),
+                    base_url: Some("  https://tts.example.com/v1  ".to_string()),
+                },
+            )
+            .expect("valid tts base_url");
+        assert_eq!(
+            valid_tts_url.tts.base_url.as_deref(),
+            Some("https://tts.example.com/v1")
+        );
+        let (_, rt_with_url) = mgr.resolve_runtime_config().expect("resolve runtime with url");
+        assert_eq!(
+            rt_with_url.tts.base_url.as_deref(),
+            Some("https://tts.example.com/v1")
+        );
+
+        assert!(matches!(
+            mgr.update_speech(
+                next_stt,
+                TtsConfig {
+                    provider: TtsProviderId::OpenaiTts,
+                    voice: "alloy".to_string(),
+                    model: Some("tts-1".to_string()),
+                    base_url: Some("http://169.254.169.254/latest".to_string()),
+                },
+            ),
+            Err(SettingsError::Validation(_))
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1385,6 +1447,7 @@ mod tests {
                 provider: TtsProviderId::Elevenlabs,
                 voice: "voice-1".to_string(),
                 model: Some("eleven_multilingual_v2".to_string()),
+                base_url: None,
                 api_key: Some("el-super-secret-tts-000".to_string()),
             },
             session_timeout_seconds: DEFAULT_SESSION_TIMEOUT_SECONDS,

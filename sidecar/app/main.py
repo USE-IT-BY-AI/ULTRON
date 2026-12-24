@@ -63,7 +63,7 @@ def _is_authorized(websocket: WebSocket) -> bool:
     provided = _extract_bearer_token(websocket)
     if not provided:
         return False
-    return hmac.compare_digest(provided, expected)
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
 _MAX_AUDIO_BASE64_BYTES = 16 * 1024 * 1024
@@ -233,10 +233,15 @@ class _WsSession:
         timeout_s = self._session_timeout_seconds
 
         async def _expire_after_idle() -> None:
-            await asyncio.sleep(timeout_s + 0.005)
-            await asyncio.to_thread(
-                self._memory.expire_if_idle, idle_timeout_seconds=timeout_s
-            )
+            try:
+                await asyncio.sleep(timeout_s + 0.005)
+                await asyncio.to_thread(
+                    self._memory.expire_if_idle, idle_timeout_seconds=timeout_s
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return
 
         with suppress(RuntimeError):
             self._expiry_task = asyncio.create_task(_expire_after_idle())
@@ -273,18 +278,26 @@ class _WsSession:
         if stop_expiry:
             if self._expiry_task is not None and not self._expiry_task.done():
                 self._expiry_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await self._expiry_task
             self._expiry_task = None
             if self._db_rpc_task is not None and not self._db_rpc_task.done():
                 self._db_rpc_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await self._db_rpc_task
             self._db_rpc_task = None
         for fut in list(self._pending_tool_requests.values()):
             if not fut.done():
                 fut.cancel()
         self._pending_tool_requests.clear()
-        for task in list(self._transcribe_tasks):
-            if not task.done():
-                task.cancel()
+        pending_transcribe = [
+            task for task in list(self._transcribe_tasks) if not task.done()
+        ]
+        for task in pending_transcribe:
+            task.cancel()
         self._transcribe_tasks.clear()
+        if pending_transcribe:
+            await asyncio.gather(*pending_transcribe, return_exceptions=True)
         if self._active_task is not None and not self._active_task.done():
             self._active_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -664,10 +677,28 @@ class _WsSession:
         try:
             while self._pending_queue:
                 item = self._pending_queue.popleft()
-                if isinstance(item, _TextCommandPayload):
-                    await self._execute_command(item)
-                else:
-                    await self._execute_audio_command(item)
+                try:
+                    if isinstance(item, _TextCommandPayload):
+                        await self._execute_command(item)
+                    else:
+                        await self._execute_audio_command(item)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    cmd_id = item.cmd_id
+                    with suppress(WebSocketDisconnect, RuntimeError):
+                        await self.send_json(
+                            {
+                                "type": "command.result",
+                                "id": cmd_id,
+                                "handled_by": "error",
+                                "action": "error",
+                                "language": "en",
+                                "reply": f"Command execution failed: {exc}",
+                                "aborted": False,
+                                "error_code": "execution_error",
+                            }
+                        )
         finally:
             self._active_task = None
 
@@ -711,7 +742,7 @@ class _WsSession:
             try:
                 if len(audio_base64) > _MAX_AUDIO_BASE64_BYTES:
                     raise SpeechError(
-                        "stt_error",
+                        "stt_provider_error",
                         f"Audio payload exceeded safe limit ({_MAX_AUDIO_BASE64_BYTES} base64 bytes).",
                     )
                 pcm_bytes = _speech.decode_encoded_pcm16(audio_base64, encoding=encoding)
@@ -1319,7 +1350,28 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
     try:
         while True:
-            payload = await websocket.receive_json()
+            try:
+                payload = await websocket.receive_json()
+            except WebSocketDisconnect:
+                return
+            except (ValueError, TypeError):
+                await session.send_json(
+                    {
+                        "type": "error",
+                        "error_code": "invalid_payload",
+                        "error": "WebSocket payload must be valid JSON.",
+                    }
+                )
+                continue
+            if not isinstance(payload, dict):
+                await session.send_json(
+                    {
+                        "type": "error",
+                        "error_code": "invalid_payload",
+                        "error": "WebSocket payload must be a JSON object.",
+                    }
+                )
+                continue
             msg_type = payload.get("type")
 
             if msg_type == "ping":
@@ -1431,6 +1483,15 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 )
                 session._schedule_proactive_expiry()
                 await session.send_json(abort_outcome.to_ipc_payload(cmd_id))
+                continue
+
+            await session.send_json(
+                {
+                    "type": "error",
+                    "error_code": "unknown_message_type",
+                    "error": f"Unsupported message type: {msg_type!r}",
+                }
+            )
     except WebSocketDisconnect:
         return
     finally:

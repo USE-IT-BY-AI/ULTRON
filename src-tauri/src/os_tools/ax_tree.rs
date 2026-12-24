@@ -467,8 +467,6 @@ pub struct MacOsAxTreeAdapter {
     electron_enabled_pids: Mutex<HashSet<i32>>,
     #[cfg(target_os = "macos")]
     chromium_enabled_pids: Mutex<HashSet<i32>>,
-    #[cfg(not(target_os = "macos"))]
-    _unused_session_state: Mutex<HashSet<i32>>,
     secure_input: Arc<dyn SecureInputGuard>,
     apps: Arc<dyn AppManagerAdapter>,
 }
@@ -487,8 +485,6 @@ impl MacOsAxTreeAdapter {
             electron_enabled_pids: Mutex::new(HashSet::new()),
             #[cfg(target_os = "macos")]
             chromium_enabled_pids: Mutex::new(HashSet::new()),
-            #[cfg(not(target_os = "macos"))]
-            _unused_session_state: Mutex::new(HashSet::new()),
             secure_input: Arc::new(MacOsSecureInputGuard::new(main_thread)),
             apps: Arc::new(MacOsAppManager),
         }
@@ -504,8 +500,6 @@ impl MacOsAxTreeAdapter {
             electron_enabled_pids: Mutex::new(HashSet::new()),
             #[cfg(target_os = "macos")]
             chromium_enabled_pids: Mutex::new(HashSet::new()),
-            #[cfg(not(target_os = "macos"))]
-            _unused_session_state: Mutex::new(HashSet::new()),
             secure_input,
             apps,
         }

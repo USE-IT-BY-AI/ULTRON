@@ -56,7 +56,16 @@ class PiperLocalTts:
         self._voices_dir = voices_dir
         self._synthesizer = synthesizer
         self._voice_cache: dict[str, object] = {}
+        self._voice_locks: dict[str, threading.Lock] = {}
         self._lock = threading.Lock()
+
+    def _get_voice_lock(self, voice_name: str) -> threading.Lock:
+        with self._lock:
+            lock = self._voice_locks.get(voice_name)
+            if lock is None:
+                lock = threading.Lock()
+                self._voice_locks[voice_name] = lock
+            return lock
 
     def _load_voice(self, voice_name: str) -> object:
         with self._lock:
@@ -89,22 +98,24 @@ class PiperLocalTts:
             return voice
 
     def _synthesize_sync(self, text: str, voice_name: str) -> WavAudioClip:
-        if self._synthesizer is not None:
-            return self._synthesizer(text, voice_name)
+        voice_lock = self._get_voice_lock(voice_name)
+        with voice_lock:
+            if self._synthesizer is not None:
+                return self._synthesizer(text, voice_name)
 
-        voice = self._load_voice(voice_name)
-        buf = io.BytesIO()
-        with wave.open(buf, "wb") as wav_file:
-            voice.synthesize_wav(text, wav_file)  # type: ignore[attr-defined]
-        wav_bytes = buf.getvalue()
-        sample_rate, channels = read_wav_metadata(
-            wav_bytes, error_message="Piper synthesis produced invalid WAV output."
-        )
-        return WavAudioClip(
-            wav_bytes=wav_bytes,
-            sample_rate=sample_rate,
-            channels=channels,
-        )
+            voice = self._load_voice(voice_name)
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wav_file:
+                voice.synthesize_wav(text, wav_file)  # type: ignore[attr-defined]
+            wav_bytes = buf.getvalue()
+            sample_rate, channels = read_wav_metadata(
+                wav_bytes, error_message="Piper synthesis produced invalid WAV output."
+            )
+            return WavAudioClip(
+                wav_bytes=wav_bytes,
+                sample_rate=sample_rate,
+                channels=channels,
+            )
 
     async def synthesize(
         self,

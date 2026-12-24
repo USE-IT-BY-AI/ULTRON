@@ -56,6 +56,8 @@ export function SlotEditor({
           <span>Model ID</span>
           <input
             type="text"
+            autoComplete="off"
+            spellCheck={false}
             value={slot.model}
             onChange={(event) =>
               onChange({ ...slot, model: event.target.value })
@@ -71,6 +73,8 @@ export function SlotEditor({
           <span>Base URL (OpenAI-compatible endpoint)</span>
           <input
             type="url"
+            autoComplete="off"
+            spellCheck={false}
             value={slot.base_url ?? ""}
             onChange={(event) =>
               onChange({

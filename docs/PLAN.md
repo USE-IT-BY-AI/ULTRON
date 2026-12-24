@@ -66,7 +66,7 @@ ULTRON uses a **Hybrid Two-Process Architecture** designed to keep standby resou
 - **Security:** On startup, Rust generates a cryptographically random `ULTRON_IPC_TOKEN` and passes it to the Python Sidecar via environment variable or `stdin`. Every WebSocket handshake must validate this token.
 - **Lifecycle Management:** Rust remains running 24/7 in the macOS menu bar for **Standby** (**Wake Word** + **Voiceprint**) while keeping the HUD `WKWebView` destroyed and `WeSpeaker (CAM++)` unloaded until wake (`~30–50 MB` Standby RAM; see [ADR-0006](adr/0006-apple-silicon-first-and-standby-ram-discipline.md)). Rust spawns the Python Sidecar **lazily** in parallel on **Wake Word** or **Push-to-Talk Hotkey**, keeps it warm for a **10-minute idle TTL**, and terminates it cleanly on idle expiry or app exit (see [ADR-0009](adr/0009-lazy-python-sidecar-with-idle-ttl-and-post-vad-ipc.md)).
 - **Message Types:**
-  - `audio.command_stream` (Binary/JSON): Complete post-VAD recorded audio buffer captured after wake/Push-to-Talk + **Voiceprint** confidence score.
+  - `audio.command_stream` (JSON, base64 PCM): Complete post-VAD recorded audio buffer captured after wake/Push-to-Talk + **Voiceprint** confidence score.
   - `ui.state_update`: Real-time HUD/Tray states (`listening`, `thinking`, `acting`, `confirming`, `standby`, `paused`).
   - `os.tool_request` / `os.tool_response`: Deterministic OS actions (Tiers 1–3) and Computer Use primitives (`get_ax_tree`, `capture_screen`, `click`, `type`, `hotkey`).
   - `security.abort`: Immediate deterministic interrupt signal triggered by Rust's **Kill Switch** or **Physical Input Override**.
@@ -256,7 +256,7 @@ ULTRON stays invisible during normal work and surfaces only when needed:
    - **Paused** fully releases the microphone (the macOS orange mic indicator disappears); the Push-to-Talk Hotkey keeps working.
 2. **Floating HUD Overlay:**
    - Frameless, translucent, always-on-top compact bar (similar to Spotlight/Siri).
-   - Appears smoothly on wake word; streams live transcript, current step (e.g., _"Clicking 'Send'..."_), and inline confirmation prompts if needed.
+   - Appears smoothly on wake word; displays command transcript, current step (e.g., _"Clicking 'Send'..."_), and inline confirmation prompts if needed.
    - Auto-dismisses when the task completes.
 3. **Settings & Onboarding Window:**
    - **Onboarding Wizard:** Guides macOS users through granting all required TCC permissions:

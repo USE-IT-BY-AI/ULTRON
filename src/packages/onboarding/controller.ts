@@ -2,12 +2,11 @@ import {
   createDefaultVoiceprintSnapshot,
   type VoiceprintSnapshot,
 } from "../settings/index.ts";
+import { ONBOARDING_STEPS, canCompleteOnboarding } from "./index.ts";
 import {
-  ONBOARDING_STEPS,
   buildDefaultOnboardingSettings,
   buildDefaultShortcutsPackStatus,
   buildDefaultTccDiagnostics,
-  canCompleteOnboarding,
   type CredentialValidationSnapshot,
   type OnboardingSettingsSnapshot,
   type OnboardingStepId,

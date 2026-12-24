@@ -64,6 +64,11 @@ export function TccDiagnosticsPanel({
         <div className="flex items-center gap-2">
           <button
             type="button"
+            aria-label={
+              lang === "en"
+                ? "Switch permission guidance to Arabic"
+                : "Switch permission guidance to English"
+            }
             onClick={() => setLang((prev) => (prev === "en" ? "ar" : "en"))}
             className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800"
           >
@@ -81,7 +86,10 @@ export function TccDiagnosticsPanel({
       </div>
 
       {tcc.input_monitoring_restart_required ? (
-        <div className="rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs text-amber-100">
+        <div
+          role="alert"
+          className="rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs text-amber-100"
+        >
           <strong>Restart Required for Input Monitoring:</strong> macOS caches
           Input Monitoring at launch. Quit and reopen ULTRON to activate the
           hardware-only Push-to-Talk Hotkey and Confirm Hotkey (
@@ -91,7 +99,10 @@ export function TccDiagnosticsPanel({
       ) : null}
 
       {tcc.screen_recording_reauth_required ? (
-        <div className="rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs text-amber-100">
+        <div
+          role="alert"
+          className="rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs text-amber-100"
+        >
           <strong>Screen Recording Re-authorization Needed (-3801):</strong>{" "}
           macOS 15 Sequoia requires monthly re-authorization for
           ScreenCaptureKit captures. Open Privacy &amp; Security &gt; Screen
@@ -238,6 +249,11 @@ export function ShortcutsPackPanel({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            aria-label={
+              lang === "en"
+                ? "Switch shortcut descriptions to Arabic"
+                : "Switch shortcut descriptions to English"
+            }
             onClick={() => setLang((prev) => (prev === "en" ? "ar" : "en"))}
             className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800"
           >
@@ -265,7 +281,10 @@ export function ShortcutsPackPanel({
       </div>
 
       {shortcuts.list_error ? (
-        <div className="rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs text-amber-100">
+        <div
+          role="alert"
+          className="rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs text-amber-100"
+        >
           {shortcuts.list_error}
         </div>
       ) : null}

@@ -49,7 +49,12 @@ export function UpdatesSection({
 
       <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4 space-y-3 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-zinc-200">{status.message}</span>
+          <span
+            role={status.state === "error" ? "alert" : "status"}
+            className="text-zinc-200"
+          >
+            {status.message}
+          </span>
           <span
             className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
               status.state === "available"
@@ -71,7 +76,7 @@ export function UpdatesSection({
               ULTRON v{pending.version} Ready for Approval
             </div>
             {pending.body ? (
-              <p className="whitespace-pre-wrap text-zinc-300">
+              <p dir="auto" className="whitespace-pre-wrap text-zinc-300">
                 {pending.body}
               </p>
             ) : null}

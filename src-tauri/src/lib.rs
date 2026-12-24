@@ -337,13 +337,36 @@ fn clone_voice_pipeline(state: &SharedHostState) -> Result<Arc<VoicePipeline>, S
         .ok_or_else(|| "voice pipeline is not running".to_string())
 }
 
+fn synced_voiceprint_thresholds(
+    state: &SharedHostState,
+    fallback: (f32, f32),
+) -> (f32, f32) {
+    // SafetySettingsSnapshot is authoritative for thresholds while voiceprint.json
+    // intentionally resets to build defaults on load so edits cannot weaken ADR-0001 invariants.
+    match state.settings.get_safety_settings() {
+        Ok(safety) => (safety.standard_threshold, safety.strict_threshold),
+        Err(_) => fallback,
+    }
+}
+
+fn with_synced_thresholds(
+    state: &SharedHostState,
+    mut ui: VoiceprintUiSnapshot,
+) -> VoiceprintUiSnapshot {
+    let (std_t, strict_t) =
+        synced_voiceprint_thresholds(state, (ui.standard_threshold, ui.strict_threshold));
+    ui.standard_threshold = std_t;
+    ui.strict_threshold = strict_t;
+    ui
+}
+
 #[tauri::command]
 fn get_voiceprint_status(
     state: tauri::State<'_, SharedHostState>,
 ) -> Result<VoiceprintUiSnapshot, String> {
     if let Ok(guard) = state.voice.lock() {
         if let Some(pipeline) = guard.as_ref() {
-            return Ok(pipeline.voiceprint_status());
+            return Ok(with_synced_thresholds(&state, pipeline.voiceprint_status()));
         }
     }
     let store = crate::audio::voiceprint::VoiceprintProfileStore::load_or_default(
@@ -351,20 +374,24 @@ fn get_voiceprint_status(
     )
     .map_err(|err| err.to_string())?;
     let snap = store.snapshot(false);
-    Ok(VoiceprintUiSnapshot {
-        status: snap.status,
-        enrolled_at_epoch_ms: snap.enrolled_at_epoch_ms,
-        phrases_required: snap.phrases_required,
-        phrases_recorded: if snap.status == crate::audio::voiceprint::VoiceprintStatus::Enrolled {
-            snap.phrases_required
-        } else {
-            0
+    Ok(with_synced_thresholds(
+        &state,
+        VoiceprintUiSnapshot {
+            status: snap.status,
+            enrolled_at_epoch_ms: snap.enrolled_at_epoch_ms,
+            phrases_required: snap.phrases_required,
+            phrases_recorded: if snap.status == crate::audio::voiceprint::VoiceprintStatus::Enrolled
+            {
+                snap.phrases_required
+            } else {
+                0
+            },
+            standard_threshold: snap.standard_threshold,
+            strict_threshold: snap.strict_threshold,
+            model_available: false,
+            wake_word_models_available: false,
         },
-        standard_threshold: snap.standard_threshold,
-        strict_threshold: snap.strict_threshold,
-        model_available: false,
-        wake_word_models_available: false,
-    })
+    ))
 }
 
 #[tauri::command]
@@ -406,16 +433,19 @@ fn skip_voiceprint_enrollment(
     )
     .map_err(|err| err.to_string())?;
     let snap = store.skip_enrollment(false).map_err(|err| err.to_string())?;
-    Ok(VoiceprintUiSnapshot {
-        status: snap.status,
-        enrolled_at_epoch_ms: snap.enrolled_at_epoch_ms,
-        phrases_required: snap.phrases_required,
-        phrases_recorded: 0,
-        standard_threshold: snap.standard_threshold,
-        strict_threshold: snap.strict_threshold,
-        model_available: false,
-        wake_word_models_available: false,
-    })
+    Ok(with_synced_thresholds(
+        &state,
+        VoiceprintUiSnapshot {
+            status: snap.status,
+            enrolled_at_epoch_ms: snap.enrolled_at_epoch_ms,
+            phrases_required: snap.phrases_required,
+            phrases_recorded: 0,
+            standard_threshold: snap.standard_threshold,
+            strict_threshold: snap.strict_threshold,
+            model_available: false,
+            wake_word_models_available: false,
+        },
+    ))
 }
 
 #[tauri::command]
@@ -423,6 +453,26 @@ fn get_safety_settings(
     state: tauri::State<'_, SharedHostState>,
 ) -> Result<SafetySettingsSnapshot, String> {
     state.settings.get_safety_settings().map_err(String::from)
+}
+
+fn apply_safety_runtime_with_rollback(
+    previous: &SafetySettingsSnapshot,
+    saved: &SafetySettingsSnapshot,
+    mut rebind_hotkey: impl FnMut(&str) -> Result<(), String>,
+    mut set_gate_thresholds: impl FnMut(f32, f32) -> Result<(), String>,
+    mut set_pipeline_thresholds: impl FnMut(f32, f32) -> Result<(), String>,
+) -> Result<(), String> {
+    rebind_hotkey(&saved.kill_switch_hotkey)?;
+    if let Err(err) = set_gate_thresholds(saved.standard_threshold, saved.strict_threshold) {
+        let _ = rebind_hotkey(&previous.kill_switch_hotkey);
+        return Err(err);
+    }
+    if let Err(err) = set_pipeline_thresholds(saved.standard_threshold, saved.strict_threshold) {
+        let _ = set_gate_thresholds(previous.standard_threshold, previous.strict_threshold);
+        let _ = rebind_hotkey(&previous.kill_switch_hotkey);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -443,52 +493,72 @@ fn update_safety_settings(
         .update_safety_settings(normalized.clone())
         .map_err(String::from)?;
 
-    let apply_runtime = (|| -> Result<(), String> {
-        let (watcher_arc, monitor) = {
-            let guard = state
-                .safety
-                .lock()
-                .map_err(|_| "safety runtime lock poisoned".to_string())?;
-            let runtime = guard
-                .as_ref()
-                .ok_or_else(|| "safety runtime is not initialized".to_string())?;
-            (
-                runtime.kill_switch_watcher.clone(),
-                runtime.kill_switch_monitor.clone(),
-            )
-        };
-
-        if let Some(watcher) = watcher_arc {
-            let hotkey = saved.kill_switch_hotkey.clone();
-            let runner = Some(Arc::new(TauriMainThreadRunner(state.app_handle.clone()))
-                as Arc<dyn MainThreadRunner>);
-            let rebind_res = crate::os_tools::run_on_main_thread_sync(runner.as_ref(), move || {
-                match watcher.lock() {
-                    Ok(mut w) => w.rebind_on_main_thread(&hotkey).map_err(|e| e.to_string()),
-                    Err(_) => Err("Kill Switch watcher lock poisoned".to_string()),
-                }
-            })
-            .ok_or_else(|| "failed to dispatch Kill Switch rebind to main thread".to_string())?;
-            rebind_res?;
-        } else {
-            monitor
-                .rebind_mirror_only(&saved.kill_switch_hotkey)
-                .map_err(|e| e.to_string())?;
+    let (watcher_arc, monitor) = match (|| -> Result<_, String> {
+        let guard = state
+            .safety
+            .lock()
+            .map_err(|_| "safety runtime lock poisoned".to_string())?;
+        let runtime = guard
+            .as_ref()
+            .ok_or_else(|| "safety runtime is not initialized".to_string())?;
+        Ok((
+            runtime.kill_switch_watcher.clone(),
+            runtime.kill_switch_monitor.clone(),
+        ))
+    })() {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = state.settings.update_safety_settings(previous);
+            return Err(err);
         }
+    };
 
-        if let Some(gate) = state.host.voiceprint_gate() {
-            gate.set_thresholds(saved.standard_threshold, saved.strict_threshold)
-                .map_err(|e| e.to_string())?;
-        }
-        if let Ok(guard) = state.voice.lock() {
-            if let Some(ref pipeline) = *guard {
-                pipeline
-                    .set_voiceprint_thresholds(saved.standard_threshold, saved.strict_threshold)
+    let apply_runtime = apply_safety_runtime_with_rollback(
+        &previous,
+        &saved,
+        |hotkey| {
+            if let Some(watcher) = watcher_arc.clone() {
+                let owned_hotkey = hotkey.to_string();
+                let runner = Some(Arc::new(TauriMainThreadRunner(state.app_handle.clone()))
+                    as Arc<dyn MainThreadRunner>);
+                let rebind_res =
+                    crate::os_tools::run_on_main_thread_sync(runner.as_ref(), move || {
+                        match watcher.lock() {
+                            Ok(mut w) => w
+                                .rebind_on_main_thread(&owned_hotkey)
+                                .map_err(|e| e.to_string()),
+                            Err(_) => Err("Kill Switch watcher lock poisoned".to_string()),
+                        }
+                    })
+                    .ok_or_else(|| {
+                        "failed to dispatch Kill Switch rebind to main thread".to_string()
+                    })?;
+                rebind_res
+            } else {
+                monitor
+                    .rebind_mirror_only(hotkey)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+        },
+        |standard, strict| {
+            if let Some(gate) = state.host.voiceprint_gate() {
+                gate.set_thresholds(standard, strict)
                     .map_err(|e| e.to_string())?;
             }
-        }
-        Ok(())
-    })();
+            Ok(())
+        },
+        |standard, strict| {
+            if let Ok(guard) = state.voice.lock() {
+                if let Some(ref pipeline) = *guard {
+                    pipeline
+                        .set_voiceprint_thresholds(standard, strict)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(())
+        },
+    );
 
     if let Err(err) = apply_runtime {
         let _ = state.settings.update_safety_settings(previous);
@@ -1246,5 +1316,58 @@ mod tests {
             delta_kb <= 50 * 1024,
             "ORT Standby session RSS delta exceeded 50 MiB: {delta_kb} KiB"
         );
+    }
+
+    #[test]
+    fn update_safety_settings_rollback_restores_hotkey_and_gate_thresholds() {
+        let previous = SafetySettingsSnapshot {
+            kill_switch_hotkey: "Cmd+Shift+Escape".to_string(),
+            standard_threshold: 0.60,
+            strict_threshold: 0.75,
+            ..SafetySettingsSnapshot::default()
+        };
+        let saved = SafetySettingsSnapshot {
+            kill_switch_hotkey: "Ctrl+Option+K".to_string(),
+            standard_threshold: 0.65,
+            strict_threshold: 0.85,
+            ..SafetySettingsSnapshot::default()
+        };
+
+        // Case 1: pipeline threshold update fails -> rolls back gate thresholds AND hotkey.
+        let mut live_hotkey = previous.kill_switch_hotkey.clone();
+        let mut live_gate = (previous.standard_threshold, previous.strict_threshold);
+        let err = apply_safety_runtime_with_rollback(
+            &previous,
+            &saved,
+            |hk| {
+                live_hotkey = hk.to_string();
+                Ok(())
+            },
+            |std_t, str_t| {
+                live_gate = (std_t, str_t);
+                Ok(())
+            },
+            |_std_t, _str_t| Err("pipeline rejected thresholds".to_string()),
+        )
+        .expect_err("expected pipeline error");
+        assert!(err.contains("pipeline rejected"));
+        assert_eq!(live_hotkey, "Cmd+Shift+Escape");
+        assert_eq!(live_gate, (0.60, 0.75));
+
+        // Case 2: gate threshold update fails -> rolls back hotkey.
+        let mut live_hotkey2 = previous.kill_switch_hotkey.clone();
+        let err2 = apply_safety_runtime_with_rollback(
+            &previous,
+            &saved,
+            |hk| {
+                live_hotkey2 = hk.to_string();
+                Ok(())
+            },
+            |_std_t, _str_t| Err("gate rejected thresholds".to_string()),
+            |_std_t, _str_t| panic!("pipeline must not run if gate failed"),
+        )
+        .expect_err("expected gate error");
+        assert!(err2.contains("gate rejected"));
+        assert_eq!(live_hotkey2, "Cmd+Shift+Escape");
     }
 }

@@ -12,7 +12,7 @@
 
 ## Repository Layout
 
-- `src/` — React + TypeScript + Tailwind frontend (HUD overlay, settings, confirmation prompts, hooks, store)
+- `src/` — React + TypeScript + Tailwind frontend (HUD overlay, onboarding, settings, confirmation prompts, deep-module `packages/`)
 - `src-tauri/` — Tauri v2 Rust host (audio, OS tools, safety gate, keychain, sidecar lifecycle, IPC)
 - `sidecar/` — Python FastAPI/Uvicorn AI orchestration sidecar (router, brain, computer use, speech, tools, memory)
 - `assets/` — Local model weights (`assets/models/`) and macOS Shortcuts pack (`assets/shortcuts/`)

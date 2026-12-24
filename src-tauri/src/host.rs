@@ -3357,6 +3357,7 @@ mod tests {
                     provider: TtsProviderId::Piper,
                     voice: "auto".to_string(),
                     model: None,
+                    base_url: None,
                 },
             )
             .expect("update speech settings");

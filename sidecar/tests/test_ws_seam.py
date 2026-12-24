@@ -2440,19 +2440,19 @@ def test_ws_llm_clarifying_question_enforces_at_most_one_question_and_rankable_s
         _chat_tool_call_response(
             "ask_clarifying_question",
             {
-                "question": "Create reminder on Personal or Work list?",
+                "question": "Delete reminder Pay rent on Personal or Work list?",
                 "target_tool": "calendar_and_reminders",
                 "is_safe_rankable": True,
                 "candidates": [
                     {
                         "label": "Personal",
                         "score": 0.9,
-                        "arguments": {"operation": "create", "title": "Pay rent"},
+                        "arguments": {"operation": "delete_reminder", "title": "Pay rent"},
                     },
                     {
                         "label": "Work",
                         "score": 0.4,
-                        "arguments": {"operation": "create", "title": "Pay rent"},
+                        "arguments": {"operation": "delete_reminder", "title": "Pay rent"},
                     },
                 ],
             },
@@ -2509,9 +2509,9 @@ def test_ws_llm_clarifying_question_enforces_at_most_one_question_and_rankable_s
             assert res_safe["chosen_target"] == "Notes (Personal)"
             assert "Notes (Personal)" in res_safe["reply"]
 
-            # 2) Mutating calendar_and_reminders(create) asks Clarifying Question even if flagged rankable
+            # 2) Sensitive calendar_and_reminders(delete_reminder) asks Clarifying Question even if flagged rankable
             ws.send_json(
-                {"type": "command.execute", "id": "cmd-llm-c1", "text": "Add reminder Pay rent"}
+                {"type": "command.execute", "id": "cmd-llm-c1", "text": "Delete reminder Pay rent"}
             )
             msgs_c1 = [ws.receive_json() for _ in range(5)]
             res_c1 = next(m for m in msgs_c1 if m["type"] == "command.result")
@@ -2570,7 +2570,7 @@ def test_ws_llm_clarifying_question_enforces_at_most_one_question_and_rankable_s
     assert "Pending tool: calendar_and_reminders" not in followup_sys
     assert '"title": "Pay rent"' not in followup_sys
     assert "Pending tool: calendar_and_reminders" in followup_user
-    assert '"operation": "create"' in followup_user
+    assert '"operation": "delete_reminder"' in followup_user
     assert '"title": "Pay rent"' in followup_user
 
 
@@ -2815,7 +2815,7 @@ def test_batch2_risk_parity_abort_reason_multistep_cu_and_audio_synthesize(
         )
         tr_res = ws.receive_json()
         assert tr_res["type"] == "audio.transcribe_result"
-        assert tr_res["error_code"] == "stt_error"
+        assert tr_res["error_code"] == "stt_provider_error"
 
         ws.send_json(
             {
@@ -4148,6 +4148,170 @@ def test_ws_issue24_routes_domains_9_10b_11_and_handles_missing_shortcut_and_gat
             assert res4["error_code"] == "category_locked"
     finally:
         llm_stub.close()
+
+
+def test_batch3_registry_parity_ws_hardening_and_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.speech.piper_tts import PiperLocalTts
+    from app.speech.wav_utils import WavAudioClip
+    from app.tools.registry import ToolRegistry, is_safe_browser_js
+
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "test-secret-token")
+
+    registry = ToolRegistry()
+
+    # 1) calendar_and_reminders safe_operations parity with Rust confirmation.rs
+    for safe_op in (
+        "create",
+        "create_event",
+        "add_event",
+        "create_reminder",
+        "complete_reminder",
+        "open_calendar_view",
+        "create_note",
+        "append_note",
+    ):
+        assert registry.is_safe_rankable(
+            "calendar_and_reminders", {"operation": safe_op, "title": "Standup"}
+        ), f"expected {safe_op} to be safe_rankable"
+    assert not registry.is_safe_rankable(
+        "calendar_and_reminders",
+        {"operation": "create_event", "title": "Sync", "attendees": ["a@b.com"]},
+    )
+    assert not registry.is_safe_rankable(
+        "calendar_and_reminders",
+        {"operation": "create_event", "title": "Sync", "invitees": "a@b.com"},
+    )
+
+    # 2) JS allowlist ASCII digits & C1 control chars parity with Rust browser.rs
+    assert is_safe_browser_js("window.scrollBy(0, 120)")
+    assert not is_safe_browser_js("window.scrollBy(0, ١٢٠)")
+    assert not is_safe_browser_js("window.scrollBy(0, \u008510)")
+
+    # 3) move_email "bin" token boundary parity with Rust communication.rs
+    assert not registry.is_safe_rankable(
+        "send_message", {"operation": "move_email", "destination_mailbox": "my_bin"}
+    )
+    assert not registry.is_safe_rankable(
+        "send_message", {"operation": "move_email", "destination_mailbox": "Recycle-Bin"}
+    )
+    assert registry.is_safe_rankable(
+        "send_message", {"operation": "move_email", "destination_mailbox": "Cabinet"}
+    )
+
+    # 4) WebSocket non-dict JSON and unknown msg_type return structured error frames
+    client = TestClient(app)
+    with client.websocket_connect(
+        "/ws", headers={"Authorization": "Bearer test-secret-token"}
+    ) as ws:
+        ws.send_json(["not", "an", "object"])
+        err1 = ws.receive_json()
+        assert err1["type"] == "error"
+        assert err1["error_code"] == "invalid_payload"
+
+        ws.send_json({"type": "totally.unknown"})
+        err2 = ws.receive_json()
+        assert err2["type"] == "error"
+        assert err2["error_code"] == "unknown_message_type"
+
+        ws.send_json({"type": "ping"})
+        assert ws.receive_json() == {"type": "pong"}
+
+        # 5) start_audio_transcribe oversized payload uses valid SpeechErrorCode
+        ws.send_json(
+            {
+                "type": "audio.transcribe",
+                "id": "tx-big",
+                "audio_base64": "A" * ((16 * 1024 * 1024) + 4),
+            }
+        )
+        tx_res = ws.receive_json()
+        assert tx_res["type"] == "audio.transcribe_result"
+        assert tx_res["error_code"] == "stt_provider_error"
+
+    # 6) PiperLocalTts cancellation leaves lock usable for subsequent synthesis
+    import asyncio
+    import io
+    import wave
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(22050)
+        wf.writeframes(b"\x00\x00" * 16)
+    wav_bytes = buf.getvalue()
+    started = threading.Event()
+    release = threading.Event()
+    call_count = 0
+
+    def _blocking_synth(_text: str, _voice: str) -> WavAudioClip:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            started.set()
+            release.wait(timeout=2.0)
+        return WavAudioClip(wav_bytes=wav_bytes, sample_rate=22050, channels=1)
+
+    async def _run_cancel_test() -> None:
+        tts = PiperLocalTts(synthesizer=_blocking_synth)
+        task = asyncio.create_task(tts.synthesize("first", language="en"))
+        await asyncio.to_thread(started.wait, 2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        res = await tts.synthesize("second", language="en")
+        assert res.wav_bytes == wav_bytes
+
+    asyncio.run(_run_cancel_test())
+
+
+def test_drain_queue_continues_after_item_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app import main as main_mod
+    from app.memory.store import MemoryStore
+    from app.router.hybrid_router import CommandOutcome
+
+    monkeypatch.setenv("ULTRON_IPC_TOKEN", "test-secret-token")
+    calls = 0
+
+    def _flaky_load_turns(self: MemoryStore, **_kwargs: object) -> tuple[()]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("boom")
+        return ()
+
+    async def _fake_handle_command(text: str, *_args: object, **_kwargs: object) -> CommandOutcome:
+        return CommandOutcome(
+            handled_by="fast_path",
+            action="reply",
+            language="en",
+            reply=f"ok:{text}",
+        )
+
+    monkeypatch.setattr(MemoryStore, "load_active_session_turns", _flaky_load_turns)
+    monkeypatch.setattr(main_mod._router, "handle_command", _fake_handle_command)
+    client = TestClient(app)
+    with client.websocket_connect(
+        "/ws", headers={"Authorization": "Bearer test-secret-token"}
+    ) as ws:
+        ws.send_json({"type": "command.execute", "id": "q-1", "text": "fail-first"})
+        ws.send_json({"type": "command.execute", "id": "q-2", "text": "succeed-second"})
+
+        results: dict[str, dict[str, object]] = {}
+        while len(results) < 2:
+            msg = ws.receive_json()
+            if msg.get("type") == "command.result":
+                results[str(msg["id"])] = msg
+
+    assert calls == 2
+    assert results["q-1"]["error_code"] == "execution_error"
+    assert results["q-2"]["reply"] == "ok:succeed-second"
+
 
 
 

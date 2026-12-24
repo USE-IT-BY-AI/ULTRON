@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 import re
+import unicodedata
 
 _TRASH_MAILBOX_SUBSTRINGS = (
     "trash",
@@ -34,7 +35,6 @@ _TRASH_MAILBOX_SUBSTRINGS = (
     "coș",
     "סל",
 )
-_BIN_TOKEN_RE = re.compile(r"\bbin\b", re.IGNORECASE)
 
 _SAFE_READ_ONLY_JS = frozenset(
     {
@@ -66,7 +66,7 @@ _SAFE_SCROLL_PROPS = frozenset(
         "document.documentElement.scrollHeight",
     }
 )
-_SAFE_SCROLL_INT_RE = re.compile(r"^-?\d{1,5}$")
+_SAFE_SCROLL_INT_RE = re.compile(r"^-?[0-9]{1,5}$", re.ASCII)
 _BROWSER_JS_OPS = frozenset(
     {
         "run_javascript",
@@ -87,7 +87,7 @@ def _is_safe_scroll_arg(raw: str) -> bool:
 def is_safe_browser_js(js_code: str) -> bool:
     """Fail-closed allowlist matching Rust os_tools::browser::is_safe_browser_js."""
     trimmed = js_code.strip()
-    if not trimmed or any(ord(ch) < 32 or ord(ch) == 127 for ch in trimmed):
+    if not trimmed or any(unicodedata.category(ch) == "Cc" for ch in trimmed):
         return False
     normalized = trimmed[:-1].strip() if trimmed.endswith(";") else trimmed
     if not normalized or ";" in normalized:
@@ -104,11 +104,18 @@ def is_safe_browser_js(js_code: str) -> bool:
     return False
 
 
+def _has_bin_token(lower: str) -> bool:
+    return any(
+        tok == "bin"
+        for tok in "".join(ch if ch.isalnum() else " " for ch in lower).split()
+    )
+
+
 def _is_trash_mailbox_name(mailbox: str) -> bool:
     lower = mailbox.strip().lower()
     if not lower:
         return False
-    return bool(_BIN_TOKEN_RE.search(lower)) or any(
+    return _has_bin_token(lower) or any(
         term in lower for term in _TRASH_MAILBOX_SUBSTRINGS
     )
 
@@ -751,11 +758,19 @@ DEFAULT_TOOLS: tuple[ToolDefinition, ...] = (
                 "check",
                 "list_calendars",
                 "list_events",
+                "create",
+                "create_event",
+                "add_event",
                 "list_reminders",
+                "create_reminder",
+                "complete_reminder",
+                "open_calendar_view",
                 "list_notes",
                 "search_notes",
                 "get_note",
                 "read_note",
+                "create_note",
+                "append_note",
                 "set_timer",
                 "start_timer",
                 "pause_timer",

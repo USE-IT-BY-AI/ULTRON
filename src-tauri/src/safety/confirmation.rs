@@ -257,10 +257,27 @@ pub(crate) fn keywords_for_locale(
             (CategoryLock::MessagingAndEmail, &["gönder", "yayınla"], "externally visible message/submission action"),
             (CategoryLock::ComputerUseSensitive, &["öde", "satın al", "onayla"], "sensitive GUI authorization or transaction action"),
         ],
-        "zh" => &[
-            (CategoryLock::FileDeletion, &["删除", "移除", "废纸篓", "卸载"], "destructive deletion/removal action"),
-            (CategoryLock::MessagingAndEmail, &["发送", "发布", "提交"], "externally visible message/submission action"),
-            (CategoryLock::ComputerUseSensitive, &["付款", "支付", "购买", "确认"], "sensitive GUI authorization or transaction action"),
+        "zh" | "zh-cn" | "zh-sg" | "zh-hans" | "zh-tw" | "zh-hk" | "zh-hant" => &[
+            (
+                CategoryLock::FileDeletion,
+                &["删除", "移除", "废纸篓", "卸载", "刪除", "垃圾桶", "清除"],
+                "destructive deletion/removal action",
+            ),
+            (
+                CategoryLock::MessagingAndEmail,
+                &["发送", "发布", "提交", "傳送", "發送", "發布", "回覆", "撥打"],
+                "externally visible message/submission action",
+            ),
+            (
+                CategoryLock::SystemAndSecurity,
+                &["關機", "重新啟動"],
+                "system or security state-altering action",
+            ),
+            (
+                CategoryLock::ComputerUseSensitive,
+                &["付款", "支付", "购买", "确认", "購買", "確認", "授權", "轉帳"],
+                "sensitive GUI authorization or transaction action",
+            ),
         ],
         "ja" => &[
             (CategoryLock::FileDeletion, &["削除", "消去", "ゴミ箱", "アンインストール"], "destructive deletion/removal action"),
@@ -3357,5 +3374,36 @@ mod tests {
             normalize_tier1_operation("set_system_setting", Some("low_power_mode"), Some(&safe_status), false).as_deref(),
             Some("get_low_power_mode")
         );
+    }
+
+    #[test]
+    fn traditional_chinese_keywords_are_gated_for_zh_tw_hk_and_zh() {
+        for locale in ["zh", "zh-TW", "zh-HK", "zh-Hant"] {
+            assert_eq!(
+                classify_keywords_for_locale("刪除檔案", Some(locale)).map(|(c, _)| c),
+                Some(CategoryLock::FileDeletion),
+                "expected FileDeletion for locale={locale}"
+            );
+            assert_eq!(
+                classify_keywords_for_locale("傳送訊息", Some(locale)).map(|(c, _)| c),
+                Some(CategoryLock::MessagingAndEmail),
+                "expected MessagingAndEmail for locale={locale}"
+            );
+            assert_eq!(
+                classify_keywords_for_locale("撥打電話", Some(locale)).map(|(c, _)| c),
+                Some(CategoryLock::MessagingAndEmail),
+                "expected MessagingAndEmail for 撥打 locale={locale}"
+            );
+            assert_eq!(
+                classify_keywords_for_locale("確認轉帳", Some(locale)).map(|(c, _)| c),
+                Some(CategoryLock::ComputerUseSensitive),
+                "expected ComputerUseSensitive for locale={locale}"
+            );
+            assert_eq!(
+                classify_keywords_for_locale("重新啟動", Some(locale)).map(|(c, _)| c),
+                Some(CategoryLock::SystemAndSecurity),
+                "expected SystemAndSecurity for locale={locale}"
+            );
+        }
     }
 }

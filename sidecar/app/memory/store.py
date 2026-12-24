@@ -566,10 +566,18 @@ class MemoryStore:
         params: list[object] = []
 
         if search and search.strip():
-            like = f"%{search.strip()}%"
+            escaped = (
+                search.strip()
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            like = f"%{escaped}%"
             clauses.append(
-                "(command_text LIKE ? OR reply_text LIKE ? OR COALESCE(tool_name, '') LIKE ? "
-                "OR COALESCE(action_summary, '') LIKE ? OR action LIKE ?)"
+                "(command_text LIKE ? ESCAPE '\\' OR reply_text LIKE ? ESCAPE '\\' "
+                "OR COALESCE(tool_name, '') LIKE ? ESCAPE '\\' "
+                "OR COALESCE(action_summary, '') LIKE ? ESCAPE '\\' "
+                "OR action LIKE ? ESCAPE '\\')"
             )
             params.extend([like, like, like, like, like])
         if outcome and outcome.strip():

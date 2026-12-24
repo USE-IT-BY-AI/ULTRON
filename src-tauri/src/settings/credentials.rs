@@ -316,7 +316,7 @@ fn is_blocked_metadata_or_link_local(host: &str) -> bool {
     is_alt_numeric_ipv4_host(&clean)
 }
 
-fn validate_endpoint_url_strict(raw: &str) -> Result<(), String> {
+pub(crate) fn validate_endpoint_url_strict(raw: &str) -> Result<(), String> {
     if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("Custom provider base URL cannot contain whitespace or control characters.".to_string());
     }

@@ -1,6 +1,7 @@
 import {
   ONBOARDING_STEPS,
   canCompleteOnboarding,
+  evaluateOnboardingReadiness,
   tccStatusLabel,
   type TccDiagnosticsSnapshot,
 } from "../index.ts";
@@ -40,6 +41,21 @@ export async function runOnboardingTests(): Promise<void> {
     canCompleteOnboarding(true, true),
     true,
     "allows completion after privacy ack and credential validation"
+  );
+  assertEqual(
+    evaluateOnboardingReadiness(false, true).blockingMessage,
+    "Acknowledge Screen Privacy in Step 2 to finish.",
+    "explains privacy blocker"
+  );
+  assertEqual(
+    evaluateOnboardingReadiness(true, false).blockingMessage,
+    "Validate your BYOK API keys above to finish.",
+    "explains credential validation blocker"
+  );
+  assertEqual(
+    evaluateOnboardingReadiness(true, true).canComplete,
+    true,
+    "marks onboarding ready when both gates pass"
   );
   assertEqual(
     tccStatusLabel("restart_required"),

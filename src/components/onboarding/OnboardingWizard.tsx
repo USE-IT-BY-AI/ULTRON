@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 
 import {
   ONBOARDING_STEPS,
-  canCompleteOnboarding,
+  evaluateOnboardingReadiness,
   type CredentialSlotId,
   type CredentialValidationStatus,
 } from "../../packages/onboarding/index.ts";
@@ -248,7 +248,10 @@ export function OnboardingWizard() {
             </p>
           </div>
 
-          <nav className="grid gap-2 sm:grid-cols-5">
+          <nav
+            aria-label="Onboarding steps"
+            className="grid gap-2 sm:grid-cols-5"
+          >
             {ONBOARDING_STEPS.map((step, idx) => {
               const active = step.id === view.currentStep;
               return (
@@ -399,7 +402,10 @@ export function OnboardingWizard() {
               </div>
 
               {view.voiceprintUnavailable ? (
-                <div className="rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs text-amber-100">
+                <div
+                  role="status"
+                  className="rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs text-amber-100"
+                >
                   The voice pipeline is not running right now (grant Microphone
                   permission in Step 1 and restart ULTRON, or finish setup and
                   enroll from Settings anytime).
@@ -485,6 +491,7 @@ export function OnboardingWizard() {
                   </div>
                 </div>
                 <select
+                  aria-label="STT Provider"
                   value={sttDraft.provider}
                   onChange={(event) => {
                     const nextProvider = event.target.value as SttProviderId;
@@ -522,9 +529,12 @@ export function OnboardingWizard() {
                         className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3 space-y-2"
                       >
                         <div className="flex items-center justify-between text-xs">
-                          <span className="font-medium text-zinc-100">
+                          <label
+                            htmlFor={`onboarding-key-${provider.id}`}
+                            className="font-medium text-zinc-100"
+                          >
                             {provider.label}
-                          </span>
+                          </label>
                           <span
                             className={`rounded-full px-2 py-0.5 text-[10px] ${
                               configured
@@ -537,7 +547,11 @@ export function OnboardingWizard() {
                         </div>
                         <div className="flex items-center gap-2">
                           <input
+                            id={`onboarding-key-${provider.id}`}
                             type="password"
+                            autoComplete="off"
+                            spellCheck={false}
+                            aria-label={`${provider.label} API key`}
                             value={draft}
                             onChange={(event) => {
                               setKeyDrafts((prev) => ({
@@ -608,7 +622,7 @@ export function OnboardingWizard() {
                         <div className="text-[10px] text-zinc-400">
                           {slot.provider} · {slot.model}
                         </div>
-                        <p className="text-[11px] text-zinc-300">
+                        <p dir="auto" className="text-[11px] text-zinc-300">
                           {slot.message}
                         </p>
                       </div>
@@ -631,42 +645,41 @@ export function OnboardingWizard() {
           </button>
 
           <div className="flex items-center gap-2">
-            {!canCompleteOnboarding(
-              view.onboarding.screen_privacy_acknowledged,
-              Boolean(view.credentialCheck?.all_valid)
-            ) && isLast ? (
-              <span className="text-[11px] text-amber-300">
-                {!view.onboarding.screen_privacy_acknowledged
-                  ? "Acknowledge Screen Privacy in Step 2 to finish."
-                  : "Validate your BYOK API keys above to finish."}
-              </span>
-            ) : null}
+            {(() => {
+              const readiness = evaluateOnboardingReadiness(
+                view.onboarding.screen_privacy_acknowledged,
+                Boolean(view.credentialCheck?.all_valid)
+              );
+              return (
+                <>
+                  {!readiness.canComplete && isLast ? (
+                    <span role="status" className="text-[11px] text-amber-300">
+                      {readiness.blockingMessage}
+                    </span>
+                  ) : null}
 
-            {!isLast ? (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => controller.nextStep()}
-                className="rounded-lg bg-emerald-500 px-4 py-2 text-xs font-medium text-zinc-950 hover:bg-emerald-400 disabled:opacity-50"
-              >
-                Next
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={
-                  busy ||
-                  !canCompleteOnboarding(
-                    view.onboarding.screen_privacy_acknowledged,
-                    Boolean(view.credentialCheck?.all_valid)
-                  )
-                }
-                onClick={() => void controller.completeAndClose()}
-                className="rounded-lg bg-emerald-500 px-4 py-2 text-xs font-medium text-zinc-950 hover:bg-emerald-400 disabled:opacity-40"
-              >
-                Finish Setup
-              </button>
-            )}
+                  {!isLast ? (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => controller.nextStep()}
+                      className="rounded-lg bg-emerald-500 px-4 py-2 text-xs font-medium text-zinc-950 hover:bg-emerald-400 disabled:opacity-50"
+                    >
+                      Next
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={busy || !readiness.canComplete}
+                      onClick={() => void controller.completeAndClose()}
+                      className="rounded-lg bg-emerald-500 px-4 py-2 text-xs font-medium text-zinc-950 hover:bg-emerald-400 disabled:opacity-40"
+                    >
+                      Finish Setup
+                    </button>
+                  )}
+                </>
+              );
+            })()}
           </div>
         </footer>
       </div>

@@ -58,9 +58,9 @@ export function AuditLogSection({
             Session Memory &amp; Idle Timeout
           </h2>
           <p className="text-xs text-zinc-400">
-            Retains short-term conversational context in SQLite so follow-up
-            Commands resolve references, then clears automatically after
-            inactivity (default 300s / 5 minutes).
+            Retains short-term Session Memory in SQLite so follow-up Commands
+            resolve references, then clears automatically after inactivity
+            (default 300s / 5 minutes).
           </p>
         </div>
 
@@ -111,6 +111,8 @@ export function AuditLogSection({
           <div className="grid gap-2 sm:grid-cols-5">
             <input
               type="text"
+              dir="auto"
+              aria-label="Search Audit Log"
               placeholder="Search text or tool..."
               value={view.filters.search}
               onChange={(event) =>
@@ -119,6 +121,7 @@ export function AuditLogSection({
               className="sm:col-span-2 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-400"
             />
             <select
+              aria-label="Filter by outcome"
               value={view.filters.outcome}
               onChange={(event) =>
                 controller.updateFilters({ outcome: event.target.value })
@@ -133,6 +136,7 @@ export function AuditLogSection({
               ))}
             </select>
             <select
+              aria-label="Filter by Voiceprint status"
               value={view.filters.voiceprint_status}
               onChange={(event) =>
                 controller.updateFilters({
@@ -254,11 +258,11 @@ export function AuditLogSection({
                       · {entry.outcome}
                     </span>
                   </div>
-                  <div className="font-medium text-zinc-100">
+                  <div dir="auto" className="font-medium text-zinc-100">
                     {entry.command_text}
                   </div>
                   {entry.reply_text ? (
-                    <div className="text-[11px] text-zinc-400">
+                    <div dir="auto" className="text-[11px] text-zinc-400">
                       {entry.reply_text}
                     </div>
                   ) : null}
